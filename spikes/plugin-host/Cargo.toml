@@ -1,0 +1,15 @@
+[package]
+name = "spike-plugin-host"
+description = "M0 spike: load CLAP and VST3 plugins through SoundCraft's host crates and time them"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+soundcraft-dsp.workspace = true
+soundcraft-clap-host.workspace = true
+soundcraft-vst3-host.workspace = true
+log.workspace = true
+env_logger.workspace = true

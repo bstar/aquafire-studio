@@ -1,0 +1,16 @@
+[package]
+name = "starfire"
+description = "STAR/FIRE: a personal Linux DAW for the Aquafire albums"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+starfire-ui.workspace = true
+starfire-control.workspace = true
+starfire-audio.workspace = true
+ctrlc.workspace = true
+log.workspace = true
+env_logger.workspace = true

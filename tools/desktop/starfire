@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Launches the latest STAR/FIRE release build inside the project's Nix dev shell, which supplies
+# the JACK library, GPU drivers and the realtime PipeWire config. Rebuild with
+#   cd ~/projects/starfire && nix develop -c cargo build --release -p starfire
+# and the next launch picks it up. Output goes to ~/.local/state/starfire/starfire.log.
+#
+# The app launcher runs inside quickshell, whose RLIMIT_RTTIME is 0 (PipeWire's stock realtime
+# setup does that), and children inherit it with no way to raise it again: STAR/FIRE would have
+# to keep audio off. So hand the launch to the systemd user manager as its own transient
+# service; it starts with systemd's limits instead of the launcher's.
+REPO="$HOME/projects/starfire"
+BIN="$REPO/target/release/starfire"
+if [ ! -x "$BIN" ]; then
+  notify-send "STAR/FIRE" "No release build found at $BIN" 2>/dev/null
+  exit 1
+fi
+if [ -z "${STARFIRE_DETACHED:-}" ]; then
+  envs=(--setenv=STARFIRE_DETACHED=1)
+  for v in WAYLAND_DISPLAY DISPLAY XDG_RUNTIME_DIR XDG_CURRENT_DESKTOP HYPRLAND_INSTANCE_SIGNATURE DBUS_SESSION_BUS_ADDRESS PATH HOME LANG XCURSOR_THEME XCURSOR_SIZE; do
+    [ -n "${!v:-}" ] && envs+=("--setenv=$v")
+  done
+  exec systemd-run --user --quiet --collect --unit="starfire-$(date +%s)" \
+    --working-directory="$REPO" -p LimitRTTIME=infinity "${envs[@]}" -- "$0" "$@"
+fi
+cd "$REPO" || exit 1
+exec nix develop --quiet -c "$BIN" "$@" >/dev/null 2>&1

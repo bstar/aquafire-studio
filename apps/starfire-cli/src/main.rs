@@ -1,0 +1,306 @@
+//! `starfire-cli`: the engine without the window.
+//!
+//! ```text
+//! starfire-cli zips [STEMS_DIR]                 list stem zips, preferred first
+//! starfire-cli import ZIP [--album DIR]         import and sync a song, print the report
+//! starfire-cli show SONG_DIR [--album DIR]      print a song's sync report and sections
+//! starfire-cli run SONG_DIR 'JSON COMMAND'      run one engine command (as the assistant would)
+//! starfire-cli ask SONG_DIR 'REQUEST'           one-shot: ask for commands, then run them
+//! starfire-cli chat SONG_DIR 'REQUEST'...       the assistant with STAR/FIRE's tools (MCP), one
+//!                                               turn per REQUEST in one conversation (a scratch copy is best)
+//! starfire-cli mcp [--socket PATH]              the stdio MCP server (the assistant's CLI starts it)
+//! ```
+
+use starfire_engine::{Command, Engine, Who};
+use starfire_project as project;
+use std::path::PathBuf;
+
+fn main() {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let flag = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(PathBuf::from);
+    let album = flag("--album").unwrap_or_else(project::default_album_dir);
+    let pos: Vec<&String> = {
+        let mut v = Vec::new();
+        let mut skip = false;
+        for a in &args {
+            if skip {
+                skip = false;
+                continue;
+            }
+            if a.starts_with("--") {
+                skip = true;
+                continue;
+            }
+            v.push(a);
+        }
+        v
+    };
+    let result = match pos.first().map(|s| s.as_str()) {
+        Some("zips") => {
+            let dir = pos.get(1).map(PathBuf::from).unwrap_or_else(project::default_stems_dir);
+            for group in project::find_stem_zips(&dir) {
+                let best = &group[0];
+                let others = group.len() - 1;
+                println!("{:40} {:>8}  {}{}", best.title, best.bpm.map(|b| format!("{b} BPM")).unwrap_or_else(|| "no BPM".into()), best.path.file_name().unwrap().to_string_lossy(), if others > 0 { format!("  (+{others} other)") } else { String::new() });
+            }
+            Ok(())
+        }
+        Some("import") => {
+            let Some(zip) = pos.get(1) else { return usage() };
+            let mut e = Engine::new(album);
+            let t = std::time::Instant::now();
+            e.execute(Command::ImportZip { path: PathBuf::from(zip) }, Who::You).map(|label| {
+                println!("{label} in {:.1?}", t.elapsed());
+                report(&e);
+            })
+        }
+        Some("show") => {
+            let Some(dir) = pos.get(1) else { return usage() };
+            let mut e = Engine::new(album);
+            e.execute(Command::OpenSong { path: PathBuf::from(dir) }, Who::You).map(|_| report(&e))
+        }
+        Some("levels") => {
+            // What the assistant sees of the audio: the per-beat level map. Read-only.
+            let Some(dir) = pos.get(1) else { return usage() };
+            let mut e = Engine::new(album);
+            e.set_autosave(false);
+            e.execute(Command::OpenSong { path: PathBuf::from(dir) }, Who::You).map(|_| {
+                let t = std::time::Instant::now();
+                let s = e.summary();
+                println!("(built in {:.0?})", t.elapsed());
+                for m in s.map(|s| s.levels).unwrap_or_default() {
+                    println!("{} (peak {:.1} dBFS)", m.track, m.peak_db);
+                    for l in m.lines {
+                        println!("  {l}");
+                    }
+                }
+            })
+        }
+        Some("run") => {
+            let (Some(dir), Some(json)) = (pos.get(1), pos.get(2)) else { return usage() };
+            let mut e = Engine::new(album);
+            match serde_json::from_str::<Command>(json) {
+                Ok(cmd) => e.execute(Command::OpenSong { path: PathBuf::from(dir) }, Who::You).and_then(|_| e.execute(cmd, Who::Ai)).map(|label| {
+                    println!("{label}");
+                    report(&e);
+                }),
+                Err(err) => {
+                    eprintln!("not a command: {err}");
+                    std::process::exit(2);
+                }
+            }
+        }
+        Some("play") => {
+            // Plays the song through the interface and reports dropouts and callback timing.
+            // --silent: every track and the click at -90 dB (inaudible, same work for the CPU).
+            let Some(dir) = pos.get(1) else { return usage() };
+            let num = |name: &str, d: u64| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).and_then(|v| v.parse::<u64>().ok()).unwrap_or(d);
+            let frames = num("--frames", 64) as u32;
+            let seconds = num("--seconds", 20);
+            let from_bar = num("--bar", 1) as f64;
+            let silent = args.iter().any(|a| a == "--silent");
+            let mut e = Engine::new(album);
+            e.execute(Command::OpenSong { path: PathBuf::from(dir) }, Who::You).map(|_| {
+                if silent {
+                    // Never write the -90 dB test levels into the song.
+                    e.set_autosave(false);
+                    let names: Vec<String> = e.song().map(|s| s.tracks.iter().map(|t| t.name.clone()).collect()).unwrap_or_default();
+                    for n in names {
+                        let _ = e.execute(Command::SetGain { track: n, db: -90.0 }, Who::You);
+                    }
+                    let _ = e.execute(Command::SetClickGain { db: -60.0 }, Who::You);
+                }
+                let _profile = starfire_audio::ProfileGuard::engage(starfire_audio::SCARLETT_CARD);
+                let audio = starfire_audio::Audio::start(e.render_state(), e.transport(), frames);
+                std::thread::sleep(std::time::Duration::from_millis(800));
+                audio.reset_counters();
+                let _ = e.execute(Command::Locate { bar: from_bar.into() }, Who::You);
+                let _ = e.execute(Command::Play, Who::You);
+                let switch = num("--switch", 0) as u32;
+                if switch > 0 {
+                    std::thread::sleep(std::time::Duration::from_secs(seconds / 2));
+                    println!("switching buffer to {switch}…");
+                    audio.set_buffer(switch);
+                    std::thread::sleep(std::time::Duration::from_secs(seconds - seconds / 2));
+                } else {
+                    std::thread::sleep(std::time::Duration::from_secs(seconds));
+                }
+                let st = audio.status();
+                let _ = e.execute(Command::Stop, Who::You);
+                println!(
+                    "{} · {} frames ({:.2} ms) · {} s played · callbacks {} · xruns {} · slowest callback {} µs · callbacks over 75% of the period {}",
+                    st.device, st.buffer, st.buffer as f64 / st.sample_rate.max(1) as f64 * 1000.0, seconds, st.callbacks, st.xruns, st.max_callback_us, st.late_callbacks
+                );
+                if silent {
+                    // Put the levels back as they were.
+                    while e.history().last().is_some() {
+                        e.undo();
+                    }
+                }
+            })
+        }
+        Some("bounce") => {
+            // Renders the song offline through the realtime renderer, block by block, to a WAV.
+            let (Some(dir), Some(out)) = (pos.get(1), pos.get(2)) else { return usage() };
+            let frames = args.iter().position(|a| a == "--frames").and_then(|i| args.get(i + 1)).and_then(|v| v.parse::<usize>().ok()).unwrap_or(64);
+            let mut e = Engine::new(album);
+            e.execute(Command::OpenSong { path: PathBuf::from(dir) }, Who::You).map(|_| {
+                let state = e.render_state().load_full();
+                let t = e.transport();
+                t.locate(0);
+                t.set_playing(true);
+                let (mut l, mut r) = (vec![0.0f32; frames], vec![0.0f32; frames]);
+                let mut out_l = Vec::new();
+                let mut out_r = Vec::new();
+                while t.playing() {
+                    starfire_engine::render::render_block(&state, &t, &mut l, &mut r);
+                    out_l.extend_from_slice(&l);
+                    out_r.extend_from_slice(&r);
+                }
+                let audio = project::Audio { sample_rate: state.sample_rate, channels: vec![out_l, out_r] };
+                match project::write_wav(std::path::Path::new(out.as_str()), &audio) {
+                    Ok(()) => println!("wrote {out}: {:.1} s, limiter caught {} frames", audio.seconds(), t.overs()),
+                    Err(err) => eprintln!("{err}"),
+                }
+            })
+        }
+        Some("glitch-test") => {
+            // Loopback: tone out of OUT_PATTERN, recorded from IN_PATTERN; counts glitches.
+            let num = |name: &str, d: u64| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).and_then(|v| v.parse::<u64>().ok()).unwrap_or(d);
+            let sflag = |name: &str, d: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned().unwrap_or_else(|| d.to_string());
+            let frames = num("--frames", 64) as u32;
+            let seconds = num("--seconds", 20) as u32;
+            let outp = sflag("--out", "Scarlett.*Pro:playback_AUX[01]");
+            let inp = sflag("--in", "Scarlett.*Pro:capture_AUX0");
+            match starfire_audio::diag::glitch_test(&outp, &inp, frames, seconds) {
+                Ok(r) => {
+                    let verdict = if r.level_db < -40.0 { "NO SIGNAL (cable / Line mode / gain?)".to_string() } else if r.glitches.is_empty() { "CLEAN".to_string() } else { format!("{} GLITCHES", r.glitches.len()) };
+                    println!(
+                        "{:>5} frames ({:5.2} ms) · {:.0} s · level {:+.1} dBFS · noise {:.5} · xruns {} · {verdict}{}",
+                        r.frames, r.frames as f64 / r.sample_rate.max(1) as f64 * 1000.0, r.seconds, r.level_db, r.noise, r.xruns,
+                        if r.glitches.is_empty() { String::new() } else { format!(" at {}", r.glitches.iter().take(8).map(|t| format!("{t:.2}s")).collect::<Vec<_>>().join(" ")) }
+                    );
+                    if r.out_ports.is_empty() || r.in_port.is_empty() {
+                        println!("  ports: out {:?} in {:?}", r.out_ports, r.in_port);
+                    }
+                    Ok(())
+                }
+                Err(err) => {
+                    eprintln!("{err}");
+                    Ok(())
+                }
+            }
+        }
+        Some("mcp") => {
+            let sock = flag("--socket").unwrap_or_else(starfire_control::default_socket);
+            starfire_control::mcp_stdio(&sock).map_err(|e| starfire_engine::Error::Invalid(e.to_string()))
+        }
+        Some("chat") => {
+            let (Some(dir), true) = (pos.get(1), pos.len() > 2) else { return usage() };
+            let mut e = Engine::new(album.clone());
+            e.execute(Command::OpenSong { path: PathBuf::from(dir) }, Who::You).map(|_| {
+                let zips = project::find_stem_zips(&project::default_stems_dir()).into_iter().map(|g| (g[0].title.clone(), g[0].path.display().to_string())).collect();
+                let extra = starfire_control::Extra { zips, mode: "Arrange".into(), ..Default::default() };
+                let engine = std::sync::Arc::new(std::sync::Mutex::new(e));
+                let en = engine.clone();
+                let sock = std::env::temp_dir().join(format!("starfire-cli-{}.sock", std::process::id()));
+                let _srv = starfire_control::serve(&sock, std::sync::Arc::new(move |tool: &str, args: &serde_json::Value| starfire_control::call(&mut en.lock().unwrap(), tool, args, &extra))).expect("control socket");
+                let mcp = starfire_ai::chat::McpServer { command: self_exe(), args: vec!["mcp".into(), "--socket".into(), sock.display().to_string()] };
+                let cancel = std::sync::atomic::AtomicBool::new(false);
+                let mut session = starfire_ai::chat::Session::new();
+                for request in &pos[2..] {
+                    println!("\n> {request}");
+                    let r = starfire_ai::chat::turn(&starfire_ai::Settings::default(), &session, request, &mcp, &cancel, |ev| match ev {
+                        starfire_ai::chat::Event::Text(t) => {
+                            use std::io::Write;
+                            print!("{t}");
+                            let _ = std::io::stdout().flush();
+                        }
+                        starfire_ai::chat::Event::ToolCall { name, input, .. } => println!("\n  [tool] {name} {}", input),
+                        starfire_ai::chat::Event::ToolResult { text, is_error, .. } => println!("  [{}] {}", if is_error { "error" } else { "result" }, text.chars().take(600).collect::<String>().replace('\n', " ")),
+                        starfire_ai::chat::Event::Notice(n) => println!("  [notice] {n}"),
+                    });
+                    match r {
+                        Ok(f) => {
+                            println!("\n  ({:.1?}, {} turns, ${:.4})", f.elapsed, f.turns.unwrap_or(0), f.cost_usd.unwrap_or(0.0));
+                            session = starfire_ai::chat::Session { id: f.session_id, resume: true };
+                        }
+                        Err(err) => {
+                            eprintln!("assistant: {err}");
+                            break;
+                        }
+                    }
+                }
+                report(&engine.lock().unwrap());
+            })
+        }
+        Some("ask") => {
+            let (Some(dir), Some(request)) = (pos.get(1), pos.get(2)) else { return usage() };
+            let mut e = Engine::new(album.clone());
+            e.execute(Command::OpenSong { path: PathBuf::from(dir) }, Who::You).map(|_| {
+                let zips = project::find_stem_zips(&project::default_stems_dir()).into_iter().map(|g| (g[0].title.clone(), g[0].path.display().to_string())).collect();
+                let ctx = starfire_ai::Context { summary: e.summary(), zips, album_songs: vec![], mode: "Arrange".into() };
+                match starfire_ai::ask(&starfire_ai::Settings::default(), request, &ctx) {
+                    Ok(reply) => {
+                        println!("assistant ({:.1?}): {}", reply.elapsed, reply.say);
+                        for r in &reply.rejected {
+                            println!("  rejected: {r}");
+                        }
+                        for c in reply.commands {
+                            match e.execute(c.clone(), Who::Ai) {
+                                Ok(label) => println!("  ran: {label}"),
+                                Err(err) => println!("  failed: {err} ({c:?})"),
+                            }
+                        }
+                        report(&e);
+                    }
+                    Err(err) => eprintln!("assistant: {err}"),
+                }
+            })
+        }
+        _ => return usage(),
+    };
+    if let Err(e) = result {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn report(e: &Engine) {
+    let Some(s) = e.song() else { return };
+    println!("\n{} · {} tracks · {:.1} s · {:.2} BPM · bar 1 at {:.3} s · {} bars", s.name, s.tracks.len(), s.length_s, s.bpm, s.bar1_offset_s, s.bar_count());
+    if let Some(r) = &s.sync {
+        println!(
+            "sync: {} · {} hits · {:.1}% on the grid · drift {:+.2} ms/min · measured {:.4} BPM",
+            if r.on_the_grid { "ON THE GRID" } else { "DRIFTS" },
+            r.hits,
+            r.on_grid * 100.0,
+            r.drift_ms_per_min,
+            r.measured_bpm
+        );
+        println!("per-20 s median offsets (ms): {}", r.windows_ms.iter().map(|v| format!("{v:+.1}")).collect::<Vec<_>>().join(" "));
+    }
+    println!("sections:");
+    for sec in &s.sections {
+        println!("  {:16} {:24} {}", sec.name, sec.span(s.beats_per_bar), sec.note);
+    }
+    if !e.notes.is_empty() {
+        println!("noticed:");
+        for n in &e.notes {
+            println!("  · {n}");
+        }
+    }
+}
+
+/// This program's own path (for the MCP server command), even after a rebuild replaced the file.
+fn self_exe() -> PathBuf {
+    let p = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("starfire-cli"));
+    let s = p.display().to_string();
+    s.strip_suffix(" (deleted)").map(PathBuf::from).unwrap_or(p)
+}
+
+fn usage() {
+    eprintln!("usage:\n  starfire-cli zips [STEMS_DIR]\n  starfire-cli import ZIP [--album DIR]\n  starfire-cli show SONG_DIR\n  starfire-cli run SONG_DIR 'JSON COMMAND'\n  starfire-cli ask SONG_DIR 'REQUEST'\n  starfire-cli chat SONG_DIR 'REQUEST'...\n  starfire-cli mcp [--socket PATH]");
+    std::process::exit(2);
+}

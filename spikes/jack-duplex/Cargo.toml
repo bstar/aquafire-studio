@@ -1,0 +1,11 @@
+[package]
+name = "spike-jack-duplex"
+description = "M0 spike: JACK duplex on PipeWire with the Scarlett 2i2: buffer sizes, reported latency, xruns, optional loopback round-trip"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+jack = "0.14"

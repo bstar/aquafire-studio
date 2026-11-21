@@ -1,0 +1,15 @@
+[package]
+name = "starfire-project"
+description = "STAR/FIRE projects: album and song folders, stem-zip import, WAV decoding"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+starfire-model.workspace = true
+hound.workspace = true
+zip.workspace = true
+thiserror.workspace = true
+log.workspace = true

@@ -1,0 +1,791 @@
+//! The STAR/FIRE song document.
+//!
+//! A [`Song`] is plain data: what is saved in `song.starfire.json`, what the engine renders, what
+//! the UI draws and what the assistant reads. Decoded audio is not part of it (the engine keeps
+//! that next to it); tracks refer to their files by a path relative to the song folder.
+//!
+//! Time model (M1): one fixed tempo and meter for the whole song, and a bar-1 offset that says
+//! where the first downbeat falls in the stems. Bars are numbered from 1.
+
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+/// File name of the song document inside a song folder.
+pub const SONG_FILE: &str = "song.starfire.json";
+/// Folder (inside the song folder) that holds the song's audio.
+pub const AUDIO_DIR: &str = "audio";
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("{path}: {source}")]
+    Io { path: PathBuf, source: std::io::Error },
+    #[error("{path}: {source}")]
+    Json { path: PathBuf, source: serde_json::Error },
+}
+
+/// What a track is for; it decides its colour and default place in the lane order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    Drums,
+    Bass,
+    Guitar,
+    Keys,
+    Synth,
+    LeadVocal,
+    BackingVocal,
+    Percussion,
+    Strings,
+    Other,
+}
+
+impl Role {
+    /// Best guess from a stem's file name ("2 Drums.wav", "Breed Not Like Me (Cover) (Bass).wav").
+    pub fn from_stem_name(name: &str) -> Role {
+        let n = name.to_lowercase();
+        if n.contains("backing") {
+            Role::BackingVocal
+        } else if n.contains("vocal") || n.contains("vox") {
+            Role::LeadVocal
+        } else if n.contains("drum") {
+            Role::Drums
+        } else if n.contains("percussion") {
+            Role::Percussion
+        } else if n.contains("bass") {
+            Role::Bass
+        } else if n.contains("guitar") {
+            Role::Guitar
+        } else if n.contains("keyboard") || n.contains("keys") || n.contains("piano") {
+            Role::Keys
+        } else if n.contains("synth") {
+            Role::Synth
+        } else if n.contains("string") {
+            Role::Strings
+        } else {
+            Role::Other
+        }
+    }
+
+    /// Lane order: rhythm section first, vocals last (as in the design baseline).
+    pub fn order(self) -> u8 {
+        match self {
+            Role::Drums => 0,
+            Role::Percussion => 1,
+            Role::Bass => 2,
+            Role::Guitar => 3,
+            Role::Keys => 4,
+            Role::Synth => 5,
+            Role::Strings => 6,
+            Role::Other => 7,
+            Role::LeadVocal => 8,
+            Role::BackingVocal => 9,
+        }
+    }
+}
+
+/// Where a track's audio came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    /// An imported stem (a reference part until it is replaced).
+    Stem,
+    /// Recorded in STAR/FIRE.
+    Recorded,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Track {
+    pub id: u32,
+    pub name: String,
+    pub role: Role,
+    pub source: Source,
+    /// Audio file relative to the song folder (`audio/Drums.wav`).
+    pub file: PathBuf,
+    pub gain_db: f32,
+    pub mute: bool,
+    pub solo: bool,
+    /// The parts of the file that play, in time order and never overlapping. `None` (a song
+    /// saved before clips existed) means the whole file from 0 s; the engine fills it in when
+    /// the song opens. An empty list is a track with everything cut out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clips: Option<Vec<Clip>>,
+}
+
+impl Track {
+    pub fn clips(&self) -> &[Clip] {
+        self.clips.as_deref().unwrap_or(&[])
+    }
+}
+
+/// A piece of a track's file placed on the song timeline. All times are seconds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Clip {
+    /// Where the clip starts in the song.
+    pub start_s: f64,
+    /// Where in the file the clip's audio starts.
+    pub src_s: f64,
+    pub len_s: f64,
+    #[serde(default)]
+    pub fade_in_s: f64,
+    #[serde(default)]
+    pub fade_out_s: f64,
+    #[serde(default)]
+    pub gain_db: f32,
+    /// A muted clip stays on the lane (dimmed) but is silent.
+    #[serde(default)]
+    pub mute: bool,
+}
+
+impl Clip {
+    /// The whole file from the top of the song.
+    pub fn whole(len_s: f64) -> Clip {
+        Clip { start_s: 0.0, src_s: 0.0, len_s, fade_in_s: 0.0, fade_out_s: 0.0, gain_db: 0.0, mute: false }
+    }
+    pub fn end_s(&self) -> f64 {
+        self.start_s + self.len_s
+    }
+    pub fn contains(&self, t: f64) -> bool {
+        t >= self.start_s && t < self.end_s()
+    }
+    /// Keeps the fades inside the clip (they may meet but not cross).
+    fn fit_fades(&mut self) {
+        self.fade_in_s = self.fade_in_s.clamp(0.0, self.len_s);
+        self.fade_out_s = self.fade_out_s.clamp(0.0, self.len_s - self.fade_in_s);
+    }
+}
+
+/// Edits on a track's clip list. Each keeps the list sorted and free of overlaps, and returns
+/// how many clips it changed (0 means nothing was there to edit).
+pub mod clip_edit {
+    use super::Clip;
+
+    /// Edits shorter than this (1 ms) are treated as "at the edge" and skipped.
+    pub const EPS: f64 = 0.001;
+
+    /// Splits whichever clip spans `t`. Returns 1 if a clip was split.
+    pub fn split(clips: &mut Vec<Clip>, t: f64) -> usize {
+        let Some(i) = clips.iter().position(|c| t > c.start_s + EPS && t < c.end_s() - EPS) else { return 0 };
+        let c = clips[i].clone();
+        let cut = t - c.start_s;
+        let mut left = c.clone();
+        left.len_s = cut;
+        left.fade_out_s = 0.0;
+        left.fit_fades();
+        let mut right = c;
+        right.start_s = t;
+        right.src_s += cut;
+        right.len_s -= cut;
+        right.fade_in_s = 0.0;
+        right.fit_fades();
+        clips[i] = left;
+        clips.insert(i + 1, right);
+        1
+    }
+
+    /// Removes the audio between `a` and `b`, splitting clips at both edges. Returns the number
+    /// of clips removed or shortened.
+    pub fn cut(clips: &mut Vec<Clip>, a: f64, b: f64) -> usize {
+        split(clips, a);
+        split(clips, b);
+        let before = clips.len();
+        clips.retain(|c| !(c.start_s >= a - EPS && c.end_s() <= b + EPS));
+        before - clips.len()
+    }
+
+    /// Takes the time `a..b` out of the song: the audio there goes, and everything after it
+    /// moves up by `b − a` (a ripple delete).
+    pub fn remove_time(clips: &mut Vec<Clip>, a: f64, b: f64) {
+        cut(clips, a, b);
+        let d = b - a;
+        for c in clips.iter_mut().filter(|c| c.start_s >= b - EPS) {
+            c.start_s -= d;
+        }
+    }
+
+    /// Mutes (or unmutes) the audio between `a` and `b`, splitting clips at both edges.
+    pub fn mute(clips: &mut Vec<Clip>, a: f64, b: f64, on: bool) -> usize {
+        split(clips, a);
+        split(clips, b);
+        let mut n = 0;
+        for c in clips.iter_mut().filter(|c| c.start_s >= a - EPS && c.end_s() <= b + EPS) {
+            c.mute = on;
+            n += 1;
+        }
+        n
+    }
+
+    /// The clip that holds `t`, or failing that the nearest one within `slack` seconds.
+    pub fn at(clips: &[Clip], t: f64, slack: f64) -> Option<usize> {
+        clips.iter().position(|c| c.contains(t)).or_else(|| {
+            clips
+                .iter()
+                .enumerate()
+                .map(|(i, c)| (i, if t < c.start_s { c.start_s - t } else { t - c.end_s() }))
+                .filter(|(_, d)| *d <= slack)
+                .min_by(|x, y| x.1.total_cmp(&y.1))
+                .map(|(i, _)| i)
+        })
+    }
+
+    /// Moves clip `i`'s edges. The clip can't grow past the ends of its file (`file_len_s`) or
+    /// into its neighbours; the result is clamped to that. Returns the new (start, end).
+    pub fn trim(clips: &mut [Clip], i: usize, start: Option<f64>, end: Option<f64>, file_len_s: f64) -> (f64, f64) {
+        let lo = (clips[i].start_s - clips[i].src_s).max(if i > 0 { clips[i - 1].end_s() } else { f64::MIN }).max(0.0);
+        let src_end = clips[i].src_s + clips[i].len_s;
+        let hi_file = clips[i].end_s() + (file_len_s - src_end).max(0.0);
+        let hi = hi_file.min(clips.get(i + 1).map(|n| n.start_s).unwrap_or(f64::MAX));
+        let c = &mut clips[i];
+        let mut s = start.unwrap_or(c.start_s).clamp(lo, hi);
+        let mut e = end.unwrap_or(c.end_s()).clamp(lo, hi);
+        if e - s < EPS * 10.0 {
+            // Too short to keep: leave the clip as it was.
+            s = c.start_s;
+            e = c.end_s();
+        }
+        c.src_s += s - c.start_s;
+        c.start_s = s;
+        c.len_s = e - s;
+        c.fit_fades();
+        (s, e)
+    }
+
+    /// The one clip that spans `a..b` once it has been split at both: fades need a single clip.
+    fn single_between(clips: &[Clip], a: f64, b: f64) -> Result<usize, String> {
+        let inside: Vec<usize> = (0..clips.len()).filter(|&i| clips[i].start_s < b - EPS && clips[i].end_s() > a + EPS).collect();
+        match inside.as_slice() {
+            [] => Err("nothing plays there to fade".into()),
+            [i] if clips[*i].start_s <= a + EPS && clips[*i].end_s() >= b - EPS => Ok(*i),
+            _ => Err("the fade crosses a gap or a clip edge; fade each clip on its own".into()),
+        }
+    }
+
+    /// Fades out from full level at `a` to silence at `b`, then removes the audio from `b` to
+    /// `silent_to` (default: the end of the clip that plays at `a`; the engine passes the section end).
+    pub fn fade_out(clips: &mut Vec<Clip>, a: f64, b: f64, silent_to: Option<f64>) -> Result<(), String> {
+        let i = at(clips, a, 0.0).ok_or("nothing plays where the fade starts")?;
+        let to = silent_to.unwrap_or(clips[i].end_s()).max(b);
+        split(clips, a);
+        cut(clips, b, to);
+        split(clips, b);
+        let i = single_between(clips, a, b)?;
+        clips[i].fade_out_s = 0.0;
+        set_fades(&mut clips[i], None, Some(b - a));
+        Ok(())
+    }
+
+    /// Fades in from silence at `a` to full level at `b`, after removing the audio from
+    /// `silent_from` (default: the start of the clip that plays at `b`) to `a`.
+    pub fn fade_in(clips: &mut Vec<Clip>, a: f64, b: f64, silent_from: Option<f64>) -> Result<(), String> {
+        let i = at(clips, b - EPS * 2.0, 0.0).ok_or("nothing plays where the fade ends")?;
+        let from = silent_from.unwrap_or(clips[i].start_s).min(a);
+        split(clips, b);
+        cut(clips, from, a);
+        split(clips, a);
+        let i = single_between(clips, a, b)?;
+        clips[i].fade_in_s = 0.0;
+        set_fades(&mut clips[i], Some(b - a), None);
+        Ok(())
+    }
+
+    pub fn set_fades(c: &mut Clip, fade_in_s: Option<f64>, fade_out_s: Option<f64>) {
+        if let Some(v) = fade_in_s {
+            c.fade_in_s = v.max(0.0);
+        }
+        if let Some(v) = fade_out_s {
+            c.fade_out_s = v.max(0.0);
+        }
+        // Keep the one just set when both no longer fit.
+        if fade_in_s.is_some() && fade_out_s.is_none() {
+            c.fade_in_s = c.fade_in_s.min(c.len_s);
+            c.fade_out_s = c.fade_out_s.min(c.len_s - c.fade_in_s);
+        } else {
+            c.fade_out_s = c.fade_out_s.min(c.len_s);
+            c.fade_in_s = c.fade_in_s.min(c.len_s - c.fade_out_s);
+        }
+    }
+}
+
+/// A named stretch of the song, `start_bar..end_bar` (end exclusive). Positions are 1-based
+/// bars and may be fractional, so a border can sit on a beat: in 4/4, 16.75 is beat 4 of bar 16.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Section {
+    pub name: String,
+    pub start_bar: f64,
+    pub end_bar: f64,
+    /// Short description shown under the name ("lead vocal enters").
+    #[serde(default)]
+    pub note: String,
+}
+
+impl Section {
+    /// "bars 17–32" when it runs from bar line to bar line, else where it starts and ends:
+    /// "bar 16 beat 4 → bar 33" (up to the bar 33 line).
+    pub fn span(&self, beats_per_bar: u32) -> String {
+        if is_whole(self.start_bar) && is_whole(self.end_bar) {
+            format!("bars {}–{}", self.start_bar.round() as i64, self.end_bar.round() as i64 - 1)
+        } else {
+            format!("{} → {}", fmt_position(self.start_bar, beats_per_bar), fmt_position(self.end_bar, beats_per_bar))
+        }
+    }
+    /// Length in bars.
+    pub fn bars(&self) -> f64 {
+        self.end_bar - self.start_bar
+    }
+}
+
+/// Two bar positions are the same line (sections sharing a border).
+pub fn same_line(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1e-6
+}
+
+fn is_whole(b: f64) -> bool {
+    (b - b.round()).abs() < 1e-6
+}
+
+/// A bar position as the musician says it: "bar 17" (on the bar line), "bar 16 beat 4",
+/// "bar 16 beat 4½" (the off-beat eighth), "bar 16 beat 4¼". Finer positions show the nearest
+/// sixteenth. Words, not "16.4", so nobody mistakes it for a decimal bar.
+pub fn fmt_position(bar: f64, beats_per_bar: u32) -> String {
+    let bpb = beats_per_bar.max(1) as i64;
+    let six = ((bar - 1.0) * (bpb * 4) as f64).round() as i64;
+    let b = six.div_euclid(bpb * 4) + 1;
+    let rest = six.rem_euclid(bpb * 4);
+    let frac = ["", "¼", "½", "¾"][(rest % 4) as usize];
+    if rest == 0 { format!("bar {b}") } else { format!("bar {b} beat {}{frac}", rest / 4 + 1) }
+}
+
+/// What dragged or split positions snap to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Snap {
+    Bar,
+    #[default]
+    Beat,
+    Eighth,
+    Sixteenth,
+    Off,
+}
+
+impl Snap {
+    pub const ALL: [Snap; 5] = [Snap::Bar, Snap::Beat, Snap::Eighth, Snap::Sixteenth, Snap::Off];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Snap::Bar => "Bar",
+            Snap::Beat => "Beat",
+            Snap::Eighth => "1/8",
+            Snap::Sixteenth => "1/16",
+            Snap::Off => "Off",
+        }
+    }
+
+    /// The grid step in bars (`None`: no grid).
+    pub fn step(self, beats_per_bar: u32) -> Option<f64> {
+        let beat = 1.0 / beats_per_bar.max(1) as f64;
+        match self {
+            Snap::Bar => Some(1.0),
+            Snap::Beat => Some(beat),
+            Snap::Eighth => Some(beat / 2.0),
+            Snap::Sixteenth => Some(beat / 4.0),
+            Snap::Off => None,
+        }
+    }
+
+    /// `bar` moved to the nearest grid line.
+    pub fn apply(self, bar: f64, beats_per_bar: u32) -> f64 {
+        match self.step(beats_per_bar) {
+            Some(st) => {
+                let k = ((bar - 1.0) / st).round();
+                // Keep whole and beat positions exact (no 16.999999).
+                ((1.0 + k * st) * 1e9).round() / 1e9
+            }
+            None => bar,
+        }
+    }
+}
+
+/// Where section `i`'s start (`start == true`) or end edge can move to, as `(lowest, highest)`
+/// bar positions, and the neighbour that shares that border (it moves with it). Every section
+/// keeps at least `min_len` bars; an edge without a neighbour can't cross into another section or
+/// past `last_bar_line` (the bar line after the song's last bar).
+pub fn section_edge_range(sections: &[Section], i: usize, start: bool, last_bar_line: f64, min_len: f64) -> (f64, f64, Option<usize>) {
+    let sec = &sections[i];
+    if start {
+        let prev = i.checked_sub(1);
+        match prev {
+            Some(p) if same_line(sections[p].end_bar, sec.start_bar) => (sections[p].start_bar + min_len, sec.end_bar - min_len, Some(p)),
+            Some(p) => (sections[p].end_bar, sec.end_bar - min_len, None),
+            None => (1.0, sec.end_bar - min_len, None),
+        }
+    } else {
+        match sections.get(i + 1) {
+            Some(n) if same_line(n.start_bar, sec.end_bar) => (sec.start_bar + min_len, n.end_bar - min_len, Some(i + 1)),
+            Some(n) => (sec.start_bar + min_len, n.start_bar, None),
+            None => (sec.start_bar + min_len, last_bar_line.max(sec.end_bar), None),
+        }
+    }
+}
+
+/// How the song keeps its stems on the grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncMode {
+    /// One BPM and a bar-1 offset.
+    #[default]
+    FixedTempo,
+    /// A tempo map that follows the audio (not built yet).
+    TempoMap,
+    /// Time-stretch the stems onto the grid (not built yet).
+    WarpAudio,
+}
+
+/// The result of checking the stems against the grid (from the drum stem).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SyncReport {
+    /// Stem the report was measured on.
+    pub analysed_track: u32,
+    /// Drum hits found.
+    pub hits: usize,
+    /// Share of hits within 30 ms of the eighth-note grid, 0..1.
+    pub on_grid: f32,
+    /// Linear drift of the hits against the grid, ms per minute.
+    pub drift_ms_per_min: f32,
+    /// Tempo that would remove the linear drift.
+    pub measured_bpm: f64,
+    /// Median offset of hits from the grid in consecutive 20 s windows, ms.
+    pub windows_ms: Vec<f32>,
+    /// True when a fixed tempo is good enough (on_grid ≥ 90% and |drift| ≤ 2 ms/min).
+    pub on_the_grid: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Song {
+    pub name: String,
+    pub album: String,
+    pub sample_rate: u32,
+    /// Length of the longest stem, seconds.
+    pub length_s: f64,
+    pub bpm: f64,
+    pub beats_per_bar: u32,
+    /// Where bar 1 beat 1 falls in the audio, seconds.
+    pub bar1_offset_s: f64,
+    #[serde(default)]
+    pub sync_mode: SyncMode,
+    #[serde(default)]
+    pub sync: Option<SyncReport>,
+    pub tracks: Vec<Track>,
+    #[serde(default)]
+    pub sections: Vec<Section>,
+    /// The zip the stems came from (for the Import card).
+    #[serde(default)]
+    pub imported_from: Option<PathBuf>,
+    #[serde(default)]
+    pub click: Click,
+    /// Observations from the last analysis (the "STAR/FIRE noticed" card).
+    #[serde(default)]
+    pub notes: Vec<String>,
+    /// Master level in dB. Imported stems sum to a mastered mix that peaks above 0 dBFS
+    /// (The Fellowship: +2.7 dB), so the master starts with 6 dB of headroom.
+    #[serde(default = "default_master_db")]
+    pub master_db: f32,
+    /// Practice settings (they apply only in Practice mode).
+    #[serde(default)]
+    pub practice: Practice,
+}
+
+fn default_master_db() -> f32 {
+    -6.0
+}
+
+/// How Practice mode plays the song. Remembered per song; not undoable (they are settings,
+/// not edits).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Practice {
+    /// Bars of click before playback starts (0 = none).
+    pub count_in_bars: u32,
+    /// Count in again before every pass of the loop, not only the first.
+    pub count_in_each_pass: bool,
+    /// The track you are learning or replacing.
+    pub part: Option<u32>,
+    /// Its level while practising, in dB relative to its mix level ([`PART_OFF_DB`] or lower =
+    /// silent).
+    pub part_db: f32,
+    /// Playback speed, 0.5..=1.0; the pitch stays.
+    pub speed: f64,
+}
+
+/// At or below this the practice part is silent.
+pub const PART_OFF_DB: f32 = -60.0;
+pub const SPEED_MIN: f64 = 0.5;
+
+impl Default for Practice {
+    fn default() -> Self {
+        Practice { count_in_bars: 1, count_in_each_pass: false, part: None, part_db: PART_OFF_DB, speed: 1.0 }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Click {
+    pub enabled: bool,
+    pub gain_db: f32,
+}
+
+impl Default for Click {
+    fn default() -> Self {
+        Click { enabled: true, gain_db: -6.0 }
+    }
+}
+
+impl Song {
+    pub fn beat_s(&self) -> f64 {
+        60.0 / self.bpm
+    }
+    pub fn bar_s(&self) -> f64 {
+        self.beat_s() * self.beats_per_bar as f64
+    }
+    /// Time of the start of `bar` (1-based; fractional bars allowed).
+    pub fn bar_to_s(&self, bar: f64) -> f64 {
+        self.bar1_offset_s + (bar - 1.0) * self.bar_s()
+    }
+    /// Bar position (1-based, fractional) of a time.
+    pub fn s_to_bar(&self, s: f64) -> f64 {
+        (s - self.bar1_offset_s) / self.bar_s() + 1.0
+    }
+    /// Number of whole or partial bars that hold audio.
+    pub fn bar_count(&self) -> u32 {
+        self.s_to_bar(self.length_s).ceil().max(1.0) as u32 - 1
+    }
+    /// "97.1" style position: bar and beat, both 1-based.
+    pub fn bar_beat(&self, s: f64) -> (i64, u32) {
+        let b = self.s_to_bar(s);
+        let bar = b.floor() as i64;
+        let beat = ((b - b.floor()) * self.beats_per_bar as f64).floor() as u32 + 1;
+        (bar, beat.min(self.beats_per_bar))
+    }
+    pub fn track(&self, id: u32) -> Option<&Track> {
+        self.tracks.iter().find(|t| t.id == id)
+    }
+    pub fn track_mut(&mut self, id: u32) -> Option<&mut Track> {
+        self.tracks.iter_mut().find(|t| t.id == id)
+    }
+    pub fn section_at_bar(&self, bar: f64) -> Option<&Section> {
+        self.sections.iter().find(|s| bar >= s.start_bar && bar < s.end_bar)
+    }
+
+    pub fn load(song_dir: &Path) -> Result<Song, Error> {
+        let path = song_dir.join(SONG_FILE);
+        let text = std::fs::read_to_string(&path).map_err(|source| Error::Io { path: path.clone(), source })?;
+        serde_json::from_str(&text).map_err(|source| Error::Json { path, source })
+    }
+
+    /// Writes the document atomically (temp file + rename).
+    pub fn save(&self, song_dir: &Path) -> Result<(), Error> {
+        let path = song_dir.join(SONG_FILE);
+        let tmp = song_dir.join(format!("{SONG_FILE}.tmp"));
+        let text = serde_json::to_string_pretty(self).map_err(|source| Error::Json { path: path.clone(), source })?;
+        std::fs::write(&tmp, text).map_err(|source| Error::Io { path: tmp.clone(), source })?;
+        std::fs::rename(&tmp, &path).map_err(|source| Error::Io { path, source })
+    }
+}
+
+/// Parses the BPM out of a stem zip name: "Ride the Light Stems (133BPM).zip" → 133.0,
+/// "Desert Journey Stems (110.99999999999999BPM).zip" → 111.0 (float noise in the name is rounded to
+/// 0.001 BPM).
+pub fn bpm_from_name(name: &str) -> Option<f64> {
+    let upper = name.to_uppercase();
+    let end = upper.find("BPM)")?;
+    let start = upper[..end].rfind('(')? + 1;
+    let v: f64 = name[start..end].trim().parse().ok()?;
+    if !(30.0..=300.0).contains(&v) {
+        return None;
+    }
+    Some((v * 1000.0).round() / 1000.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn song() -> Song {
+        Song {
+            name: "T".into(),
+            album: "A".into(),
+            sample_rate: 48_000,
+            length_s: 295.016,
+            bpm: 121.0,
+            beats_per_bar: 4,
+            bar1_offset_s: 0.115,
+            sync_mode: SyncMode::FixedTempo,
+            sync: None,
+            tracks: vec![],
+            sections: vec![],
+            imported_from: None,
+            click: Click::default(),
+            notes: vec![],
+            master_db: -6.0,
+            practice: Default::default(),
+        }
+    }
+
+    #[test]
+    fn bpm_from_zip_names() {
+        assert_eq!(bpm_from_name("The Fellowship Stems (121BPM).zip"), Some(121.0));
+        assert_eq!(bpm_from_name("Desert Journey Stems (110.99999999999999BPM).zip"), Some(111.0));
+        assert_eq!(bpm_from_name("Hyperscore (full) Stems (125.00000000000001BPM).zip"), Some(125.0));
+        assert_eq!(bpm_from_name("The Fellowship Stems.zip"), None);
+        assert_eq!(bpm_from_name("Mark Bowen (Cover) Stems (74BPM).zip"), Some(74.0));
+    }
+
+    #[test]
+    fn bar_time_round_trip() {
+        let s = song();
+        assert!((s.bar_to_s(1.0) - 0.115).abs() < 1e-12);
+        assert!((s.bar_to_s(97.0) - (0.115 + 96.0 * 240.0 / 121.0)).abs() < 1e-9);
+        for b in [1.0, 2.5, 82.0, 149.25] {
+            assert!((s.s_to_bar(s.bar_to_s(b)) - b).abs() < 1e-9);
+        }
+        assert_eq!(s.bar_beat(s.bar_to_s(97.0) + 0.001), (97, 1));
+        assert_eq!(s.bar_beat(s.bar_to_s(94.0) + 2.0 * 60.0 / 121.0 + 0.001), (94, 3));
+        assert_eq!(s.bar_count(), 149);
+    }
+
+    #[test]
+    fn roles_from_stem_names() {
+        assert_eq!(Role::from_stem_name("0 Lead Vocals.wav"), Role::LeadVocal);
+        assert_eq!(Role::from_stem_name("1 Backing Vocals.wav"), Role::BackingVocal);
+        assert_eq!(Role::from_stem_name("5 Keyboard.wav"), Role::Keys);
+        assert_eq!(Role::from_stem_name("Breed Not Like Me (Cover) (Percussion).wav"), Role::Percussion);
+    }
+
+    fn total(c: &[Clip]) -> f64 {
+        c.iter().map(|c| c.len_s).sum()
+    }
+
+    #[test]
+    fn split_keeps_audio_continuous() {
+        let mut c = vec![Clip { fade_in_s: 1.0, fade_out_s: 2.0, ..Clip::whole(100.0) }];
+        assert_eq!(clip_edit::split(&mut c, 40.0), 1);
+        assert_eq!(c.len(), 2);
+        assert_eq!((c[0].start_s, c[0].len_s, c[0].fade_in_s, c[0].fade_out_s), (0.0, 40.0, 1.0, 0.0));
+        assert_eq!((c[1].start_s, c[1].src_s, c[1].len_s, c[1].fade_in_s, c[1].fade_out_s), (40.0, 40.0, 60.0, 0.0, 2.0));
+        assert_eq!(clip_edit::split(&mut c, 40.0), 0, "already split there");
+        assert_eq!(total(&c), 100.0);
+    }
+
+    #[test]
+    fn cut_removes_a_range_across_clips() {
+        let mut c = vec![Clip::whole(100.0)];
+        clip_edit::split(&mut c, 50.0);
+        clip_edit::cut(&mut c, 30.0, 60.0);
+        assert_eq!(c.len(), 2);
+        assert_eq!((c[0].start_s, c[0].end_s()), (0.0, 30.0));
+        assert_eq!((c[1].start_s, c[1].src_s, c[1].end_s()), (60.0, 60.0, 100.0));
+        // Cutting where nothing plays changes nothing.
+        assert_eq!(clip_edit::cut(&mut c, 35.0, 55.0), 0);
+    }
+
+    #[test]
+    fn mute_region_splits_and_mutes_only_inside() {
+        let mut c = vec![Clip::whole(100.0)];
+        assert_eq!(clip_edit::mute(&mut c, 10.0, 20.0, true), 1);
+        assert_eq!(c.iter().map(|c| c.mute).collect::<Vec<_>>(), vec![false, true, false]);
+        assert_eq!(total(&c), 100.0);
+    }
+
+    #[test]
+    fn trim_stops_at_the_file_and_the_neighbours() {
+        let mut c = vec![Clip::whole(100.0)];
+        clip_edit::cut(&mut c, 40.0, 60.0);
+        // The first clip can't grow into the second, nor before the file's start.
+        assert_eq!(clip_edit::trim(&mut c, 0, Some(-5.0), Some(80.0), 100.0), (0.0, 60.0));
+        // Shrink the second clip from the top: its source moves with it.
+        assert_eq!(clip_edit::trim(&mut c, 1, Some(70.0), None, 100.0), (70.0, 100.0));
+        assert_eq!(c[1].src_s, 70.0);
+        // ...and it can grow back only as far as the first clip's end.
+        assert_eq!(clip_edit::trim(&mut c, 1, Some(10.0), Some(200.0), 100.0), (60.0, 100.0));
+        assert_eq!(c[1].src_s, 60.0);
+    }
+
+    #[test]
+    fn fades_fit_inside_the_clip() {
+        let mut c = Clip::whole(10.0);
+        clip_edit::set_fades(&mut c, Some(4.0), Some(8.0));
+        assert_eq!((c.fade_in_s, c.fade_out_s), (2.0, 8.0));
+        clip_edit::set_fades(&mut c, Some(9.0), None);
+        assert_eq!((c.fade_in_s, c.fade_out_s), (9.0, 1.0));
+    }
+
+    #[test]
+    fn fade_out_mid_clip_then_silence() {
+        // Whole 100 s file; fade out 32..34 s, silent until 50 s, back after.
+        let mut v = vec![Clip::whole(100.0)];
+        clip_edit::fade_out(&mut v, 32.0, 34.0, Some(50.0)).unwrap();
+        let spans: Vec<(f64, f64)> = v.iter().map(|c| (c.start_s, c.end_s())).collect();
+        assert_eq!(spans, vec![(0.0, 32.0), (32.0, 34.0), (50.0, 100.0)]);
+        assert_eq!(v[1].fade_out_s, 2.0);
+        assert_eq!(v[1].src_s, 32.0);
+        // Default: silent for the rest of the clip.
+        let mut v = vec![Clip::whole(100.0)];
+        clip_edit::fade_out(&mut v, 32.0, 34.0, None).unwrap();
+        assert_eq!(v.last().unwrap().end_s(), 34.0);
+    }
+
+    #[test]
+    fn remove_time_closes_the_gap() {
+        // One clip 0–100 s, and a second clip 120–150 s.
+        let mut v = vec![Clip::whole(100.0), Clip { start_s: 120.0, src_s: 120.0, ..Clip::whole(30.0) }];
+        clip_edit::remove_time(&mut v, 40.0, 60.0);
+        assert_eq!(v.len(), 3);
+        assert_eq!((v[0].start_s, v[0].len_s), (0.0, 40.0));
+        // The audio from 60 s now plays at 40 s.
+        assert_eq!((v[1].start_s, v[1].src_s, v[1].len_s), (40.0, 60.0, 40.0));
+        assert_eq!((v[2].start_s, v[2].src_s), (100.0, 120.0));
+    }
+
+    #[test]
+    fn fade_in_mid_clip_after_silence() {
+        let mut v = vec![Clip::whole(100.0)];
+        clip_edit::fade_in(&mut v, 20.0, 23.0, Some(10.0)).unwrap();
+        let spans: Vec<(f64, f64)> = v.iter().map(|c| (c.start_s, c.end_s())).collect();
+        assert_eq!(spans, vec![(0.0, 10.0), (20.0, 23.0), (23.0, 100.0)]);
+        assert_eq!(v[1].fade_in_s, 3.0);
+        assert!(clip_edit::fade_in(&mut vec![], 1.0, 2.0, None).is_err());
+    }
+
+    #[test]
+    fn old_songs_load_without_clips() {
+        let json = r#"{"id":1,"name":"Drums","role":"drums","source":"stem","file":"audio/d.wav","gain_db":0.0,"mute":false,"solo":false}"#;
+        let t: Track = serde_json::from_str(json).unwrap();
+        assert!(t.clips.is_none());
+    }
+
+    #[test]
+    fn save_and_load() {
+        let dir = std::env::temp_dir().join(format!("starfire-model-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = song();
+        s.save(&dir).unwrap();
+        assert_eq!(Song::load(&dir).unwrap(), s);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn positions_and_snap() {
+        use super::*;
+        assert_eq!(fmt_position(17.0, 4), "bar 17");
+        assert_eq!(fmt_position(16.75, 4), "bar 16 beat 4");
+        assert_eq!(fmt_position(16.875, 4), "bar 16 beat 4½");
+        assert_eq!(fmt_position(16.0625, 4), "bar 16 beat 1¼");
+        assert_eq!(Snap::Beat.apply(16.8, 4), 16.75);
+        assert_eq!(Snap::Bar.apply(16.6, 4), 17.0);
+        assert_eq!(Snap::Off.apply(16.61, 4), 16.61);
+        let s = Section { name: "A".into(), start_bar: 16.75, end_bar: 33.0, note: String::new() };
+        assert_eq!(s.span(4), "bar 16 beat 4 → bar 33");
+        let w = Section { start_bar: 17.0, ..s };
+        assert_eq!(w.span(4), "bars 17–32");
+        // Old song files stored whole bars as integers.
+        let old: Section = serde_json::from_str(r#"{"name":"V","start_bar":17,"end_bar":33}"#).unwrap();
+        assert_eq!(old.end_bar, 33.0);
+    }
+}

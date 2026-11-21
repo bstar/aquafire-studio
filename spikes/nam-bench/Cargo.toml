@@ -1,0 +1,11 @@
+[package]
+name = "spike-nam-bench"
+description = "M0 spike: NAM inference cost with nam-rs at 48 kHz in realtime-sized blocks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+nam-rs = "0.4"

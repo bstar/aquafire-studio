@@ -1,0 +1,48 @@
+07:38:46 STAR/FIRE Scarlett sweep · results in /home/bstar/projects/starfire/spikes/scarlett-sweep-20261121-0738.txt
+07:38:53 ── probe (stock settings)  [disable-tsched=True]
+07:38:59      512 frames (10.67 ms) · 4 s · level -28.8 dBFS · noise 0.00007 · xruns 0 · CLEAN
+07:39:06 ── stock (IRQ, period 1024 × 3)  [disable-tsched=True]
+07:39:22      256 frames ( 5.33 ms) · 15 s · level -28.8 dBFS · noise 0.00007 · xruns 0 · 70 GLITCHES at 0.56s 0.59s 0.67s 1.12s 1.20s 1.30s 1.33s 1.49s
+07:39:39      128 frames ( 2.67 ms) · 15 s · level -28.8 dBFS · noise 0.00008 · xruns 0 · 137 GLITCHES at 1.23s 1.26s 1.29s 1.36s 1.41s 1.95s 2.17s 2.21s
+07:39:55       64 frames ( 1.33 ms) · 15 s · level -28.9 dBFS · noise 0.00008 · xruns 0 · 127 GLITCHES at 0.01s 0.08s 0.18s 0.28s 0.34s 0.44s 0.56s 0.87s
+07:40:02 ── IRQ period 64 × 2  [disable-tsched=True period-num=2 period-size=64]
+07:40:19       64 frames ( 1.33 ms) · 15 s · level -28.9 dBFS · noise 0.00008 · xruns 0 · 108 GLITCHES at 0.23s 0.27s 0.41s 0.47s 0.53s 0.61s 0.69s 0.73s
+07:40:35       64 frames ( 1.33 ms) · 15 s · level -28.8 dBFS · noise 0.00008 · xruns 0 · 72 GLITCHES at 0.36s 0.40s 0.48s 0.55s 0.62s 0.71s 0.76s 2.24s
+07:40:52       64 frames ( 1.33 ms) · 15 s · level -28.8 dBFS · noise 0.00008 · xruns 0 · 110 GLITCHES at 0.66s 0.73s 0.81s 0.85s 0.91s 0.94s 0.97s 1.04s
+07:40:59 ── IRQ period 64 × 3  [disable-tsched=True period-num=3 period-size=64]
+07:41:16       64 frames ( 1.33 ms) · 15 s · level -28.9 dBFS · noise 0.00008 · xruns 0 · 123 GLITCHES at 0.04s 0.11s 0.21s 0.28s 0.38s 0.43s 0.48s 0.69s
+07:41:32       64 frames ( 1.33 ms) · 15 s · level -28.9 dBFS · noise 0.00008 · xruns 0 · 132 GLITCHES at 0.01s 0.50s 0.65s 0.73s 0.76s 0.89s 0.93s 0.96s
+07:41:49       64 frames ( 1.33 ms) · 15 s · level -28.9 dBFS · noise 0.00008 · xruns 0 · 136 GLITCHES at 0.01s 0.08s 0.17s 0.42s 0.57s 0.62s 0.66s 0.79s
+07:41:56 ── IRQ period 48 × 4 (USB ms)  [disable-tsched=True period-num=4 period-size=48]
+07:42:12       48 frames ( 1.00 ms) · 15 s · level -28.9 dBFS · noise 0.00008 · xruns 0 · 48 GLITCHES at 0.36s 0.42s 0.75s 0.87s 0.93s 1.00s 1.20s 1.28s
+07:42:29       48 frames ( 1.00 ms) · 15 s · level -28.9 dBFS · noise 0.00009 · xruns 0 · 74 GLITCHES at 4.59s 4.67s 4.70s 4.77s 4.82s 4.90s 4.93s 4.96s
+07:42:45       48 frames ( 1.00 ms) · 15 s · level -28.9 dBFS · noise 0.00007 · xruns 0 · 25 GLITCHES at 12.38s 12.45s 12.49s 12.76s 12.82s 12.96s 13.01s 13.07s
+07:42:52 ── IRQ period 32 × 4  [disable-tsched=True period-num=4 period-size=32]
+07:43:09       32 frames ( 0.67 ms) · 15 s · level -28.9 dBFS · noise 0.00007 · xruns 0 · CLEAN
+07:43:26       32 frames ( 0.67 ms) · 15 s · level -28.9 dBFS · noise 0.00008 · xruns 2 · 81 GLITCHES at 0.01s 0.07s 0.15s 0.22s 0.26s 0.42s 0.46s 0.62s
+07:43:42       32 frames ( 0.67 ms) · 15 s · level -28.9 dBFS · noise 0.00008 · xruns 1 · 117 GLITCHES at 0.05s 0.11s 0.59s 0.69s 0.77s 1.10s 1.29s 1.33s
+07:43:49 ── IRQ period 64 × 3, no batch  [disable-batch=True disable-tsched=True period-num=3 period-size=64]
+07:44:06       64 frames ( 1.33 ms) · 15 s · level -28.9 dBFS · noise 0.00008 · xruns 0 · 117 GLITCHES at 0.04s 0.06s 0.19s 0.24s 0.32s 0.34s 0.51s 2.21s
+07:44:22       64 frames ( 1.33 ms) · 15 s · level -28.9 dBFS · noise 0.00008 · xruns 0 · 165 GLITCHES at 0.47s 0.50s 0.53s 0.59s 0.65s 0.79s 0.85s 0.89s
+07:44:39       64 frames ( 1.33 ms) · 15 s · level -28.9 dBFS · noise 0.00007 · xruns 0 · 100 GLITCHES at 0.02s 0.07s 0.14s 0.24s 0.40s 0.46s 0.55s 0.60s
+07:44:46 ── timer, headroom 0  [disable-tsched=False]
+07:45:03      256 frames ( 5.33 ms) · 15 s · level -28.9 dBFS · noise 0.00007 · xruns 19 · 87 GLITCHES at 0.13s 0.38s 0.67s 0.86s 0.93s 1.51s 1.56s 1.65s
+07:45:19      128 frames ( 2.67 ms) · 15 s · level -28.9 dBFS · noise 0.00007 · xruns 9 · 59 GLITCHES at 0.10s 0.27s 0.46s 0.50s 0.57s 0.67s 0.71s 0.83s
+07:45:36       64 frames ( 1.33 ms) · 15 s · level -28.9 dBFS · noise 0.00008 · xruns 33 · 121 GLITCHES at 0.05s 0.14s 0.18s 0.23s 0.27s 0.32s 0.39s 0.43s
+07:45:43 ── timer, headroom 128  [disable-tsched=False headroom=128]
+07:46:00      256 frames ( 5.33 ms) · 15 s · level -28.9 dBFS · noise 0.00007 · xruns 15 · 60 GLITCHES at 0.38s 0.59s 1.08s 1.13s 1.61s 2.22s 2.27s 2.35s
+07:46:16      128 frames ( 2.67 ms) · 15 s · level -28.9 dBFS · noise 0.00007 · xruns 14 · 63 GLITCHES at 0.62s 0.75s 1.80s 2.48s 2.55s 2.61s 2.76s 2.84s
+07:46:33       64 frames ( 1.33 ms) · 15 s · level -28.9 dBFS · noise 0.00007 · xruns 14 · 42 GLITCHES at 0.59s 0.63s 0.66s 0.78s 1.83s 1.87s 2.76s 2.82s
+07:46:40 ── timer, headroom 256  [disable-tsched=False headroom=256]
+07:46:57      256 frames ( 5.33 ms) · 15 s · level -28.9 dBFS · noise 0.00007 · xruns 13 · 23 GLITCHES at 0.53s 0.81s 1.94s 2.66s 2.87s 2.92s 3.06s 4.17s
+07:47:14      128 frames ( 2.67 ms) · 15 s · level -28.9 dBFS · noise 0.00007 · xruns 12 · 35 GLITCHES at 0.98s 2.15s 3.09s 3.13s 3.25s 3.32s 4.35s 4.39s
+07:47:30       64 frames ( 1.33 ms) · 15 s · level -28.9 dBFS · noise 0.00007 · xruns 12 · 30 GLITCHES at 0.87s 0.96s 2.06s 2.15s 3.22s 3.24s 3.31s 4.43s
+07:47:30 ══ confirming the best candidates with 60 s runs
+07:47:37 ── timer, headroom 256 (confirm)  [disable-tsched=False headroom=256]
+07:48:40      128 frames ( 2.67 ms) · 60 s · level -28.9 dBFS · noise 0.00007 · xruns 51 · 144 GLITCHES at 0.76s 0.84s 0.88s 0.91s 1.92s 2.00s 2.10s 3.04s
+07:49:42       64 frames ( 1.33 ms) · 60 s · level -28.9 dBFS · noise 0.00007 · xruns 51 · 101 GLITCHES at 0.97s 2.00s 2.12s 3.21s 3.25s 3.28s 4.34s 4.43s
+07:49:49 ── IRQ period 48 × 4 (USB ms) (confirm)  [disable-tsched=True period-num=4 period-size=48]
+07:50:50       48 frames ( 1.00 ms) · 60 s · level -28.9 dBFS · noise 0.00008 · xruns 0 · 183 GLITCHES at 4.36s 4.47s 4.55s 4.60s 4.81s 4.88s 4.92s 5.00s
+07:51:52       48 frames ( 1.00 ms) · 60 s · level -28.9 dBFS · noise 0.00008 · xruns 0 · 157 GLITCHES at 14.13s 14.37s 14.50s 14.56s 14.61s 14.65s 14.71s 14.74s
+07:51:52 ══ done
+07:51:56 cleanup: test rule removed, WirePlumber restarted, card profile HiFi

@@ -1,0 +1,1065 @@
+//! The realtime side: transport atomics and the mix renderer the audio callback calls.
+//!
+//! [`render_block`] never allocates, locks or blocks. It reads one `RenderState` snapshot per
+//! block (an `ArcSwap` guard), mixes the stems with their gains, adds the click, and advances the
+//! transport, wrapping at the loop end.
+
+use starfire_project::Audio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+
+#[derive(Debug, Clone, Default)]
+pub struct RenderState {
+    pub sample_rate: u32,
+    pub length_frames: u64,
+    /// Linear master gain (applied after the tracks and the click).
+    pub master_gain: f32,
+    pub tracks: Vec<RenderTrack>,
+    pub click: Option<ClickParams>,
+    /// Practice: the track being learnt (index into `tracks`) and its level while practising
+    /// (on top of its mix gain). Changes ramp across a block instead of clicking.
+    pub part: Option<(usize, f32)>,
+    /// Practice: playback speed (pitch kept). Anything outside 0.25..1 plays at normal speed.
+    pub speed: f64,
+    /// Practice: click before playback starts (and, if asked, before every loop pass).
+    pub count_in: Option<CountIn>,
+}
+
+impl RenderState {
+    fn speed(&self) -> f64 {
+        if (0.25..0.999).contains(&self.speed) { self.speed } else { 1.0 }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CountIn {
+    /// Length in song frames (whole bars).
+    pub frames: f64,
+    pub each_pass: bool,
+    /// The grid it clicks on (its gain is the click's), whether or not the click is on.
+    pub grid: ClickParams,
+}
+
+/// The practice part's gain over a run of frames: `g0` at its first frame, `step` per frame.
+#[derive(Debug, Clone, Copy)]
+struct PartGain {
+    idx: usize,
+    g0: f32,
+    step: f32,
+}
+
+impl PartGain {
+    /// The part at its target level (no ramp).
+    fn steady(state: &RenderState) -> Option<PartGain> {
+        state.part.map(|(idx, g)| PartGain { idx, g0: g, step: 0.0 })
+    }
+    fn at(self, frames: usize) -> PartGain {
+        PartGain { g0: self.g0 + self.step * frames as f32, ..self }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RenderTrack {
+    pub audio: Arc<Audio>,
+    /// Linear gain with mute and solo already applied (0 = silent).
+    pub gain: f32,
+    /// What plays, in time order, never overlapping; muted clips are left out.
+    pub clips: Vec<RenderClip>,
+}
+
+/// A clip in frames: `len` frames of the file from `src`, placed at song frame `start`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RenderClip {
+    pub start: u64,
+    pub src: u64,
+    pub len: u64,
+    pub fade_in: u64,
+    pub fade_out: u64,
+    pub gain: f32,
+}
+
+impl RenderClip {
+    pub fn whole(frames: u64) -> RenderClip {
+        RenderClip { start: 0, src: 0, len: frames, fade_in: 0, fade_out: 0, gain: 1.0 }
+    }
+}
+
+/// Fade curve: smoothstep, so fades start and end without a corner.
+#[inline]
+fn fade_curve(x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// Adds every track's clips for song frames `p0..p0 + out.len()` into `left`/`right`.
+fn mix_tracks(state: &RenderState, p0: u64, left: &mut [f32], right: &mut [f32], part: Option<PartGain>) {
+    let p1 = p0 + left.len() as u64;
+    for (ti, t) in state.tracks.iter().enumerate() {
+        let pg = part.filter(|p| p.idx == ti);
+        if t.gain == 0.0 || pg.is_some_and(|p| p.g0 <= 0.0 && p.step == 0.0) {
+            continue;
+        }
+        let ch = &t.audio.channels;
+        let (l_src, r_src) = (&ch[0], ch.get(1).unwrap_or(&ch[0]));
+        for c in &t.clips {
+            let (a, b) = (p0.max(c.start), p1.min(c.start + c.len));
+            if a >= b {
+                if c.start >= p1 {
+                    break;
+                }
+                continue;
+            }
+            for f in a..b {
+                let k = f - c.start;
+                let mut g = t.gain * c.gain;
+                if let Some(p) = pg {
+                    g *= (p.g0 + p.step * (f - p0) as f32).max(0.0);
+                }
+                if k < c.fade_in {
+                    g *= fade_curve(k as f32 / c.fade_in as f32);
+                }
+                let left_to_end = c.len - k;
+                if left_to_end <= c.fade_out {
+                    g *= fade_curve((left_to_end - 1) as f32 / c.fade_out as f32);
+                }
+                let s = (c.src + k) as usize;
+                let i = (f - p0) as usize;
+                if let Some(&x) = l_src.get(s) {
+                    left[i] += x * g;
+                    right[i] += r_src.get(s).copied().unwrap_or(x) * g;
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ClickParams {
+    pub bar1_frame: f64,
+    pub beat_frames: f64,
+    pub beats_per_bar: u32,
+    pub gain: f32,
+}
+
+/// Playback position and loop, shared between the UI and the audio thread.
+#[derive(Debug, Default)]
+pub struct Transport {
+    playing: AtomicBool,
+    position: AtomicU64,
+    /// Set by `locate`; the audio thread takes it at the next block.
+    pending_locate: AtomicU64,
+    has_pending: AtomicBool,
+    loop_start: AtomicU64,
+    loop_end: AtomicU64,
+    /// Frames that would have gone over full scale before the safety limiter caught them.
+    overs: AtomicU64,
+    /// Peak of the master output since the UI last read it, in 1/10000ths of full scale.
+    peak: AtomicU64,
+    /// App (listening) volume as f32 bits of its attenuation in dB, so the all-zero default is
+    /// 0 dB. It is applied after the meter and the safety limiter: it changes what you hear and
+    /// nothing else, never the mix, the meter or a bounce.
+    volume_cut_db: AtomicU32,
+    /// 1 − the linear volume the last block ended on (f32 bits, so the default is full volume).
+    /// Changes ramp from it across a block instead of clicking.
+    volume_applied_cut: AtomicU32,
+    /// Scrubbing: the UI holds the playhead and moves it; the audio follows like tape.
+    scrub: AtomicBool,
+    /// Where the UI has the playhead while scrubbing, frames.
+    scrub_target: AtomicU64,
+    /// Audio-thread state of a scrub: the read head (f64 bits, frames) and its level (f32 bits).
+    scrub_live: AtomicBool,
+    scrub_head: AtomicU64,
+    scrub_gain: AtomicU32,
+    /// Frames rendered since the scrub began (drives the grain windows) and where each of the
+    /// two overlapping grains started reading, frames.
+    scrub_phase: AtomicU64,
+    scrub_grain: [AtomicU64; 2],
+    /// The hand's motion: the last target the UI sent, when it came (scrub frames), after how
+    /// long without a new one the hand counts as still, and its speed (f64 bits, frames/frame).
+    scrub_last_target: AtomicU64,
+    scrub_last_step: AtomicU64,
+    scrub_still_after: AtomicU64,
+    scrub_vel: AtomicU64,
+    /// Whether the last block played (a start is when this was false), audio thread only.
+    was_playing: AtomicBool,
+    /// Song frames of count-in still to click (f64 bits; 0 = none).
+    count_in_left: AtomicU64,
+    /// 1 − the practice part gain the last block ended on (f32 bits, so the default is full).
+    part_applied: AtomicU32,
+    /// Slowed playback: the read head (f64 bits, song frames), frames rendered (drives the grain
+    /// windows) and where each of the two overlapping grains started reading.
+    stretch_live: AtomicBool,
+    stretch_head: AtomicU64,
+    stretch_phase: AtomicU64,
+    stretch_grain: [AtomicU64; 2],
+}
+
+impl Transport {
+    pub fn playing(&self) -> bool {
+        self.playing.load(Ordering::Relaxed)
+    }
+    pub fn set_playing(&self, on: bool) {
+        self.playing.store(on, Ordering::Relaxed);
+    }
+    /// Current position in frames.
+    pub fn position(&self) -> u64 {
+        if self.has_pending.load(Ordering::Acquire) { self.pending_locate.load(Ordering::Relaxed) } else { self.position.load(Ordering::Relaxed) }
+    }
+    pub fn locate(&self, frame: u64) {
+        self.pending_locate.store(frame, Ordering::Relaxed);
+        self.has_pending.store(true, Ordering::Release);
+    }
+    /// Start or continue a scrub: the playhead is held at `frame`. Audio plays while it moves,
+    /// at the speed and in the direction it moves, and fades out when it stops.
+    pub fn scrub_to(&self, frame: u64) {
+        self.scrub_target.store(frame, Ordering::Relaxed);
+        self.scrub.store(true, Ordering::Release);
+    }
+    /// Let go of the playhead at `frame`. If the transport is playing, it carries on from there
+    /// at normal speed; if not, it stays stopped there.
+    pub fn end_scrub(&self, frame: u64) {
+        self.locate(frame);
+        self.scrub.store(false, Ordering::Release);
+    }
+    pub fn scrubbing(&self) -> bool {
+        self.scrub.load(Ordering::Acquire)
+    }
+    /// `end == 0` turns the loop off.
+    pub fn set_loop(&self, start: u64, end: u64) {
+        self.loop_start.store(start, Ordering::Relaxed);
+        self.loop_end.store(end, Ordering::Relaxed);
+    }
+    /// Frames the safety limiter had to catch (0 means the mix stayed clean).
+    pub fn overs(&self) -> u64 {
+        self.overs.load(Ordering::Relaxed)
+    }
+    pub fn reset_overs(&self) {
+        self.overs.store(0, Ordering::Relaxed);
+    }
+    /// Master peak (0..1) since the last call; resets it.
+    pub fn take_peak(&self) -> f32 {
+        self.peak.swap(0, Ordering::Relaxed) as f32 / 10_000.0
+    }
+    /// App volume in dB (0 = full, [`VOLUME_OFF_DB`] or lower = silent).
+    pub fn volume_db(&self) -> f32 {
+        -f32::from_bits(self.volume_cut_db.load(Ordering::Relaxed))
+    }
+    pub fn set_volume_db(&self, db: f32) {
+        let cut = (-db).clamp(0.0, -VOLUME_OFF_DB);
+        self.volume_cut_db.store(cut.to_bits(), Ordering::Relaxed);
+    }
+    /// The app volume as a linear gain.
+    pub fn volume_gain(&self) -> f32 {
+        let db = self.volume_db();
+        if db <= VOLUME_OFF_DB { 0.0 } else { 10f32.powf(db / 20.0) }
+    }
+    /// Song frames of count-in still to come before the music starts, while counting in.
+    pub fn counting_in(&self) -> Option<f64> {
+        let left = f64::from_bits(self.count_in_left.load(Ordering::Relaxed));
+        (self.playing() && left > 0.0).then_some(left)
+    }
+    pub fn loop_range(&self) -> Option<(u64, u64)> {
+        let (a, b) = (self.loop_start.load(Ordering::Relaxed), self.loop_end.load(Ordering::Relaxed));
+        (b > a).then_some((a, b))
+    }
+}
+
+/// The bottom of the app volume: at or below this it is silent.
+pub const VOLUME_OFF_DB: f32 = -60.0;
+
+/// Click sound: a 15 ms decaying sine, 1.5 kHz on beat 1, 1 kHz on the others.
+fn click_sample(frames_since_beat: f64, accent: bool, sample_rate: f64) -> f32 {
+    let t = frames_since_beat / sample_rate;
+    if !(0.0..0.06).contains(&t) {
+        return 0.0;
+    }
+    let f = if accent { 1500.0 } else { 1000.0 };
+    ((2.0 * std::f64::consts::PI * f * t).sin() * (-t / 0.015).exp() * if accent { 0.9 } else { 0.6 }) as f32
+}
+
+/// The master's safety limiter: transparent below −1 dBFS, then a soft knee that can never
+/// exceed full scale. It is a guard against crackle, not a mastering limiter.
+#[inline]
+fn safety(x: f32) -> f32 {
+    const T: f32 = 0.891; // −1 dBFS
+    let a = x.abs();
+    if a <= T {
+        x
+    } else {
+        let y = T + (1.0 - T) * ((a - T) / (1.0 - T)).tanh();
+        y.copysign(x)
+    }
+}
+
+/// Scrub chunk: the read-head speed is constant within one.
+const SCRUB_CHUNK: usize = 256;
+/// Fastest scrub, times normal speed.
+const SCRUB_MAX_SPEED: f64 = 4.0;
+/// The held playhead arrives in steps (one per UI frame, and a screen pixel is ~0.1 s of song),
+/// so the head moves at the hand's speed, measured from how far and how often the steps come,
+/// plus a pull towards the target with this time constant (seconds) so it never drifts away.
+const SCRUB_PULL_S: f64 = 0.05;
+/// The hand counts as still once no step has come for 1.5 step intervals, kept between these
+/// (seconds). Still means silent: the playback is 100% the hand's.
+const SCRUB_STILL_MIN_S: f64 = 0.04;
+const SCRUB_STILL_MAX_S: f64 = 0.2;
+/// Fade in/out time when the hand starts or stops (seconds): quick, but no click.
+const SCRUB_FADE_S: f64 = 0.008;
+
+/// Scrub grain length, frames (≈43 ms at 48 kHz). Grains overlap by half, so a new one starts
+/// every `SCRUB_GRAIN / 2` frames.
+const SCRUB_GRAIN: u64 = 2048;
+
+/// How far a new grain may move from where the head is to line up with the old one (WSOLA),
+/// frames (10 ms at 48 kHz: a full cycle of anything above 100 Hz).
+const SCRUB_SEEK: usize = 480;
+/// How much of the overlap is compared when lining a grain up, frames.
+const SCRUB_MATCH: usize = 512;
+
+/// WSOLA: the start near `nominal` whose audio best matches what the fading-out grain is
+/// about to play (from `cont`), so the crossfade adds in phase instead of cancelling.
+fn wsola_start(state: &RenderState, nominal: u64, cont: u64) -> u64 {
+    const W: usize = SCRUB_MATCH + 2 * SCRUB_SEEK;
+    let lo = nominal.saturating_sub(SCRUB_SEEK as u64);
+    if nominal.abs_diff(cont) == 0 {
+        return nominal;
+    }
+    let (mut rl, mut rr) = ([0f32; SCRUB_MATCH], [0f32; SCRUB_MATCH]);
+    mix_tracks(state, cont, &mut rl, &mut rr, PartGain::steady(state));
+    let (mut cl, mut cr) = ([0f32; W], [0f32; W]);
+    mix_tracks(state, lo, &mut cl, &mut cr, PartGain::steady(state));
+    let (mut best, mut best_lag) = (f32::MIN, (nominal - lo) as usize);
+    // Coarse (every 2nd lag and sample) is plenty to find the right cycle.
+    let mut lag = 0;
+    while lag + SCRUB_MATCH <= W {
+        let (mut dot, mut en) = (0f32, 1e-9f32);
+        let mut j = 0;
+        while j < SCRUB_MATCH {
+            let c = cl[lag + j] + cr[lag + j];
+            dot += c * (rl[j] + rr[j]);
+            en += c * c;
+            j += 2;
+        }
+        let score = dot / en.sqrt();
+        if score > best {
+            (best, best_lag) = (score, lag);
+        }
+        lag += 2;
+    }
+    if best <= 0.0 {
+        return nominal; // silence or nothing alike: stay where the head is
+    }
+    lo + best_lag as u64
+}
+
+/// A grain that plays nothing (slowed playback starting from silence).
+const SILENT_GRAIN: u64 = u64::MAX;
+
+/// Adds the two overlapping grains' audio for the next `l.len()` frames (≤ [`SCRUB_CHUNK`], not
+/// crossing a grain start) into `l`/`r`. `phase` is frames since the grains began: grain
+/// `(phase / H) % 2` started most recently. Hann windows at half overlap sum to exactly 1.
+fn overlap_add(state: &RenderState, grain: [u64; 2], phase: u64, l: &mut [f32], r: &mut [f32], part: Option<PartGain>) {
+    const G: u64 = SCRUB_GRAIN;
+    const H: u64 = G / 2;
+    let c = l.len();
+    let offs = [phase % G, (phase + G - H) % G];
+    let (mut gl, mut gr) = ([0f32; SCRUB_CHUNK], [0f32; SCRUB_CHUNK]);
+    for v in 0..2 {
+        if grain[v] == SILENT_GRAIN {
+            continue;
+        }
+        gl[..c].fill(0.0);
+        gr[..c].fill(0.0);
+        mix_tracks(state, grain[v] + offs[v], &mut gl[..c], &mut gr[..c], part);
+        for j in 0..c {
+            let w = (std::f64::consts::PI * (offs[v] + j as u64) as f64 / G as f64).sin().powi(2) as f32;
+            l[j] += gl[j] * w;
+            r[j] += gr[j] * w;
+        }
+    }
+}
+
+/// The click at song frame `x` (fractional), with the song playing at `speed`: the click
+/// itself is never slowed, only spaced out.
+fn click_at(c: &ClickParams, frame: f64, speed: f64, sr: f64, before_bar1: bool) -> f32 {
+    let x = frame - c.bar1_frame;
+    if x < 0.0 && !before_bar1 {
+        return 0.0;
+    }
+    let beat = (x / c.beat_frames).floor();
+    let since = (x - beat * c.beat_frames) / speed;
+    let accent = (beat as i64).rem_euclid(c.beats_per_bar.max(1) as i64) == 0;
+    click_sample(since, accent, sr) * c.gain
+}
+
+/// One block of scrub audio, pitch kept. The read head chases the held playhead; the sound is
+/// made of short overlapping grains that each play the audio at normal speed from where the
+/// head was when the grain began (Hann windows, which sum to exactly 1 at half overlap). Moving
+/// faster or backwards changes where the grains come from, never their pitch.
+fn render_scrub(state: &RenderState, transport: &Transport, left: &mut [f32], right: &mut [f32]) {
+    const G: u64 = SCRUB_GRAIN;
+    const H: u64 = G / 2;
+    let sr = state.sample_rate as f64;
+    if !transport.scrub_live.swap(true, Ordering::Relaxed) {
+        let p = transport.position.load(Ordering::Relaxed);
+        transport.scrub_head.store((p as f64).to_bits(), Ordering::Relaxed);
+        transport.scrub_gain.store(0f32.to_bits(), Ordering::Relaxed);
+        transport.scrub_phase.store(0, Ordering::Relaxed);
+        // Grain 1 is mid-way through at the start; it reads the same spot as grain 0.
+        transport.scrub_grain[1].store(p.saturating_sub(H), Ordering::Relaxed);
+        // Where it was grabbed counts as the last step, long ago: the hand starts still.
+        // The first target is the grab itself, not a move (the UI's playhead is a frame or so
+        // behind the audio, and the section map grabs by jumping): it is silent.
+        let grab = transport.scrub_target.load(Ordering::Relaxed);
+        transport.scrub_last_target.store(grab, Ordering::Relaxed);
+        transport.scrub_last_step.store(0, Ordering::Relaxed);
+        transport.scrub_still_after.store(0, Ordering::Relaxed);
+        transport.scrub_vel.store(0f64.to_bits(), Ordering::Relaxed);
+    }
+    let mut head = f64::from_bits(transport.scrub_head.load(Ordering::Relaxed));
+    let mut gain = f32::from_bits(transport.scrub_gain.load(Ordering::Relaxed));
+    let mut phase = transport.scrub_phase.load(Ordering::Relaxed);
+    let mut grain = [0, 1].map(|v| transport.scrub_grain[v].load(Ordering::Relaxed));
+    let target_u = transport.scrub_target.load(Ordering::Relaxed).min(state.length_frames);
+    let target = target_u as f64;
+    // A new step from the UI: the hand's speed is its size over the time since the last one.
+    let mut vel = f64::from_bits(transport.scrub_vel.load(Ordering::Relaxed));
+    let mut last_step = transport.scrub_last_step.load(Ordering::Relaxed);
+    let mut still_after = transport.scrub_still_after.load(Ordering::Relaxed);
+    let last_target = transport.scrub_last_target.load(Ordering::Relaxed);
+    if target_u != last_target {
+        // The first step after holding still is timed as one screen frame (60 Hz); the time it
+        // was held says nothing about how fast it is now moving.
+        let was_moving = phase - last_step < still_after;
+        let dt = if was_moving { phase - last_step } else { (sr / 60.0) as u64 };
+        let dt = dt.clamp(left.len().max(1) as u64, (SCRUB_STILL_MAX_S * sr) as u64);
+        vel = (target - last_target as f64) / dt as f64;
+        still_after = ((1.5 * dt as f64) as u64).clamp((SCRUB_STILL_MIN_S * sr) as u64, (SCRUB_STILL_MAX_S * sr) as u64);
+        last_step = phase;
+        transport.scrub_last_target.store(target_u, Ordering::Relaxed);
+    }
+    let vol = transport.volume_gain();
+    transport.volume_applied_cut.store((1.0 - vol).to_bits(), Ordering::Relaxed);
+    let mut src = [[0f32; SCRUB_CHUNK]; 2]; // L/R
+    let mut block_peak = 0f32;
+    let n = left.len();
+    let mut i = 0;
+    while i < n {
+        // A chunk never crosses a grain start.
+        let c = (n - i).min(SCRUB_CHUNK).min((H - phase % H) as usize);
+        if phase.is_multiple_of(H) {
+            let v = ((phase / H) % 2) as usize;
+            // The other grain is half-way and fading out; it plays on from here.
+            let cont = grain[1 - v] + H;
+            grain[v] = wsola_start(state, head.max(0.0).round() as u64, cont);
+        }
+        let moving = phase - last_step < still_after;
+        let max = SCRUB_MAX_SPEED * c as f64;
+        let adv = if moving {
+            (vel * c as f64 + (target - head) * (c as f64 / (SCRUB_PULL_S * sr)).min(1.0)).clamp(-max, max)
+        } else if gain == 0.0 {
+            target - head // still and faded out: the head can just sit on the target
+        } else {
+            0.0 // still, fading out: hold where the hand stopped
+        };
+        let fade = (1.0 / (SCRUB_FADE_S * sr)) as f32;
+        let g_step = (if moving { 1.0 - gain } else { -gain }).clamp(-fade, fade);
+        let [sl, sr_] = &mut src;
+        sl[..c].fill(0.0);
+        sr_[..c].fill(0.0);
+        overlap_add(state, grain, phase, &mut sl[..c], &mut sr_[..c], PartGain::steady(state));
+        for j in 0..c {
+            let (l, r) = (sl[j], sr_[j]);
+            gain = (gain + g_step).clamp(0.0, 1.0);
+            let (l, r) = (safety(l * state.master_gain * gain), safety(r * state.master_gain * gain));
+            block_peak = block_peak.max(l.abs()).max(r.abs());
+            left[i + j] = l * vol;
+            right[i + j] = r * vol;
+        }
+        head += adv;
+        phase += c as u64;
+        i += c;
+    }
+    transport.scrub_head.store(head.to_bits(), Ordering::Relaxed);
+    transport.scrub_gain.store(gain.to_bits(), Ordering::Relaxed);
+    transport.scrub_phase.store(phase, Ordering::Relaxed);
+    transport.scrub_vel.store(vel.to_bits(), Ordering::Relaxed);
+    transport.scrub_last_step.store(last_step, Ordering::Relaxed);
+    transport.scrub_still_after.store(still_after, Ordering::Relaxed);
+    for (slot, g) in transport.scrub_grain.iter().zip(grain) {
+        slot.store(g, Ordering::Relaxed);
+    }
+    transport.position.store(head.max(0.0).round() as u64, Ordering::Relaxed);
+    let p = (block_peak * 10_000.0) as u64;
+    if p > transport.peak.load(Ordering::Relaxed) {
+        transport.peak.store(p, Ordering::Relaxed);
+    }
+}
+
+/// Renders one block into `left`/`right` (same length) and advances the transport.
+pub fn render_block(state: &RenderState, transport: &Transport, left: &mut [f32], right: &mut [f32]) {
+    left.fill(0.0);
+    right.fill(0.0);
+    if transport.has_pending.swap(false, Ordering::AcqRel) {
+        transport.position.store(transport.pending_locate.load(Ordering::Relaxed), Ordering::Relaxed);
+        transport.stretch_live.store(false, Ordering::Relaxed);
+    }
+    if state.sample_rate == 0 {
+        return;
+    }
+    if transport.scrub.load(Ordering::Acquire) {
+        transport.stretch_live.store(false, Ordering::Relaxed);
+        render_scrub(state, transport, left, right);
+        return;
+    }
+    transport.scrub_live.store(false, Ordering::Relaxed);
+    let playing = transport.playing();
+    let started = playing && !transport.was_playing.swap(playing, Ordering::Relaxed);
+    if !playing {
+        transport.was_playing.store(false, Ordering::Relaxed);
+        transport.count_in_left.store(0f64.to_bits(), Ordering::Relaxed);
+        return;
+    }
+    let n = left.len();
+    let lp = transport.loop_range();
+    let sr = state.sample_rate as f64;
+    let speed = state.speed();
+    let mut count = f64::from_bits(transport.count_in_left.load(Ordering::Relaxed));
+    let mut live = transport.stretch_live.load(Ordering::Relaxed) && speed < 1.0;
+    if started {
+        count = state.count_in.map(|c| c.frames).unwrap_or(0.0);
+        live = false;
+    }
+    if state.count_in.is_none() {
+        count = 0.0;
+    }
+    // Where the song is, in song frames (fractional only while slowed).
+    let mut head = if live { f64::from_bits(transport.stretch_head.load(Ordering::Relaxed)) } else { transport.position.load(Ordering::Relaxed) as f64 };
+    let mut phase = transport.stretch_phase.load(Ordering::Relaxed);
+    let mut grain = [0, 1].map(|v| transport.stretch_grain[v].load(Ordering::Relaxed));
+    // The practice part's level ramps from where the last block left it.
+    let part = state.part.map(|(idx, target)| {
+        let g0 = 1.0 - f32::from_bits(transport.part_applied.load(Ordering::Relaxed));
+        transport.part_applied.store((1.0 - target).to_bits(), Ordering::Relaxed);
+        PartGain { idx, g0, step: (target - g0) / n.max(1) as f32 }
+    });
+    if state.part.is_none() {
+        transport.part_applied.store(0f32.to_bits(), Ordering::Relaxed);
+    }
+    let mut stopped = false;
+    let mut i = 0usize;
+    'block: while i < n {
+        if count > 0.0 {
+            // Count-in: only the click, on the grid, ending where the song starts.
+            let out = ((count / speed).ceil() as usize).clamp(1, n - i);
+            if let Some(ci) = state.count_in {
+                for j in 0..out {
+                    let v = click_at(&ci.grid, head - count + j as f64 * speed, speed, sr, true);
+                    left[i + j] += v;
+                    right[i + j] += v;
+                }
+            }
+            count -= out as f64 * speed;
+            if count < 1e-6 {
+                count = 0.0;
+            }
+            live = false;
+            i += out;
+            continue;
+        }
+        if speed >= 1.0 {
+            // Normal speed: straight from the clips, in runs that don't cross the loop end or the
+            // end of the song.
+            let mut p = head.round() as u64;
+            while i < n {
+                if let Some((a, b)) = lp
+                    && p >= b
+                {
+                    p = a;
+                    if let Some(ci) = state.count_in.filter(|c| c.each_pass) {
+                        count = ci.frames;
+                        head = p as f64;
+                        continue 'block;
+                    }
+                }
+                let room = match lp {
+                    Some((_, b)) => b - p,
+                    None if p >= state.length_frames => {
+                        stopped = true;
+                        break;
+                    }
+                    None => state.length_frames - p,
+                };
+                let run = ((n - i) as u64).min(room) as usize;
+                mix_tracks(state, p, &mut left[i..i + run], &mut right[i..i + run], part.map(|g| g.at(i)));
+                if let Some(c) = state.click {
+                    for j in 0..run {
+                        let v = click_at(&c, (p + j as u64) as f64, 1.0, sr, false);
+                        left[i + j] += v;
+                        right[i + j] += v;
+                    }
+                }
+                i += run;
+                p += run as u64;
+            }
+            head = p as f64;
+            if lp.is_none() && p >= state.length_frames {
+                stopped = true;
+            }
+            break;
+        }
+        // Slowed: overlapping grains, each playing the audio at normal speed from where the head
+        // was when it began, lined up with the one before (WSOLA). The head moves at `speed`.
+        const H: u64 = SCRUB_GRAIN / 2;
+        if !live {
+            phase = 0;
+            grain = [SILENT_GRAIN; 2];
+            live = true;
+        }
+        while i < n {
+            if let Some((a, b)) = lp
+                && head >= b as f64
+            {
+                if let Some(ci) = state.count_in.filter(|c| c.each_pass) {
+                    head = a as f64;
+                    count = ci.frames;
+                    live = false;
+                    continue 'block;
+                }
+                head = a as f64 + (head - b as f64);
+            }
+            if lp.is_none() && head >= state.length_frames as f64 {
+                stopped = true;
+                break 'block;
+            }
+            let c = (n - i).min(SCRUB_CHUNK).min((H - phase % H) as usize);
+            if phase.is_multiple_of(H) {
+                let v = ((phase / H) % 2) as usize;
+                let at = head.max(0.0).round() as u64;
+                grain[v] = if grain[1 - v] == SILENT_GRAIN { at } else { wsola_start(state, at, grain[1 - v] + H) };
+            }
+            overlap_add(state, grain, phase, &mut left[i..i + c], &mut right[i..i + c], part.map(|g| g.at(i)));
+            if let Some(ck) = state.click {
+                for j in 0..c {
+                    let v = click_at(&ck, head + j as f64 * speed, speed, sr, false);
+                    left[i + j] += v;
+                    right[i + j] += v;
+                }
+            }
+            head += c as f64 * speed;
+            phase += c as u64;
+            i += c;
+        }
+    }
+    if stopped {
+        transport.set_playing(false);
+        transport.was_playing.store(false, Ordering::Relaxed);
+    }
+    // Master, safety limiter, meter, then the listening volume (ramped from the last block's).
+    let target = transport.volume_gain();
+    let mut vol = 1.0 - f32::from_bits(transport.volume_applied_cut.load(Ordering::Relaxed));
+    let vol_step = (target - vol) / n.max(1) as f32;
+    transport.volume_applied_cut.store((1.0 - target).to_bits(), Ordering::Relaxed);
+    let mut overs = 0u64;
+    let mut block_peak = 0.0f32;
+    for i in 0..n {
+        let (l, r) = (left[i] * state.master_gain, right[i] * state.master_gain);
+        if l.abs() > 1.0 || r.abs() > 1.0 {
+            overs += 1;
+        }
+        let (l, r) = (safety(l), safety(r));
+        block_peak = block_peak.max(l.abs()).max(r.abs());
+        vol += vol_step;
+        left[i] = l * vol;
+        right[i] = r * vol;
+    }
+    transport.position.store(head.max(0.0).round() as u64, Ordering::Relaxed);
+    transport.count_in_left.store(count.to_bits(), Ordering::Relaxed);
+    transport.stretch_live.store(live && speed < 1.0, Ordering::Relaxed);
+    transport.stretch_head.store(head.to_bits(), Ordering::Relaxed);
+    transport.stretch_phase.store(phase, Ordering::Relaxed);
+    for (slot, g) in transport.stretch_grain.iter().zip(grain) {
+        slot.store(g, Ordering::Relaxed);
+    }
+    if overs > 0 {
+        transport.overs.fetch_add(overs, Ordering::Relaxed);
+    }
+    let p = (block_peak * 10_000.0) as u64;
+    if p > transport.peak.load(Ordering::Relaxed) {
+        transport.peak.store(p, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state(frames: usize) -> RenderState {
+        let audio = Arc::new(Audio { sample_rate: 48_000, channels: vec![vec![0.5; frames], vec![0.25; frames]] });
+        RenderState { sample_rate: 48_000, length_frames: frames as u64, master_gain: 1.0, tracks: vec![RenderTrack { audio, gain: 0.5, clips: vec![RenderClip::whole(frames as u64)] }], click: None, ..Default::default() }
+    }
+
+    /// A ramp, so where the read head is can be told from the sample values.
+    fn ramp_state(frames: usize) -> RenderState {
+        let ch: Vec<f32> = (0..frames).map(|i| i as f32 / frames as f32).collect();
+        let audio = Arc::new(Audio { sample_rate: 48_000, channels: vec![ch.clone(), ch] });
+        RenderState { sample_rate: 48_000, length_frames: frames as u64, master_gain: 1.0, tracks: vec![RenderTrack { audio, gain: 1.0, clips: vec![RenderClip::whole(frames as u64)] }], ..Default::default() }
+    }
+
+    #[test]
+    fn scrub_follows_the_held_playhead_then_fades_when_it_stops() {
+        let s = ramp_state(480_000);
+        let t = Transport::default();
+        t.locate(100_000);
+        let (mut l, mut r) = (vec![0.0; 256], vec![0.0; 256]);
+        render_block(&s, &t, &mut l, &mut r);
+        // Grab it, then move it 0.25 s further on: the head moves there, forwards, with sound.
+        t.scrub_to(100_000);
+        render_block(&s, &t, &mut l, &mut r);
+        t.scrub_to(112_000);
+        let mut heard = 0f32;
+        let mut last = t.position();
+        for _ in 0..200 {
+            render_block(&s, &t, &mut l, &mut r);
+            let pk = l.iter().fold(0f32, |m, x| m.max(x.abs()));
+            heard = heard.max(pk);
+            assert!(t.position() >= last, "forwards");
+            // Once the hand is still (silent) the head may jump straight to it.
+            assert!(pk < 1e-6 || t.position() - last <= 4 * 256 + 1, "at most 4x speed while heard");
+            last = t.position();
+        }
+        assert!(heard > 0.1);
+        assert!((t.position() as i64 - 112_000).abs() < 50, "at {}", t.position());
+        // Held still: silent, no hum.
+        render_block(&s, &t, &mut l, &mut r);
+        assert!(l.iter().all(|x| x.abs() < 1e-3), "still: {}", l[0]);
+        // Backwards plays backwards.
+        t.scrub_to(104_000);
+        render_block(&s, &t, &mut l, &mut r);
+        render_block(&s, &t, &mut l, &mut r);
+        assert!(t.position() < 112_000 && t.position() > 104_000, "moves back");
+        // Let go while playing: normal speed from where it was dropped.
+        t.set_playing(true);
+        t.end_scrub(200_000);
+        render_block(&s, &t, &mut l, &mut r);
+        assert_eq!(t.position(), 200_256);
+        assert!((l[0] - 200_000.0 / 480_000.0).abs() < 1e-4);
+    }
+
+    /// Counts upward zero crossings → frequency in Hz.
+    fn pitch_hz(x: &[f32], sr: f64) -> f64 {
+        let ups = x.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count();
+        ups as f64 * sr / x.len() as f64
+    }
+
+    #[test]
+    fn scrub_keeps_pitch_at_any_speed() {
+        let frames = 480_000;
+        let ch: Vec<f32> = (0..frames).map(|i| (2.0 * std::f64::consts::PI * 440.0 * i as f64 / 48_000.0).sin() as f32 * 0.5).collect();
+        let audio = Arc::new(Audio { sample_rate: 48_000, channels: vec![ch.clone(), ch] });
+        let s = RenderState { sample_rate: 48_000, length_frames: frames as u64, master_gain: 1.0, tracks: vec![RenderTrack { audio, gain: 1.0, clips: vec![RenderClip::whole(frames as u64)] }], ..Default::default() };
+        // `every`: the UI sends a new playhead every that many blocks, the way a drag arrives
+        // (one jump per screen frame, or per pixel when moving slowly).
+        for (speed, dir, every) in [(0.6, 1i64, 1), (2.0, 1, 1), (1.0, -1, 1), (1.0, 1, 3), (0.5, 1, 6)] {
+            let t = Transport::default();
+            let start = 200_000i64;
+            t.locate(start as u64);
+            let (mut l, mut r) = (vec![0.0; 256], vec![0.0; 256]);
+            render_block(&s, &t, &mut l, &mut r);
+            let mut out = Vec::new();
+            for b in 1..160 {
+                if b % every == 0 {
+                    let at = start + dir * (b as f64 * 256.0 * speed) as i64;
+                    t.scrub_to(at as u64);
+                }
+                render_block(&s, &t, &mut l, &mut r);
+                if b > 40 {
+                    let rms = (l.iter().map(|x| x * x).sum::<f32>() / 256.0).sqrt();
+                    assert!(rms > 0.2, "{speed}x every {every}: gap at block {b} ({rms:.2})");
+                    out.extend_from_slice(&l);
+                }
+            }
+            let hz = pitch_hz(&out, 48_000.0);
+            assert!((hz - 440.0).abs() < 440.0 * 0.01, "{speed}x dir {dir} every {every}: {hz:.0} Hz");
+            let peak = out.iter().fold(0f32, |m, x| m.max(x.abs()));
+            assert!(peak > 0.3 && peak <= 0.5 * 1.2, "{speed}x level {peak}");
+            let want = start + dir * (159.0 * 256.0 * speed) as i64;
+            assert!((t.position() as i64 - want).abs() < 4_000, "{speed}x every {every}: at {} want {want}", t.position());
+        }
+    }
+
+    #[test]
+    fn grabbing_the_playhead_while_playing_freezes_it_until_moved() {
+        let s = ramp_state(480_000);
+        let t = Transport::default();
+        t.set_playing(true);
+        let (mut l, mut r) = (vec![0.0; 256], vec![0.0; 256]);
+        for _ in 0..100 {
+            render_block(&s, &t, &mut l, &mut r);
+        }
+        // Grab it where it is and hold still: no sound, no movement, while still playing.
+        let at = t.position();
+        t.scrub_to(at);
+        for _ in 0..100 {
+            render_block(&s, &t, &mut l, &mut r);
+            assert!(l.iter().all(|x| x.abs() < 1e-6), "held still is silent");
+            assert_eq!(t.position(), at, "held still does not move");
+        }
+        // Move, then stop: silent within 50 ms of the last move.
+        t.scrub_to(at + 2_000);
+        render_block(&s, &t, &mut l, &mut r);
+        assert!(l.iter().any(|x| x.abs() > 0.01), "moving is heard");
+        for _ in 0..10 {
+            render_block(&s, &t, &mut l, &mut r);
+        }
+        assert!(l.iter().all(|x| x.abs() < 1e-6), "stopped is silent again");
+        assert_eq!(t.position(), at + 2_000);
+        // Let go: normal playback from there.
+        t.end_scrub(at + 2_000);
+        render_block(&s, &t, &mut l, &mut r);
+        assert_eq!(t.position(), at + 2_256);
+    }
+
+    #[test]
+    fn mixes_with_gain_and_advances() {
+        let s = state(1000);
+        let t = Transport::default();
+        t.set_playing(true);
+        let (mut l, mut r) = (vec![0.0; 64], vec![0.0; 64]);
+        render_block(&s, &t, &mut l, &mut r);
+        assert_eq!(l[0], 0.25);
+        assert_eq!(r[0], 0.125);
+        assert_eq!(t.position(), 64);
+    }
+
+    #[test]
+    fn app_volume_ramps_and_leaves_the_meter_alone() {
+        let s = state(10_000);
+        let t = Transport::default();
+        t.set_playing(true);
+        let (mut l, mut r) = (vec![0.0; 64], vec![0.0; 64]);
+        t.set_volume_db(-20.0);
+        render_block(&s, &t, &mut l, &mut r);
+        // The first block ramps from full volume down to the new one, no step.
+        assert!(l[0] > 0.24 && l[63] < 0.026 && l[63] > 0.024);
+        assert!((t.take_peak() - 0.25).abs() < 1e-3, "the meter shows the mix, not the listening level");
+        render_block(&s, &t, &mut l, &mut r);
+        assert!((l[0] - 0.025).abs() < 1e-4);
+        t.set_volume_db(VOLUME_OFF_DB);
+        render_block(&s, &t, &mut l, &mut r);
+        render_block(&s, &t, &mut l, &mut r);
+        assert!(l.iter().all(|v| *v == 0.0));
+    }
+
+    #[test]
+    fn clips_place_audio_and_leave_gaps_silent() {
+        let mut s = state(1000);
+        // File frames 500.. played at song frame 100, for 50 frames; nothing else.
+        s.tracks[0].clips = vec![RenderClip { start: 100, src: 500, len: 50, fade_in: 0, fade_out: 0, gain: 1.0 }];
+        let t = Transport::default();
+        t.set_playing(true);
+        let (mut l, mut r) = (vec![0.0; 200], vec![0.0; 200]);
+        render_block(&s, &t, &mut l, &mut r);
+        assert!(l[..100].iter().all(|v| *v == 0.0));
+        assert!(l[100..150].iter().all(|v| *v == 0.25));
+        assert!(l[150..].iter().all(|v| *v == 0.0));
+    }
+
+    #[test]
+    fn fades_ramp_smoothly_from_and_to_silence() {
+        let mut s = state(1000);
+        s.tracks[0].clips = vec![RenderClip { start: 0, src: 0, len: 200, fade_in: 100, fade_out: 50, gain: 1.0 }];
+        let t = Transport::default();
+        t.set_playing(true);
+        let (mut l, mut r) = (vec![0.0; 256], vec![0.0; 256]);
+        render_block(&s, &t, &mut l, &mut r);
+        assert_eq!(l[0], 0.0);
+        assert!(l[1] > 0.0 && l[1] < 0.001);
+        assert!(l[..100].windows(2).all(|w| w[1] >= w[0]), "fade in rises");
+        assert_eq!(l[120], 0.25);
+        assert!(l[150..200].windows(2).all(|w| w[1] <= w[0]), "fade out falls");
+        assert_eq!(l[199], 0.0, "ends at silence");
+    }
+
+    #[test]
+    fn clips_play_across_a_loop_wrap() {
+        let mut s = state(10_000);
+        s.tracks[0].clips = vec![RenderClip { start: 0, src: 0, len: 120, fade_in: 0, fade_out: 0, gain: 1.0 }];
+        let t = Transport::default();
+        t.set_playing(true);
+        t.set_loop(100, 200);
+        t.locate(150);
+        let (mut l, mut r) = (vec![0.0; 64], vec![0.0; 64]);
+        render_block(&s, &t, &mut l, &mut r);
+        // 150..200 is past the clip (silent), then 100..114 after the wrap plays.
+        assert!(l[..50].iter().all(|v| *v == 0.0));
+        assert!(l[50..64].iter().all(|v| *v == 0.25));
+    }
+
+    #[test]
+    fn loops_and_locates() {
+        let s = state(10_000);
+        let t = Transport::default();
+        t.set_playing(true);
+        t.set_loop(100, 164);
+        t.locate(150);
+        let (mut l, mut r) = (vec![0.0; 64], vec![0.0; 64]);
+        render_block(&s, &t, &mut l, &mut r);
+        // 150..164 then wraps to 100..150.
+        assert_eq!(t.position(), 150);
+    }
+
+    #[test]
+    fn stops_at_the_end_without_a_loop() {
+        let s = state(100);
+        let t = Transport::default();
+        t.set_playing(true);
+        let (mut l, mut r) = (vec![0.0; 128], vec![0.0; 128]);
+        render_block(&s, &t, &mut l, &mut r);
+        assert!(!t.playing());
+        assert_eq!(l[127], 0.0);
+    }
+
+    #[test]
+    fn safety_limiter_never_exceeds_full_scale_and_counts_overs() {
+        let audio = Arc::new(Audio { sample_rate: 48_000, channels: vec![vec![0.9; 256], vec![-0.9; 256]] });
+        // Two loud tracks: 1.8 before the limiter.
+        let s = RenderState { sample_rate: 48_000, length_frames: 256, master_gain: 1.0, tracks: vec![RenderTrack { audio: audio.clone(), gain: 1.0, clips: vec![RenderClip::whole(256)] }, RenderTrack { audio, gain: 1.0, clips: vec![RenderClip::whole(256)] }], click: None, ..Default::default() };
+        let t = Transport::default();
+        t.set_playing(true);
+        let (mut l, mut r) = (vec![0.0; 64], vec![0.0; 64]);
+        render_block(&s, &t, &mut l, &mut r);
+        assert!(l.iter().chain(r.iter()).all(|v| v.abs() <= 1.0));
+        assert!(l[0] > 0.95);
+        assert_eq!(t.overs(), 64, "one count per frame that went over");
+        // Below −1 dBFS the limiter does nothing.
+        assert_eq!(safety(0.5), 0.5);
+    }
+
+    #[test]
+    fn click_accents_bar_starts() {
+        let mut s = state(48_000 * 3);
+        s.tracks.clear();
+        s.click = Some(ClickParams { bar1_frame: 0.0, beat_frames: 24_000.0, beats_per_bar: 4, gain: 1.0 });
+        let t = Transport::default();
+        t.set_playing(true);
+        let (mut l, mut r) = (vec![0.0; 48_000], vec![0.0; 48_000]);
+        render_block(&s, &t, &mut l, &mut r);
+        let peak = |a: usize| l[a..a + 2000].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(peak(0) > 0.5 && peak(24_000) > 0.3 && peak(24_000) < peak(0));
+        assert!(peak(12_000) < 1e-6);
+    }
+
+    fn grid() -> ClickParams {
+        ClickParams { bar1_frame: 0.0, beat_frames: 24_000.0, beats_per_bar: 4, gain: 1.0 }
+    }
+
+    #[test]
+    fn count_in_clicks_a_bar_then_plays_from_the_playhead() {
+        let mut s = state(480_000);
+        s.count_in = Some(CountIn { frames: 96_000.0, each_pass: false, grid: grid() });
+        let t = Transport::default();
+        t.locate(192_000); // bar 3
+        t.set_playing(true);
+        let (mut l, mut r) = (vec![0.0; 96_000], vec![0.0; 96_000]);
+        render_block(&s, &t, &mut l, &mut r);
+        // A bar of click (accent first), no stems, playhead held.
+        let peak = |l: &[f32], a: usize| l[a..a + 2000].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(peak(&l, 0) > 0.5 && peak(&l, 24_000) > 0.3 && peak(&l, 24_000) < peak(&l, 0));
+        assert!(l[12_000].abs() < 1e-6, "no stems during the count-in");
+        assert_eq!(t.position(), 192_000);
+        assert!(t.counting_in().is_none(), "the count-in is over");
+        let (mut l, mut r) = (vec![0.0; 64], vec![0.0; 64]);
+        render_block(&s, &t, &mut l, &mut r);
+        assert_eq!(l[10], 0.25, "then the song");
+        assert_eq!(t.position(), 192_064);
+        // A locate while playing does not count in again; stopping and starting does.
+        t.locate(0);
+        render_block(&s, &t, &mut l, &mut r);
+        assert_eq!(l[10], 0.25);
+        t.set_playing(false);
+        render_block(&s, &t, &mut l, &mut r);
+        t.set_playing(true);
+        render_block(&s, &t, &mut l, &mut r);
+        assert!(t.counting_in().is_some());
+    }
+
+    #[test]
+    fn count_in_before_every_pass_when_asked() {
+        let mut s = state(480_000);
+        s.count_in = Some(CountIn { frames: 1_000.0, each_pass: true, grid: grid() });
+        let t = Transport::default();
+        t.set_loop(100, 600);
+        t.locate(100);
+        t.set_playing(true);
+        let (mut l, mut r) = (vec![0.0; 2_000], vec![0.0; 2_000]);
+        render_block(&s, &t, &mut l, &mut r);
+        // 1000 count-in, 500 song, wrap → 500 more count-in.
+        assert_eq!(l[1_200], 0.25);
+        assert_eq!(l[1_700], 0.0);
+        assert_eq!(t.position(), 100);
+        assert!(t.counting_in().is_some_and(|f| (f - 500.0).abs() < 1.0));
+    }
+
+    #[test]
+    fn slowed_playback_keeps_pitch_and_moves_at_the_speed() {
+        let frames = 480_000;
+        let ch: Vec<f32> = (0..frames).map(|i| (2.0 * std::f64::consts::PI * 440.0 * i as f64 / 48_000.0).sin() as f32 * 0.5).collect();
+        let audio = Arc::new(Audio { sample_rate: 48_000, channels: vec![ch.clone(), ch] });
+        for speed in [0.5, 0.75, 0.9] {
+            let s = RenderState { sample_rate: 48_000, length_frames: frames as u64, master_gain: 1.0, tracks: vec![RenderTrack { audio: audio.clone(), gain: 1.0, clips: vec![RenderClip::whole(frames as u64)] }], speed, ..Default::default() };
+            let t = Transport::default();
+            t.locate(100_000);
+            t.set_playing(true);
+            let (mut l, mut r) = (vec![0.0; 256], vec![0.0; 256]);
+            let mut out = Vec::new();
+            for b in 0..400 {
+                render_block(&s, &t, &mut l, &mut r);
+                if b > 10 {
+                    let rms = (l.iter().map(|x| x * x).sum::<f32>() / 256.0).sqrt();
+                    assert!(rms > 0.25, "{speed}x: dip at block {b} ({rms:.2})");
+                    out.extend_from_slice(&l);
+                }
+            }
+            let hz = pitch_hz(&out, 48_000.0);
+            assert!((hz - 440.0).abs() < 440.0 * 0.01, "{speed}x: {hz:.0} Hz");
+            let want = 100_000.0 + 400.0 * 256.0 * speed;
+            assert!((t.position() as f64 - want).abs() < 2.0, "{speed}x: at {} want {want}", t.position());
+        }
+    }
+
+    #[test]
+    fn slowed_click_is_spaced_out_not_stretched() {
+        let mut s = state(480_000);
+        s.tracks.clear();
+        s.click = Some(grid());
+        s.speed = 0.5;
+        let t = Transport::default();
+        t.set_playing(true);
+        let (mut l, mut r) = (vec![0.0; 96_000], vec![0.0; 96_000]);
+        render_block(&s, &t, &mut l, &mut r);
+        let peak = |a: usize| l[a..a + 1500].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        // Beats every 48 000 output frames at half speed; nothing at the normal-speed beat.
+        assert!(peak(0) > 0.5 && peak(48_000) > 0.3);
+        assert!(peak(24_000) < 1e-6);
+        // The click is still 15 ms long: silent 0.1 s after a beat.
+        assert!(peak(4_800) < 1e-3);
+    }
+
+    #[test]
+    fn practice_part_level_ramps_instead_of_stepping() {
+        let mut s = state(480_000);
+        s.part = Some((0, 1.0));
+        let t = Transport::default();
+        t.set_playing(true);
+        let (mut l, mut r) = (vec![0.0; 256], vec![0.0; 256]);
+        render_block(&s, &t, &mut l, &mut r);
+        assert_eq!(l[100], 0.25);
+        s.part = Some((0, 0.0));
+        render_block(&s, &t, &mut l, &mut r);
+        assert!(l[0] > 0.24 && l[255] < 0.002, "ramps down over the block");
+        assert!(l.windows(2).all(|w| w[1] <= w[0]));
+        render_block(&s, &t, &mut l, &mut r);
+        assert!(l.iter().all(|v| *v == 0.0), "then silent");
+    }
+}

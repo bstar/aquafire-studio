@@ -1,0 +1,342 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>STAR/FIRE · Practice</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&amp;family=Inter:wght@400;500;600&amp;family=JetBrains+Mono:wght@500;700&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0}
+a{color:#e6c384}a:hover{color:#ffa066}
+button{font-family:inherit}
+</style>
+</helmet>
+<div style="width: 1440px; height: 2560px; box-sizing: border-box; background: {{t.bg}}; color: {{t.text}}; font-family: Inter, system-ui, sans-serif; font-size: 14px; display: flex; flex-direction: column; overflow: hidden">
+
+<header style="height: 76px; flex-shrink: 0; display: flex; align-items: center; gap: 22px; padding: 0 24px; border-bottom: 1px solid {{t.line}}">
+<span style="font-family: Space Grotesk, sans-serif; font-weight: 700; font-size: 18px; letter-spacing: 0.32em; color: {{t.bright}}; white-space: nowrap">STAR/FIRE</span>
+<nav aria-label="Modes" style="display: flex; gap: 4px; padding: 4px; border-radius: 10px; background: {{t.panel}}">
+<sc-for list="{{modes}}" as="m" hint-placeholder-count="4">
+<button style="{{m.style}}">{{m.name}}</button>
+</sc-for>
+</nav>
+<div style="flex-grow: 1"></div>
+<span style="color: {{t.dim}}">Aquafire ›</span>
+<button style="{{songBtn}}">The Fellowship
+<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg>
+</button>
+<span style="font-family: JetBrains Mono, monospace; color: {{t.dim}}">121 BPM · 4/4</span>
+<button style="{{pill}}">Theme · {{themeName}}</button>
+</header>
+
+<div style="height: 76px; flex-shrink: 0; display: flex; align-items: center; gap: 12px; padding: 0 24px; border-bottom: 1px solid {{t.line}}; background: {{t.panel}}">
+<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="{{t.accent}}" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M12 2l2.6 6.9L22 9.3l-5.8 4.6L18.2 21 12 17l-6.2 4 2-7.1L2 9.3l7.4-.4z"></path></svg>
+<label style="flex-grow: 1; display: flex"><span style="position: absolute; left: -9999px">Tell STAR/FIRE what you want</span>
+<input placeholder="Tell STAR/FIRE what you want…" style="flex-grow: 1; height: 46px; box-sizing: border-box; padding: 0 16px; border-radius: 10px; border: 1px solid {{t.line}}; background: {{t.bg}}; color: {{t.text}}; font-family: inherit; font-size: 15px">
+</label>
+<sc-for list="{{suggest}}" as="s" hint-placeholder-count="3">
+<button style="{{pill}}">{{s}}</button>
+</sc-for>
+</div>
+
+<div style="display: flex; flex-grow: 1; min-height: 0">
+
+<div style="width: 948px; flex-shrink: 0; display: flex; flex-direction: column; border-right: 1px solid {{t.line}}">
+<div style="height: 110px; flex-shrink: 0; display: flex; border-bottom: 1px solid {{t.line}}">
+<div style="width: 260px; flex-shrink: 0; box-sizing: border-box; padding: 14px 18px; display: flex; flex-direction: column; gap: 6px; justify-content: center">
+<span style="font-family: Space Grotesk, sans-serif; font-weight: 700; color: {{t.bright}}; font-size: 18px">Whole song</span>
+<span style="color: {{t.dim}}; font-size: 12px">click a section to loop it</span>
+<span style="color: {{t.dim}}; font-size: 12px">drag inside it for a shorter loop</span>
+</div>
+<sc-for list="{{cols}}" as="c" hint-placeholder-count="8">
+<div style="width: 86px; flex-shrink: 0; box-sizing: border-box; padding: 10px 5px; display: flex; flex-direction: column; gap: 6px; align-items: center; background: {{c.headBg}}; border-radius: 10px 10px 0 0">
+<div style="width: 34px; height: 5px; border-radius: 3px; background: {{c.col}}"></div>
+<span style="font-weight: 600; color: {{t.bright}}; font-size: 12px; text-align: center; line-height: 1.2; height: 30px">{{c.name}}</span>
+<div style="display: flex; gap: 3px">
+<button style="{{c.mStyle}}">M</button>
+<button style="{{c.sStyle}}">S</button>
+<button style="{{c.rStyle}}">R</button>
+</div>
+<span style="font-family: JetBrains Mono, monospace; font-size: 10px; color: {{t.dim}}">{{c.vol}}</span>
+</div>
+</sc-for>
+</div>
+<div style="position: relative; flex-grow: 1">
+<svg width="948" height="{{LH}}" viewBox="0 0 948 {{LH}}" role="img" aria-label="Whole song with the solo looping and a shorter suggested loop inside it">
+<sc-for list="{{lanes}}" as="l" hint-placeholder-count="8">
+<rect x="{{l.x}}" y="0" width="86" height="{{LH}}" fill="{{l.bg}}"></rect>
+</sc-for>
+<sc-for list="{{barLines}}" as="b" hint-placeholder-count="19">
+<line x1="260" x2="948" y1="{{b.y}}" y2="{{b.y}}" stroke="{{t.text}}" stroke-opacity="0.06"></line>
+</sc-for>
+<rect x="260" y="{{loopY}}" width="688" height="{{loopH}}" fill="{{t.accent}}" fill-opacity="0.07"></rect>
+<rect x="260" y="{{hardY}}" width="688" height="{{hardH}}" fill="{{t.orange}}" fill-opacity="0.1"></rect>
+<sc-for list="{{sections}}" as="s" hint-placeholder-count="8">
+<g>
+<rect x="8" y="{{s.y}}" width="244" height="{{s.h}}" rx="10" fill="{{s.col}}" fill-opacity="{{s.op}}" stroke="{{s.col}}" stroke-opacity="{{s.bd}}" stroke-width="2"></rect>
+<text x="22" y="{{s.ty}}" font-size="16" font-weight="700" font-family="Space Grotesk, sans-serif" fill="{{s.ink}}">{{s.name}}</text>
+<text x="22" y="{{s.ty2}}" font-size="11" font-family="JetBrains Mono, monospace" fill="{{s.ink2}}">{{s.range}}</text>
+<text x="22" y="{{s.ty3}}" font-size="12" font-family="Inter, sans-serif" fill="{{s.ink2}}">{{s.note}}</text>
+</g>
+</sc-for>
+<rect x="150" y="{{hardTagY}}" width="98" height="20" rx="5" fill="{{t.orange}}"></rect>
+<text x="199" y="{{hardTextY}}" text-anchor="middle" font-size="10" font-weight="700" font-family="JetBrains Mono, monospace" fill="{{t.bg}}">98–101 · hard</text>
+<sc-for list="{{barTicks}}" as="b" hint-placeholder-count="19">
+<text x="246" y="{{b.ty}}" font-size="10" text-anchor="end" font-family="JetBrains Mono, monospace" fill="{{t.dim}}" fill-opacity="0.8">{{b.n}}</text>
+</sc-for>
+<sc-for list="{{clips}}" as="c" hint-placeholder-count="12">
+<g>
+<rect x="{{c.x}}" y="{{c.y}}" width="78" height="{{c.h}}" rx="6" fill="{{c.col}}" fill-opacity="0.12" stroke="{{c.col}}" stroke-opacity="0.5"></rect>
+<path d="{{c.wave}}" fill="{{c.col}}" fill-opacity="{{c.op}}"></path>
+</g>
+</sc-for>
+<line x1="260" x2="948" y1="{{loopY}}" y2="{{loopY}}" stroke="{{t.accent}}" stroke-dasharray="6 5" stroke-width="1.5"></line>
+<line x1="260" x2="948" y1="{{loopY2}}" y2="{{loopY2}}" stroke="{{t.accent}}" stroke-dasharray="6 5" stroke-width="1.5"></line>
+<line x1="8" x2="948" y1="{{playY}}" y2="{{playY}}" stroke="{{t.accent}}" stroke-width="2"></line>
+<rect x="172" y="{{playTagY}}" width="76" height="22" rx="6" fill="{{t.accent}}"></rect>
+<text x="210" y="{{playTextY}}" text-anchor="middle" font-size="12" font-weight="700" font-family="JetBrains Mono, monospace" fill="{{t.bg}}">94.3</text>
+</svg>
+</div>
+</div>
+
+<div style="flex-grow: 1; min-width: 0; box-sizing: border-box; padding: 18px; display: flex; flex-direction: column; gap: 16px">
+
+<section aria-label="Loop" style="{{card}}">
+<div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
+<span style="font-size: 11px; font-weight: 700; letter-spacing: 0.12em; padding: 4px 9px; border-radius: 4px; background: {{t.accent}}; color: {{t.bg}}">PRACTISING</span>
+<span style="font-family: Space Grotesk, sans-serif; font-size: 19px; font-weight: 600; color: {{t.bright}}">Solo · bars 82–112</span>
+</div>
+<span style="color: {{t.dim}}; font-size: 13px">pass 7 · nothing is recorded in Practice</span>
+<div style="display: flex; align-items: center; gap: 20px">
+<span style="font-family: JetBrains Mono, monospace; font-size: 96px; font-weight: 700; line-height: 1; color: {{t.bright}}">94.3</span>
+<div style="display: flex; flex-direction: column; gap: 10px">
+<span style="font-family: JetBrains Mono, monospace; font-size: 18px; color: {{t.dim}}">3:04.6</span>
+<div style="display: flex; gap: 8px" aria-label="Beat 3 of 4">
+<sc-for list="{{beats}}" as="b" hint-placeholder-count="4">
+<div style="width: 20px; height: 20px; border-radius: 50%; background: {{b.bg}}; border: 2px solid {{b.bd}}"></div>
+</sc-for>
+</div>
+</div>
+</div>
+<div style="display: flex; gap: 4px; padding: 4px; border-radius: 10px; background: {{t.bg}}">
+<sc-for list="{{lengths}}" as="l" hint-placeholder-count="4">
+<button style="{{l.style}}">{{l.name}}</button>
+</sc-for>
+</div>
+<div style="display: flex; gap: 10px; flex-wrap: wrap">
+<button aria-label="Previous section" style="{{bigBtn}}"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="M15 6l-6 6 6 6"></path></svg></button>
+<button aria-label="Pause" style="{{bigPlay}}"><svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="5" width="4" height="14" rx="1"></rect><rect x="14" y="5" width="4" height="14" rx="1"></rect></svg></button>
+<button aria-label="Next section" style="{{bigBtn}}"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="M9 6l6 6-6 6"></path></svg></button>
+<button style="{{bigPill}}">Count-in 1 bar</button>
+<button style="{{bigPill}}">Record this</button>
+</div>
+</section>
+
+<section aria-label="Speed" style="{{card}}">
+<div style="display: flex; align-items: baseline; gap: 12px">
+<h2 style="margin: 0; font-family: Space Grotesk, sans-serif; font-size: 18px; color: {{t.bright}}">Speed</h2>
+<span style="color: {{t.dim}}; font-size: 12px">pitch stays the same</span>
+<div style="flex-grow: 1"></div>
+<span style="font-family: JetBrains Mono, monospace; font-size: 32px; font-weight: 700; color: {{t.accent}}">85%</span>
+</div>
+<div style="position: relative; height: 28px">
+<div style="position: absolute; left: 0; right: 0; top: 11px; height: 6px; border-radius: 3px; background: {{t.raised}}"></div>
+<div style="position: absolute; left: 0; width: 70%; top: 11px; height: 6px; border-radius: 3px; background: {{t.accent}}"></div>
+<div style="position: absolute; left: calc(70% - 12px); top: 2px; width: 24px; height: 24px; border-radius: 50%; background: {{t.bright}}"></div>
+</div>
+<div style="display: flex; justify-content: space-between; font-family: JetBrains Mono, monospace; font-size: 11px; color: {{t.dim}}"><span>50%</span><span>75%</span><span>100%</span></div>
+<div style="display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border-radius: 10px; background: {{t.bg}}">
+<div style="display: flex; align-items: center; gap: 10px">
+<div style="width: 38px; height: 22px; border-radius: 11px; background: {{t.accent}}; display: flex; align-items: center; justify-content: flex-end; padding: 0 3px; box-sizing: border-box"><div style="width: 16px; height: 16px; border-radius: 50%; background: {{t.bg}}"></div></div>
+<span style="font-weight: 600; color: {{t.bright}}">Speed trainer</span>
+</div>
+<span style="font-size: 12px; color: {{t.dim}}">+5% after every 2 passes, up to full speed</span>
+<div style="display: flex; gap: 6px; align-items: center">
+<sc-for list="{{steps}}" as="s" hint-placeholder-count="7">
+<span style="{{s.style}}">{{s.n}}</span>
+</sc-for>
+</div>
+</div>
+</section>
+
+<section aria-label="What you hear" style="{{card}}">
+<div style="display: flex; align-items: baseline; gap: 10px">
+<h2 style="margin: 0; font-family: Space Grotesk, sans-serif; font-size: 18px; color: {{t.bright}}">What you hear</h2>
+<span style="color: {{t.dim}}; font-size: 12px">your guitar through the Mark IIC+ tone</span>
+</div>
+<span style="font-size: 12px; color: {{t.dim}}">Reference guitar (the part you are learning)</span>
+<div style="display: flex; gap: 4px; padding: 4px; border-radius: 10px; background: {{t.bg}}">
+<sc-for list="{{refModes}}" as="r" hint-placeholder-count="4">
+<button style="{{r.style}}">{{r.name}}</button>
+</sc-for>
+</div>
+<sc-for list="{{mix}}" as="m" hint-placeholder-count="6">
+<div style="display: flex; align-items: center; gap: 10px; height: 34px">
+<div style="width: 5px; height: 24px; border-radius: 3px; background: {{m.col}}"></div>
+<span style="width: 124px; font-weight: 600; font-size: 13px; color: {{t.bright}}; white-space: nowrap">{{m.name}}</span>
+<div style="flex-grow: 1; height: 7px; border-radius: 4px; background: {{t.raised}}"><div style="height: 7px; border-radius: 4px; width: {{m.pct}}; background: {{m.col}}; opacity: {{m.op}}"></div></div>
+<span style="width: 56px; text-align: right; font-family: JetBrains Mono, monospace; font-size: 12px; color: {{t.dim}}">{{m.db}}</span>
+<button style="{{m.mute}}">M</button>
+</div>
+</sc-for>
+</section>
+
+<section aria-label="STAR/FIRE noticed" style="{{card}}">
+<span style="font-size: 12px; font-weight: 700; letter-spacing: 0.1em; color: {{t.accent}}">STAR/FIRE NOTICED</span>
+<sc-for list="{{notes}}" as="n" hint-placeholder-count="3">
+<div style="display: flex; gap: 10px; line-height: 1.5; font-size: 13px">
+<div style="width: 6px; height: 6px; margin-top: 8px; flex-shrink: 0; border-radius: 50%; background: {{t.accent}}"></div>
+<span>{{n}}</span>
+</div>
+</sc-for>
+<div style="display: flex; gap: 8px">
+<button style="{{pillAccent}}">Loop bars 98–101</button>
+<button style="{{pill}}">Mark as learned</button>
+</div>
+</section>
+
+<section aria-label="Recent changes" style="{{cardGrow}}">
+<div style="display: flex; align-items: baseline; gap: 10px">
+<h2 style="margin: 0; font-family: Space Grotesk, sans-serif; font-size: 18px; color: {{t.bright}}">Recent changes</h2>
+<span style="color: {{t.dim}}; font-size: 12px">all undoable</span>
+</div>
+<sc-for list="{{actions}}" as="a" hint-placeholder-count="4">
+<div style="display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-radius: 8px; background: {{t.bg}}">
+<span style="font-size: 11px; font-weight: 600; width: 40px; color: {{a.whoCol}}">{{a.who}}</span>
+<span style="flex-grow: 1; font-size: 13px">{{a.text}}</span>
+<button style="{{pillSmall}}">Undo</button>
+</div>
+</sc-for>
+</section>
+</div>
+</div>
+
+<footer style="height: 36px; flex-shrink: 0; display: flex; align-items: center; gap: 18px; padding: 0 24px; border-top: 1px solid {{t.line}}; background: {{t.panel}}; color: {{t.dim}}; font-size: 12px">
+<span>Scarlett 2i2 · 48 kHz · 64 frames (1.3 ms)</span>
+<span>Snap: bar</span>
+<span>Click on</span>
+<div style="flex-grow: 1"></div>
+<span>Assistant: Claude</span>
+</footer>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"theme":{"editor":"enum","options":["System (Gruvbox)","Gruvbox","Tokyo Night","Kanagawa","Catppuccin","Nord","Everforest"],"default":"Kanagawa"},"$preview":{"width":1440,"height":2560}}'>
+class Component extends DCLogic {
+  componentDidMount() {
+    fetch("/_blob/d5ca7cafaf3ee570fff99867b6e0cb87").then((r) => r.json()).then((d) => this.setState({ env: d.env })).catch(() => {});
+  }
+  themes() {
+    return {
+      "Gruvbox": { bg: "#282828", panel: "#32302f", raised: "#3c3836", line: "#504945", text: "#d4be98", bright: "#ebdbb2", dim: "#a89984", accent: "#d8a657", rec: "#ea6962", ok: "#a9b665", blue: "#7daea3", mag: "#d3869b", cyan: "#89b482", orange: "#e78a4e" },
+      "Tokyo Night": { bg: "#1a1b26", panel: "#1f2335", raised: "#292e42", line: "#3b4261", text: "#a9b1d6", bright: "#c0caf5", dim: "#9aa5ce", accent: "#7aa2f7", rec: "#f7768e", ok: "#9ece6a", blue: "#7dcfff", mag: "#bb9af7", cyan: "#73daca", orange: "#ff9e64" },
+      "Kanagawa": { bg: "#1f1f28", panel: "#2a2a37", raised: "#363646", line: "#54546d", text: "#dcd7ba", bright: "#f2ecbc", dim: "#a6a69c", accent: "#e6c384", rec: "#e46876", ok: "#98bb6c", blue: "#7e9cd8", mag: "#957fb8", cyan: "#7aa89f", orange: "#ffa066" },
+      "Catppuccin": { bg: "#1e1e2e", panel: "#181825", raised: "#313244", line: "#45475a", text: "#cdd6f4", bright: "#f5e0dc", dim: "#a6adc8", accent: "#cba6f7", rec: "#f38ba8", ok: "#a6e3a1", blue: "#89b4fa", mag: "#f5c2e7", cyan: "#94e2d5", orange: "#fab387" },
+      "Nord": { bg: "#2e3440", panel: "#3b4252", raised: "#434c5e", line: "#4c566a", text: "#d8dee9", bright: "#eceff4", dim: "#aab3c2", accent: "#88c0d0", rec: "#bf616a", ok: "#a3be8c", blue: "#81a1c1", mag: "#b48ead", cyan: "#8fbcbb", orange: "#d08770" },
+      "Everforest": { bg: "#2d353b", panel: "#343f44", raised: "#3d484d", line: "#475258", text: "#d3c6aa", bright: "#e9dfc4", dim: "#9da9a0", accent: "#a7c080", rec: "#e67e80", ok: "#83c092", blue: "#7fbbb3", mag: "#d699b6", cyan: "#83c092", orange: "#e69875" }
+    };
+  }
+  vwave(a, t0, t1, y0, y1, x0, w, seed) {
+    if (!a) return "";
+    const bps = 600 / 295.016, i0 = Math.max(0, Math.floor(t0 * bps)), i1 = Math.min(a.length - 1, Math.ceil(t1 * bps));
+    const mid = x0 + w / 2, amp = w / 2 * 0.86, l = [], r = [];
+    for (let i = i0; i <= i1; i++) {
+      const t = Math.min(t1, Math.max(t0, (i + 0.5) / bps));
+      const y = y0 + (t - t0) / (t1 - t0) * (y1 - y0);
+      let v = a[i] / 99;
+      if (seed) v = Math.min(1, v * (0.72 + 0.34 * Math.abs(Math.sin(i * seed))));
+      const d = Math.max(0.5, v * amp);
+      l.push((mid - d).toFixed(1) + "," + y.toFixed(1));
+      r.unshift((mid + d).toFixed(1) + "," + y.toFixed(1));
+    }
+    return "M" + l.join("L") + "L" + r.join("L") + "Z";
+  }
+  renderVals() {
+    const all = this.themes();
+    const themeName = this.props.theme ?? "Kanagawa";
+    const t = all[themeName.replace("System (", "").replace(")", "")] || all["Kanagawa"];
+    const env = (this.state && this.state.env) || null;
+    const LH = 2262, DUR = 295.016;
+    const bar = (b) => 0.115 + (b - 1) * 240 / 121;
+    const Y = (tt) => tt / DUR * LH;
+    const pillBase = "height: 34px; padding: 0 14px; border-radius: 8px; font-size: 13px; font-weight: 600; cursor: pointer; white-space: nowrap; ";
+    const pill = pillBase + "border: 1px solid " + t.line + "; background: " + t.raised + "; color: " + t.text;
+    const pillAccent = pillBase + "border: none; background: " + t.accent + "; color: " + t.bg;
+    const pillSmall = pillBase + "height: 28px; padding: 0 10px; font-size: 12px; border: 1px solid " + t.line + "; background: " + t.raised + "; color: " + t.text;
+    const seg = (on) => pillBase + "height: 40px; padding: 0 18px; font-size: 14px; border: none; background: " + (on ? t.accent : "transparent") + "; color: " + (on ? t.bg : t.dim);
+    const segFill = (on) => pillBase + "height: 36px; flex-grow: 1; padding: 0 8px; border: none; background: " + (on ? t.accent : "transparent") + "; color: " + (on ? t.bg : t.dim);
+    const modes = ["Arrange", "Practice", "Record", "Mix"].map((name) => ({ name, style: seg(name === "Practice") }));
+    const songBtn = pillBase + "height: 40px; display: flex; align-items: center; gap: 8px; font-family: Space Grotesk, sans-serif; font-size: 16px; border: 1px solid " + t.line + "; background: " + t.panel + "; color: " + t.bright;
+    const suggest = ["Loop just the hard bars", "Slow it to 75%", "Record the next pass"];
+    const card = "border-radius: 14px; padding: 18px 20px; display: flex; flex-direction: column; gap: 12px; background: " + t.panel + "; border: 1px solid " + t.line;
+    const cardGrow = card + "; flex-grow: 1; min-height: 0; overflow: hidden";
+    const sq = (on, col) => "width: 22px; height: 20px; padding: 0; border-radius: 5px; font-size: 10px; font-weight: 700; cursor: pointer; border: 1px solid " + (on ? col : t.line) + "; background: " + (on ? col : t.raised) + "; color: " + (on ? t.bg : t.dim);
+    const MINE = "Your guitar";
+    const defs = [
+      ["Drums", "Drums", t.orange, "0.0 dB"], ["Bass", "Bass", t.blue, "−1 dB"], ["Guitar (ref)", "Guitar", t.mag, "−12 dB"],
+      [MINE, null, t.accent, "monitor"], ["Keys", "Keyboard", t.cyan, "−8 dB"], ["Synth", "Synth", t.ok, "−8 dB"],
+      ["Lead Vox", "Lead Vocals", t.bright, "−3 dB"], ["Backing Vox", "Backing Vocals", t.dim, "muted"]
+    ];
+    const cols = defs.map(([name, , col, vol]) => ({ name, col, vol, headBg: name === MINE ? t.raised : "transparent", mStyle: sq(name === "Backing Vox", t.blue), sStyle: sq(false, t.accent), rStyle: sq(false, t.rec) }));
+    const lanes = defs.map(([name], i) => ({ x: 260 + i * 86, bg: name === MINE ? t.raised : t.bg }));
+    const clips = [];
+    defs.forEach(([name, key, col], i) => {
+      const x = 260 + i * 86 + 4;
+      if (key) {
+        const op = name === "Guitar (ref)" ? 0.55 : name === "Backing Vox" ? 0.3 : 0.75;
+        clips.push({ x, y: 2, h: LH - 4, col, op, wave: env ? this.vwave(env[key], 0, DUR, 0, LH, x, 78) : "" });
+      } else {
+        [[1, 17], [17, 33], [33, 49], [64, 82]].forEach(([a, b]) => clips.push({ x, y: (Y(bar(a)) + 1.5).toFixed(1), h: (Y(bar(b)) - Y(bar(a)) - 3).toFixed(1), col, op: 0.85, wave: env ? this.vwave(env["Guitar"], bar(a), bar(b), Y(bar(a)), Y(bar(b)), x, 78, 1.7) : "" }));
+      }
+    });
+    const sec = [
+      ["Intro", 1, 17, t.dim, "learned"], ["Verse 1", 17, 33, t.blue, "learned · recorded"], ["Chorus", 33, 49, t.accent, "learned · recorded"],
+      ["Break", 49, 64, t.cyan, "not started"], ["Verse 2", 64, 82, t.blue, "learned · recorded"], ["Solo", 82, 113, t.orange, "practising · 85% speed"],
+      ["Bridge", 113, 121, t.mag, "not started"], ["Outro", 121, 149.7, t.ok, "not started"]
+    ];
+    const sections = sec.map(([name, a, b, col, note]) => {
+      const y = Y(bar(a)) + 2, h = Y(bar(b)) - Y(bar(a)) - 4, loop = name === "Solo";
+      return { name, col, note, y: y.toFixed(1), h: h.toFixed(1), ty: (y + 26).toFixed(1), ty2: (y + 44).toFixed(1), ty3: (y + 62).toFixed(1),
+        range: "bars " + a + "–" + (Math.ceil(b) - 1), op: loop ? 0.3 : 0.1, bd: loop ? 0.9 : 0, ink: loop ? t.bright : col, ink2: loop ? t.bright : t.dim };
+    });
+    const barTicks = [], barLines = [];
+    for (let b = 1; b <= 145; b += 8) { const y = Y(bar(b)); barLines.push({ y: y.toFixed(1) }); if (b > 1) barTicks.push({ ty: (y + 4).toFixed(1), n: b }); }
+    const beats = [0, 1, 2, 3].map((i) => ({ bg: i === 2 ? t.accent : t.raised, bd: i === 2 ? t.accent : t.line }));
+    const lengths = ["Whole section", "8 bars", "4 bars", "2 bars"].map((name) => ({ name, style: segFill(name === "Whole section") }));
+    const bigBase = "height: 56px; border-radius: 12px; display: flex; align-items: center; justify-content: center; cursor: pointer; ";
+    const bigBtn = bigBase + "width: 56px; border: 1px solid " + t.line + "; background: " + t.raised + "; color: " + t.text;
+    const bigPlay = bigBase + "width: 84px; border: none; background: " + t.accent + "; color: " + t.bg;
+    const bigPill = bigBase + "padding: 0 16px; font-size: 13px; font-weight: 600; border: 1px solid " + t.line + "; background: " + t.bg + "; color: " + t.text;
+    const stepStyle = (state) => "font-family: JetBrains Mono, monospace; font-size: 12px; font-weight: 700; padding: 5px 8px; border-radius: 6px; " +
+      (state === "done" ? "background: " + t.raised + "; color: " + t.dim : state === "now" ? "background: " + t.accent + "; color: " + t.bg : "border: 1px dashed " + t.line + "; color: " + t.dim);
+    const steps = [[70, "done"], [75, "done"], [80, "done"], [85, "now"], [90, ""], [95, ""], [100, ""]].map(([n, s]) => ({ n: n + "%", style: stepStyle(s) }));
+    const refModes = ["Off", "Dim −12 dB", "Full", "Solo it"].map((name) => ({ name, style: segFill(name === "Dim −12 dB") }));
+    const mute = (on) => "width: 30px; height: 26px; border-radius: 6px; font-size: 11px; font-weight: 700; cursor: pointer; border: 1px solid " + (on ? t.blue : t.line) + "; background: " + (on ? t.blue : t.raised) + "; color: " + (on ? t.bg : t.dim);
+    const M = (name, col, v, db, m) => ({ name, col, pct: Math.round(v * 100) + "%", db, mute: mute(m), op: 1 });
+    const mix = [
+      M("Click", t.dim, 0.6, "−6 dB", false), M("Drums", t.orange, 0.8, "0 dB", false), M("Bass", t.blue, 0.78, "−1 dB", false),
+      M("Your guitar", t.accent, 0.82, "0 dB", false), M("Keys + Synth", t.cyan, 0.55, "−8 dB", false), M("Vocals", t.bright, 0.5, "−9 dB", false)
+    ];
+    const notes = [
+      "Bars 98–101 are the busiest stretch of the solo. Loop just those for a few passes.",
+      "The trainer moves to 90% after two more passes.",
+      "Practice never records. Press Record this when you are ready."
+    ];
+    const A = (who, text) => ({ who, text, whoCol: who === "You" ? t.dim : t.accent });
+    const actions = [A("You", "Loop Solo 82–112"), A("You", "Speed 70%, trainer on"), A("AI", "Speed raised to 85%"), A("You", "Backing vocals muted")];
+    return {
+      t, themeName, pill, pillAccent, pillSmall, modes, songBtn, suggest, card, cardGrow, cols, lanes, clips, sections, barTicks, barLines, LH,
+      loopY: Y(bar(82)).toFixed(1), loopY2: Y(bar(113)).toFixed(1), loopH: (Y(bar(113)) - Y(bar(82))).toFixed(1),
+      hardY: Y(bar(98)).toFixed(1), hardH: (Y(bar(102)) - Y(bar(98))).toFixed(1), hardTagY: (Y(bar(98)) + 4).toFixed(1), hardTextY: (Y(bar(98)) + 18).toFixed(1),
+      playY: Y(bar(94) + 2 * 60 / 121).toFixed(1), playTagY: (Y(bar(94) + 2 * 60 / 121) - 11).toFixed(1), playTextY: (Y(bar(94) + 2 * 60 / 121) + 4).toFixed(1),
+      beats, lengths, bigBtn, bigPlay, bigPill, steps, refModes, mix, notes, actions
+    };
+  }
+}
+</script>
+</body>
+</html>

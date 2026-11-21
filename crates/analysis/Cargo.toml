@@ -1,0 +1,12 @@
+[package]
+name = "starfire-analysis"
+description = "STAR/FIRE audio analysis: drum onsets, fit to a fixed tempo grid, drift report, downbeat, sections from stem activity"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+starfire-model.workspace = true
+rustfft.workspace = true
