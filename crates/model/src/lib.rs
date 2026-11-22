@@ -117,6 +117,30 @@ pub struct Track {
     /// Everything recorded on this track, oldest first. Clips play from a take by its id.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub takes: Vec<Take>,
+    /// The [`Group`] this track is in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<u32>,
+}
+
+/// A folder of tracks that sit side by side, with its own mute, solo, level and pan on top of
+/// theirs (a group bus).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Group {
+    pub id: u32,
+    pub name: String,
+    /// Added to each member's level.
+    #[serde(default)]
+    pub gain_db: f32,
+    /// A balance on the members' mix: −1 left … +1 right.
+    #[serde(default)]
+    pub pan: f32,
+    #[serde(default)]
+    pub mute: bool,
+    #[serde(default)]
+    pub solo: bool,
+    /// Shown as one column in the lanes.
+    #[serde(default)]
+    pub folded: bool,
 }
 
 impl Track {
@@ -559,6 +583,9 @@ pub struct Song {
     /// Practice settings (they apply only in Practice mode).
     #[serde(default)]
     pub practice: Practice,
+    /// Track groups, in the order their tracks appear.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<Group>,
 }
 
 fn default_master_db() -> f32 {
@@ -640,11 +667,86 @@ impl Song {
     pub fn section_at_bar(&self, bar: f64) -> Option<&Section> {
         self.sections.iter().find(|s| bar >= s.start_bar && bar < s.end_bar)
     }
+    pub fn group(&self, id: u32) -> Option<&Group> {
+        self.groups.iter().find(|g| g.id == id)
+    }
+    pub fn group_mut(&mut self, id: u32) -> Option<&mut Group> {
+        self.groups.iter_mut().find(|g| g.id == id)
+    }
+    pub fn group_of(&self, t: &Track) -> Option<&Group> {
+        t.group_id.and_then(|g| self.group(g))
+    }
+    /// The tracks in group `id`, left to right.
+    pub fn members(&self, id: u32) -> impl Iterator<Item = &Track> {
+        self.tracks.iter().filter(move |t| t.group_id == Some(id))
+    }
+    /// Whether anything (a track or a group) is soloed.
+    pub fn any_solo(&self) -> bool {
+        self.tracks.iter().any(|t| t.solo) || self.groups.iter().any(|g| g.solo)
+    }
+    /// Whether a track is heard as mute and solo stand (its own and its group's). A soloed group
+    /// plays all its tracks.
+    pub fn audible(&self, t: &Track) -> bool {
+        let g = self.group_of(t);
+        !t.mute && !g.is_some_and(|g| g.mute) && (!self.any_solo() || t.solo || g.is_some_and(|g| g.solo))
+    }
+    /// A name for a new group of these tracks: the role they share ("Guitars"), else "Group N".
+    pub fn new_group_name(&self, tracks: &[&Track]) -> String {
+        let plural = |r: Role| match r {
+            Role::Drums => "Drums",
+            Role::Bass => "Basses",
+            Role::Guitar => "Guitars",
+            Role::Keys => "Keys",
+            Role::Synth => "Synths",
+            Role::LeadVocal | Role::BackingVocal => "Vocals",
+            Role::Percussion => "Percussion",
+            Role::Strings => "Strings",
+            Role::Other => "",
+        };
+        let vocal = |r: Role| matches!(r, Role::LeadVocal | Role::BackingVocal);
+        let base = match tracks.first() {
+            Some(f) if tracks.iter().all(|t| t.role == f.role || (vocal(t.role) && vocal(f.role))) && !plural(f.role).is_empty() => plural(f.role).to_string(),
+            _ => "Group".to_string(),
+        };
+        let taken = |n: &str| self.groups.iter().any(|g| g.name.eq_ignore_ascii_case(n));
+        if base != "Group" && !taken(&base) {
+            return base;
+        }
+        (if base == "Group" { 1 } else { 2 }..).map(|n| format!("{base} {n}")).find(|n| !taken(n)).unwrap()
+    }
+    /// Keeps groups tidy after an edit: drops groups with no tracks and links to missing groups,
+    /// puts each group's tracks side by side (where its first track is), and lists the groups in
+    /// track order.
+    pub fn tidy_groups(&mut self) {
+        let ids: Vec<u32> = self.groups.iter().map(|g| g.id).collect();
+        for t in &mut self.tracks {
+            if t.group_id.is_some_and(|g| !ids.contains(&g)) {
+                t.group_id = None;
+            }
+        }
+        let tracks = &self.tracks;
+        self.groups.retain(|g| tracks.iter().any(|t| t.group_id == Some(g.id)));
+        let old = std::mem::take(&mut self.tracks);
+        let mut seen = Vec::new();
+        for t in &old {
+            match t.group_id {
+                None => self.tracks.push(t.clone()),
+                Some(g) if !seen.contains(&g) => {
+                    seen.push(g);
+                    self.tracks.extend(old.iter().filter(|x| x.group_id == Some(g)).cloned());
+                }
+                Some(_) => {}
+            }
+        }
+        self.groups.sort_by_key(|g| seen.iter().position(|x| *x == g.id));
+    }
 
     pub fn load(song_dir: &Path) -> Result<Song, Error> {
         let path = song_dir.join(SONG_FILE);
         let text = std::fs::read_to_string(&path).map_err(|source| Error::Io { path: path.clone(), source })?;
-        serde_json::from_str(&text).map_err(|source| Error::Json { path, source })
+        let mut song: Song = serde_json::from_str(&text).map_err(|source| Error::Json { path, source })?;
+        song.tidy_groups();
+        Ok(song)
     }
 
     /// Writes the document atomically (temp file + rename).
@@ -693,6 +795,7 @@ mod tests {
             notes: vec![],
             master_db: -6.0,
             practice: Default::default(),
+            groups: Vec::new(),
         }
     }
 

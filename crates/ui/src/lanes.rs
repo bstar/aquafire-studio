@@ -63,6 +63,49 @@ pub enum Action {
     PickTake { track: String, take: u32 },
     /// A track's name was clicked: show it in the inspector (clicked again: hide it).
     SelectTrack(u32),
+    /// A group's name was clicked: show it in the inspector (clicked again: hide it).
+    SelectGroup(u32),
+}
+
+/// The strip above the track headers that holds the groups (only when the song has any).
+pub const GROUP_H: f32 = 30.0;
+
+/// Height of the lanes' header for this song.
+pub fn header_h(s: &Song) -> f32 {
+    HEADER_H + if s.groups.is_empty() { 0.0 } else { GROUP_H }
+}
+
+/// A column in the lanes: a track, or a folded group showing all its tracks in one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Col {
+    Track(usize),
+    Folded(u32),
+}
+
+/// Columns left to right, and each track's column.
+fn columns(s: &Song) -> (Vec<Col>, Vec<usize>) {
+    let mut cols = Vec::new();
+    let mut of = Vec::with_capacity(s.tracks.len());
+    for (i, tr) in s.tracks.iter().enumerate() {
+        match s.group_of(tr).filter(|g| g.folded) {
+            Some(g) if cols.last() == Some(&Col::Folded(g.id)) => {}
+            Some(g) => cols.push(Col::Folded(g.id)),
+            None => cols.push(Col::Track(i)),
+        }
+        of.push(cols.len() - 1);
+    }
+    (cols, of)
+}
+
+/// Where a dragged track header would go if let go here.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Drop {
+    /// Into this group.
+    Group(u32),
+    /// Into a new group with this (ungrouped) track.
+    With(usize),
+    /// Out of its group.
+    Out,
 }
 
 /// Record mode's extras in the lanes.
@@ -151,8 +194,8 @@ struct Knob {
 /// drag left/right (Shift for fine), or scroll. `tag` replaces the text until hovered.
 /// Returns a new value.
 #[allow(clippy::too_many_arguments)]
-fn header_slider(ui: &mut egui::Ui, p: &egui::Painter, t: &Theme, r: Rect, clip: Rect, tr: &Track, color: Color32, k: &Knob, tag: Option<(&str, Color32)>) -> Option<f32> {
-    let id = ui.make_persistent_id((k.salt, tr.id));
+fn header_slider(ui: &mut egui::Ui, p: &egui::Painter, t: &Theme, r: Rect, clip: Rect, (key, muted): (u32, bool), color: Color32, k: &Knob, tag: Option<(&str, Color32)>) -> Option<f32> {
+    let id = ui.make_persistent_id((k.salt, key));
     let edit_id = id.with("typing");
     let changed = |v: f32| ((v - k.value).abs() >= k.quantum * 0.5).then_some(v);
     // Typing: Enter (or clicking away) sets it, Esc leaves it as it was.
@@ -214,7 +257,7 @@ fn header_slider(ui: &mut egui::Ui, p: &egui::Painter, t: &Theme, r: Rect, clip:
     p.rect_filled(bar, CornerRadius::same(2), if hot { t.line } else { t.raised });
     let at = |x: f32| bar.left() + bar.width() * x;
     let (x, x0) = (at((k.pos)(v)), at(k.from));
-    let fill = if tr.mute { t.dim } else { color.gamma_multiply(if hot { 1.0 } else { 0.7 }) };
+    let fill = if muted { t.dim } else { color.gamma_multiply(if hot { 1.0 } else { 0.7 }) };
     p.rect_filled(Rect::from_min_max(Pos2::new(x.min(x0), bar.top()), Pos2::new(x.max(x0).max(x.min(x0) + 1.0), bar.bottom())), CornerRadius::same(2), fill);
     let mark = at((k.pos)(0.0));
     p.line_segment([Pos2::new(mark, bar.top() - 2.0), Pos2::new(mark, bar.bottom() + 1.0)], Stroke::new(1.0, t.dim));
@@ -260,6 +303,9 @@ const PAN: fn(f32) -> Knob = |pan| Knob {
     parse: starfire_model::parse_pan,
     hint: "Left/right: click to type it (C, L30, R15), drag ← → (Shift for fine), or scroll",
 };
+
+const GROUP_LEVEL: fn(f32) -> Knob = |db| Knob { salt: "group_level", hint: "Group level, added to each of its tracks: click to type it, drag ← → (Shift for fine), or scroll", ..LEVEL(db) };
+const GROUP_PAN: fn(f32) -> Knob = |pan| Knob { salt: "group_pan", hint: "Group balance, on top of each track's pan: click to type it (C, L30, R15), drag ← → (Shift for fine), or scroll", ..PAN(pan) };
 
 /// Fade gain at `k` seconds into a clip (the render's smoothstep, for drawing).
 fn fade_gain(c: &Clip, k: f64) -> f32 {
@@ -347,6 +393,8 @@ pub struct View<'a> {
     pub rec: Option<RecView>,
     /// The track shown in the inspector's Track card.
     pub selected_track: Option<u32>,
+    /// The group shown in the inspector's Group card.
+    pub selected_group: Option<u32>,
 }
 
 pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
@@ -357,8 +405,11 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
     painter.rect_filled(rect, CornerRadius::ZERO, t.bg);
 
     let armed = v.rec.and_then(|r| r.armed);
+    let (cols, col_ix) = columns(s);
     // Record mode adds a column for + Track after the tracks.
-    let n = (s.tracks.len() + usize::from(v.rec.is_some())).max(1) as f32;
+    let n = (cols.len() + usize::from(v.rec.is_some())).max(1) as f32;
+    let band_h = if s.groups.is_empty() { 0.0 } else { GROUP_H };
+    let head_h = HEADER_H + band_h;
     // Everything right of the section map; the track columns scroll inside it.
     let lanes_area = Rect::from_min_max(Pos2::new(rect.left() + MAP_W, rect.top()), rect.max);
     let col_w = (lanes_area.width() / n).clamp(COL_MIN, COL_MAX);
@@ -371,7 +422,9 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
     }
     off = off.clamp(0.0, max_off);
     let lane_painter = ui.painter_at(lanes_area);
-    let header = Rect::from_min_size(rect.min, Vec2::new(rect.width(), HEADER_H));
+    let header = Rect::from_min_size(rect.min, Vec2::new(rect.width(), head_h));
+    // Track headers sit under the group strip.
+    let heads_top = header.top() + band_h;
     // A gap between the track headings and the timeline, so the bar-1 marker (usually at the
     // very top of the song) doesn't read as the headings' underline.
     // When the lanes scroll sideways, the song stops above the scrollbar instead of under it.
@@ -393,7 +446,7 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
     );
 
     // ── Header: title cell + one column per track ──────────────────────────────────────────
-    let title = Rect::from_min_size(header.min, Vec2::new(MAP_W, HEADER_H));
+    let title = Rect::from_min_size(header.min, Vec2::new(MAP_W, head_h));
     ui.scope_builder(
         egui::UiBuilder::new().max_rect(title.shrink2(Vec2::new(18.0, 14.0))),
         |ui| {
@@ -435,9 +488,16 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
             });
         },
     );
+    let col_x = |c: usize| lanes_area.left() + c as f32 * col_w - off;
+    // A track header being dragged onto another track or a group, and one let go this frame.
+    let mut dragging: Option<usize> = None;
+    let mut dropped: Option<usize> = None;
     for (i, tr) in s.tracks.iter().enumerate() {
-        let x = lanes_area.left() + i as f32 * col_w - off;
-        let col = Rect::from_min_size(Pos2::new(x, header.top()), Vec2::new(col_w, HEADER_H));
+        if cols[col_ix[i]] != Col::Track(i) {
+            continue;
+        }
+        let x = col_x(col_ix[i]);
+        let col = Rect::from_min_size(Pos2::new(x, heads_top), Vec2::new(col_w, HEADER_H));
         if col.right() < lanes_area.left() || col.left() > lanes_area.right() {
             continue;
         }
@@ -449,9 +509,15 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
         }
         // The colour bar and the name select the track (its details open in the inspector).
         let name_hit = Rect::from_min_max(col.min, Pos2::new(col.right(), col.top() + 58.0)).intersect(lanes_area);
-        let nresp = ui.interact(name_hit, ui.make_persistent_id(("track_pick", tr.id)), Sense::click()).on_hover_text("Click to show this track's details and actions on the right");
-        if nresp.hovered() {
+        let nresp = ui.interact(name_hit, ui.make_persistent_id(("track_pick", tr.id)), Sense::click_and_drag()).on_hover_text("Click to show this track's details and actions on the right.\nDrag it onto another track to group them, onto a group to put it in, or onto the bar numbers to take it out of its group.");
+        if nresp.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            dragging = Some(i);
+        } else if nresp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if nresp.drag_stopped() {
+            dropped = Some(i);
         }
         if nresp.clicked() {
             actions.push(Action::SelectTrack(tr.id));
@@ -512,17 +578,187 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
             None
         };
         let w = (col_w - 16.0).max(40.0);
-        if let Some(db) = header_slider(ui, painter, t, Rect::from_center_size(Pos2::new(col.center().x, col.top() + 96.0), Vec2::new(w, 18.0)), lanes_area, tr, color, &LEVEL(tr.gain_db), tag) {
+        if let Some(db) = header_slider(ui, painter, t, Rect::from_center_size(Pos2::new(col.center().x, col.top() + 96.0), Vec2::new(w, 18.0)), lanes_area, (tr.id, tr.mute), color, &LEVEL(tr.gain_db), tag) {
             actions.push(Action::Gain(tr.name.clone(), db));
         }
-        if let Some(pan) = header_slider(ui, painter, t, Rect::from_center_size(Pos2::new(col.center().x, col.top() + 119.0), Vec2::new(w, 18.0)), lanes_area, tr, color, &PAN(tr.pan), None) {
+        if let Some(pan) = header_slider(ui, painter, t, Rect::from_center_size(Pos2::new(col.center().x, col.top() + 119.0), Vec2::new(w, 18.0)), lanes_area, (tr.id, tr.mute), color, &PAN(tr.pan), None) {
             actions.push(Action::Pan(tr.name.clone(), pan));
         }
     }
 
+    // ── Groups: a strip over their tracks' headers, and a folded group's one column ─────────
+    for g in &s.groups {
+        let members: Vec<usize> = (0..s.tracks.len()).filter(|i| s.tracks[*i].group_id == Some(g.id)).collect();
+        let (Some(&first), Some(&last)) = (members.first(), members.last()) else { continue };
+        let color = track_color(t, &s.tracks[first]);
+        let span = Rect::from_min_max(Pos2::new(col_x(col_ix[first]) + 2.0, header.top() + 3.0), Pos2::new(col_x(col_ix[last]) + col_w - 2.0, header.bottom() - 2.0));
+        if span.right() < lanes_area.left() || span.left() > lanes_area.right() {
+            continue;
+        }
+        let painter = &lane_painter;
+        let picked = v.selected_group == Some(g.id);
+        painter.rect_filled(span, CornerRadius::same(10), color.gamma_multiply(0.06));
+        painter.rect_stroke(span, CornerRadius::same(10), Stroke::new(if picked { 1.5 } else { 1.0 }, if picked { t.accent } else { color.gamma_multiply(0.55) }), egui::StrokeKind::Inside);
+        let band = Rect::from_min_max(span.min, Pos2::new(span.right(), header.top() + band_h));
+        let clip = band.intersect(lanes_area);
+        // Fold chevron.
+        let chev = Rect::from_min_size(Pos2::new(band.left() + 4.0, band.top() + 3.0), Vec2::new(18.0, band.height() - 6.0));
+        let cr = ui.interact(chev.intersect(clip), ui.make_persistent_id(("group_fold", g.id)), Sense::click()).on_hover_text(if g.folded { "Unfold: show each track" } else { "Fold: show the group as one column" });
+        if cr.hovered() {
+            painter.rect_filled(chev, CornerRadius::same(4), t.raised);
+        }
+        painter.text(chev.center(), Align2::CENTER_CENTER, if g.folded { "▸" } else { "▾" }, fonts::semi(12.0), t.bright);
+        if cr.clicked() {
+            actions.push(Action::Run(starfire_engine::Command::SetGroup { group: g.name.clone(), name: None, db: None, pan: None, mute: None, solo: None, folded: Some(!g.folded) }));
+        }
+        // Controls at the right when the strip is wide enough; a folded group has them in its column.
+        let wide = !g.folded && band.width() >= 190.0;
+        let ctl_w = if !wide { 0.0 } else if band.width() >= 330.0 { 190.0 } else { 120.0 };
+        let name_r = Rect::from_min_max(Pos2::new(chev.right() + 4.0, band.top()), Pos2::new(band.right() - ctl_w - 4.0, band.bottom()));
+        let nr = ui.interact(name_r.intersect(clip), ui.make_persistent_id(("group_pick", g.id)), Sense::click()).on_hover_text("Click to show this group's details and actions on the right");
+        if nr.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if nr.clicked() {
+            actions.push(Action::SelectGroup(g.id));
+        }
+        let galley = ui.painter().layout_no_wrap(g.name.to_uppercase(), fonts::semi(11.0), if g.mute { t.dim } else { t.bright });
+        let gw = galley.size().x;
+        painter.with_clip_rect(name_r.intersect(lanes_area)).galley(Pos2::new(name_r.left(), name_r.center().y - galley.size().y / 2.0), galley, t.bright);
+        if name_r.width() - gw > 30.0 {
+            painter.with_clip_rect(name_r.intersect(lanes_area)).text(Pos2::new(name_r.left() + gw + 6.0, name_r.center().y), Align2::LEFT_CENTER, members.len().to_string(), fonts::mono_medium(10.0), t.dim);
+        }
+        if wide {
+            let mut x = band.right() - ctl_w;
+            let bt = Rect::from_min_size(Pos2::new(x, band.center().y - 10.0), Vec2::new(44.0, 20.0));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(bt), |ui| {
+                ui.set_clip_rect(ui.clip_rect().intersect(lanes_area));
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.horizontal(|ui| {
+                    if widgets::square(ui, t, "M", g.mute, t.blue).on_hover_text("Mute the group").clicked() {
+                        actions.push(Action::Run(starfire_engine::Command::SetGroup { group: g.name.clone(), name: None, db: None, pan: None, mute: Some(!g.mute), solo: None, folded: None }));
+                    }
+                    if widgets::square(ui, t, "S", g.solo, t.accent).on_hover_text("Solo the group: all its tracks play").clicked() {
+                        actions.push(Action::Run(starfire_engine::Command::SetGroup { group: g.name.clone(), name: None, db: None, pan: None, mute: None, solo: Some(!g.solo), folded: None }));
+                    }
+                });
+            });
+            x += 50.0;
+            let sw = if ctl_w >= 190.0 { 66.0 } else { ctl_w - 54.0 };
+            if let Some(db) = header_slider(ui, painter, t, Rect::from_min_size(Pos2::new(x, band.center().y - 9.0), Vec2::new(sw, 18.0)), lanes_area, (g.id, g.mute), color, &GROUP_LEVEL(g.gain_db), None) {
+                actions.push(Action::Run(starfire_engine::Command::SetGroup { group: g.name.clone(), name: None, db: Some(db), pan: None, mute: None, solo: None, folded: None }));
+            }
+            if ctl_w >= 190.0 {
+                x += sw + 6.0;
+                if let Some(pan) = header_slider(ui, painter, t, Rect::from_min_size(Pos2::new(x, band.center().y - 9.0), Vec2::new(band.right() - x - 6.0, 18.0)), lanes_area, (g.id, g.mute), color, &GROUP_PAN(g.pan), None) {
+                    actions.push(Action::Run(starfire_engine::Command::SetGroup { group: g.name.clone(), name: None, db: None, pan: Some(pan), mute: None, solo: None, folded: None }));
+                }
+            }
+        }
+        if g.folded {
+            // The folded column: the group's controls where a track has its own.
+            let col = Rect::from_min_size(Pos2::new(col_x(col_ix[first]), heads_top), Vec2::new(col_w, HEADER_H));
+            let mut x = col.center().x - 6.0 * (members.len() as f32 - 1.0);
+            for &m in &members {
+                painter.rect_filled(Rect::from_center_size(Pos2::new(x, col.top() + 14.0), Vec2::new(9.0, 5.0)), CornerRadius::same(3), track_color(t, &s.tracks[m]));
+                x += 12.0;
+            }
+            let names = members.iter().map(|m| s.tracks[*m].name.as_str()).collect::<Vec<_>>().join(", ");
+            let galley = ui.painter().layout(names, fonts::ui(11.0), t.text, col_w - 10.0);
+            painter.with_clip_rect(Rect::from_min_size(Pos2::new(col.left(), col.top() + 22.0), Vec2::new(col_w, 34.0)).intersect(lanes_area)).galley(Pos2::new(col.center().x - galley.size().x / 2.0, col.top() + 24.0), galley, t.text);
+            let btns = Rect::from_center_size(Pos2::new(col.center().x, col.top() + 70.0), Vec2::new(48.0, 20.0));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(btns), |ui| {
+                ui.set_clip_rect(ui.clip_rect().intersect(lanes_area));
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.horizontal(|ui| {
+                    if widgets::square(ui, t, "M", g.mute, t.blue).on_hover_text("Mute the group").clicked() {
+                        actions.push(Action::Run(starfire_engine::Command::SetGroup { group: g.name.clone(), name: None, db: None, pan: None, mute: Some(!g.mute), solo: None, folded: None }));
+                    }
+                    if widgets::square(ui, t, "S", g.solo, t.accent).on_hover_text("Solo the group: all its tracks play").clicked() {
+                        actions.push(Action::Run(starfire_engine::Command::SetGroup { group: g.name.clone(), name: None, db: None, pan: None, mute: None, solo: Some(!g.solo), folded: None }));
+                    }
+                });
+            });
+            let w = (col_w - 16.0).max(40.0);
+            if let Some(db) = header_slider(ui, painter, t, Rect::from_center_size(Pos2::new(col.center().x, col.top() + 96.0), Vec2::new(w, 18.0)), lanes_area, (g.id, g.mute), color, &GROUP_LEVEL(g.gain_db), None) {
+                actions.push(Action::Run(starfire_engine::Command::SetGroup { group: g.name.clone(), name: None, db: Some(db), pan: None, mute: None, solo: None, folded: None }));
+            }
+            if let Some(pan) = header_slider(ui, painter, t, Rect::from_center_size(Pos2::new(col.center().x, col.top() + 119.0), Vec2::new(w, 18.0)), lanes_area, (g.id, g.mute), color, &GROUP_PAN(g.pan), None) {
+                actions.push(Action::Run(starfire_engine::Command::SetGroup { group: g.name.clone(), name: None, db: None, pan: Some(pan), mute: None, solo: None, folded: None }));
+            }
+        }
+    }
+
+    // ── Dragging a track header: onto a track (a new group), a group (join it), or the bar
+    // numbers (out of its group) ──────────────────────────────────────────────────────────────
+    if let Some(i) = dragging.or(dropped)
+        && let Some(p) = ui.input(|inp| inp.pointer.latest_pos())
+    {
+        let tr = &s.tracks[i];
+        let target = if p.x < lanes_area.left() && p.x >= rect.left() && rect.contains(p) {
+            tr.group_id.map(|_| Drop::Out)
+        } else if lanes_area.contains(p) {
+            let c = ((p.x - lanes_area.left() + off) / col_w).floor();
+            let in_band = p.y < header.top() + band_h;
+            match (c >= 0.0).then(|| cols.get(c as usize)).flatten() {
+                Some(Col::Folded(g)) => Some(Drop::Group(*g)),
+                Some(Col::Track(j)) if *j != i => match s.tracks[*j].group_id {
+                    Some(g) => Some(Drop::Group(g)),
+                    None => Some(Drop::With(*j)),
+                },
+                Some(Col::Track(_)) if in_band => tr.group_id.map(Drop::Group),
+                Some(Col::Track(_)) => None,
+                None => tr.group_id.map(|_| Drop::Out),
+            }
+        } else {
+            None
+        }
+        .filter(|d| *d != Drop::Group(tr.group_id.unwrap_or(u32::MAX)));
+        let label = match target {
+            Some(Drop::Group(g)) => format!("{} → {}", tr.name, s.group(g).map(|g| g.name.as_str()).unwrap_or("group")),
+            Some(Drop::With(j)) => format!("{} + {} → new group", tr.name, s.tracks[j].name),
+            Some(Drop::Out) => format!("{} → out of {}", tr.name, s.group_of(tr).map(|g| g.name.as_str()).unwrap_or("its group")),
+            None => tr.name.clone(),
+        };
+        // Outline where it would go.
+        let hl = |r: Rect| {
+            lane_painter.rect_stroke(r, CornerRadius::same(10), Stroke::new(2.0, t.accent), egui::StrokeKind::Inside);
+        };
+        match target {
+            Some(Drop::Group(g)) => {
+                let ms: Vec<usize> = (0..s.tracks.len()).filter(|k| s.tracks[*k].group_id == Some(g)).collect();
+                if let (Some(a), Some(b)) = (ms.first(), ms.last()) {
+                    hl(Rect::from_min_max(Pos2::new(col_x(col_ix[*a]) + 2.0, header.top() + 3.0), Pos2::new(col_x(col_ix[*b]) + col_w - 2.0, header.bottom() - 2.0)));
+                }
+            }
+            Some(Drop::With(j)) => hl(Rect::from_min_size(Pos2::new(col_x(col_ix[j]) + 2.0, heads_top + 2.0), Vec2::new(col_w - 4.0, HEADER_H - 4.0))),
+            Some(Drop::Out) => {
+                painter.rect_stroke(Rect::from_min_max(Pos2::new(rect.left() + CARDS_R + 4.0, header.bottom() + 4.0), Pos2::new(lanes_area.left() - 2.0, rect.bottom() - 4.0)), CornerRadius::same(8), Stroke::new(2.0, t.accent), egui::StrokeKind::Inside);
+            }
+            None => {}
+        }
+        let galley = ui.painter().layout_no_wrap(label, fonts::semi(12.0), t.bg);
+        let r = Rect::from_min_size(p + Vec2::new(14.0, 10.0), galley.size() + Vec2::new(16.0, 8.0));
+        let fg = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("track_drag_label")));
+        fg.rect_filled(r, CornerRadius::same(6), if target.is_some() { t.accent } else { t.dim });
+        fg.galley(r.min + Vec2::new(8.0, 4.0), galley, t.bg);
+        if dropped.is_some() {
+            use starfire_engine::Command;
+            match target {
+                Some(Drop::Group(g)) => actions.push(Action::Run(Command::GroupTracks { tracks: vec![tr.name.clone()], group: s.group(g).map(|g| g.name.clone()).unwrap_or_default() })),
+                Some(Drop::With(j)) => {
+                    let other = &s.tracks[j];
+                    actions.push(Action::Run(Command::GroupTracks { tracks: vec![other.name.clone(), tr.name.clone()], group: s.new_group_name(&[other, tr]) }));
+                }
+                Some(Drop::Out) => actions.push(Action::Run(Command::UngroupTracks { tracks: vec![tr.name.clone()] })),
+                None => {}
+            }
+        }
+    }
+
     if v.rec.is_some() {
-        let x = lanes_area.left() + s.tracks.len() as f32 * col_w - off;
-        let col = Rect::from_min_size(Pos2::new(x, header.top()), Vec2::new(col_w, HEADER_H));
+        let x = col_x(cols.len());
+        let col = Rect::from_min_size(Pos2::new(x, heads_top), Vec2::new(col_w, HEADER_H));
         if col.right() >= lanes_area.left() && col.left() <= lanes_area.right() {
             let b = Rect::from_center_size(col.center(), Vec2::new((col_w - 16.0).max(40.0), 92.0));
             let r = ui.interact(b.intersect(lanes_area), ui.make_persistent_id("add_track"), Sense::click()).on_hover_text("Add a track to record on (guitar, bass or vocal)");
@@ -543,7 +779,7 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
     let y_of = |sec: f64| body.top() + (sec / len) as f32 * body.height();
     let lanes_left = rect.left() + MAP_W;
     for (i, tr) in s.tracks.iter().enumerate() {
-        let x = lanes_left + i as f32 * col_w - off;
+        let x = lanes_left + col_ix[i] as f32 * col_w - off;
         let bg = if Some(tr.id) == v.analysed || Some(tr.id) == armed {
             t.raised
         } else {
@@ -554,6 +790,16 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
             CornerRadius::ZERO,
             bg,
         );
+    }
+    // Each group's edges run down the lanes, so its tracks read as one container.
+    for g in &s.groups {
+        let ms: Vec<usize> = (0..s.tracks.len()).filter(|k| s.tracks[*k].group_id == Some(g.id)).collect();
+        if let (Some(a), Some(z)) = (ms.first(), ms.last()) {
+            let c = track_color(t, &s.tracks[*a]).gamma_multiply(0.3);
+            for x in [lanes_left + col_ix[*a] as f32 * col_w - off + 1.0, lanes_left + (col_ix[*z] + 1) as f32 * col_w - off - 1.0] {
+                lane_painter.line_segment([Pos2::new(x, header.bottom()), Pos2::new(x, body.bottom())], Stroke::new(1.0, c));
+            }
+        }
     }
     // Bar lines across the lanes: faint every bar, stronger on each 4-bar phrase.
     let bars = s.bar_count();
@@ -691,15 +937,14 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
     let mut mesh = Mesh::default();
     let rows = body.height().max(1.0) as usize;
     let dt = len / rows as f64;
-    let any_solo = s.tracks.iter().any(|x| x.solo);
     for (i, tr) in s.tracks.iter().enumerate() {
         let color = track_color(t, tr);
-        let x0 = lanes_left + i as f32 * col_w - off + 4.0;
+        let x0 = lanes_left + col_ix[i] as f32 * col_w - off + 4.0;
         let w = col_w - 8.0;
         if x0 + w < lanes_area.left() || x0 > lanes_area.right() {
             continue;
         }
-        let dimmed = tr.mute || (any_solo && !tr.solo);
+        let dimmed = !s.audible(tr);
         let mid = x0 + w / 2.0;
         let sel_clip = v
             .selection
@@ -807,9 +1052,9 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
     let mut strips: Vec<(Rect, String, u32)> = Vec::new();
     if let Some(rv) = v.rec {
         for (i, tr) in s.tracks.iter().enumerate() {
-            let x0 = lanes_left + i as f32 * col_w - off + 4.0;
+            let x0 = lanes_left + col_ix[i] as f32 * col_w - off + 4.0;
             let w = col_w - 8.0;
-            if x0 + w < lanes_area.left() || x0 > lanes_area.right() {
+            if x0 + w < lanes_area.left() || x0 > lanes_area.right() || cols[col_ix[i]] != Col::Track(i) {
                 continue;
             }
             let mut groups: Vec<u32> = tr.takes.iter().map(|k| k.group).collect();
@@ -843,7 +1088,7 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
         if let (Some(id), Some((from_s, number))) = (rv.recording, rv.live)
             && let Some(i) = s.tracks.iter().position(|x| x.id == id)
         {
-            let x0 = lanes_left + i as f32 * col_w - off + 4.0;
+            let x0 = lanes_left + col_ix[i] as f32 * col_w - off + 4.0;
             let w = col_w - 8.0;
             let (ya, yb) = (y_of(from_s), y_of(v.play_s));
             if yb > ya + 1.0 {
@@ -866,7 +1111,7 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
         s.tracks
             .iter()
             .position(|t| t.id == id)
-            .map(|i| lanes_left + i as f32 * col_w - drawn_off)
+            .map(|i| lanes_left + col_ix[i] as f32 * col_w - drawn_off)
     };
     let band = |a: f64, b: f64, id: u32, fill: Color32, edge: Color32| {
         if let Some(x) = col_of(id) {
@@ -997,11 +1242,11 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
         if x < lanes_area.left() || x > lanes_area.right() {
             return None;
         }
-        let i = ((x - lanes_left + drawn_off) / col_w).floor();
-        if i < 0.0 {
-            None
-        } else {
-            s.tracks.get(i as usize)
+        let c = ((x - lanes_left + drawn_off) / col_w).floor();
+        // A folded group's column is for listening, not editing.
+        match (c >= 0.0).then(|| cols.get(c as usize)).flatten() {
+            Some(Col::Track(i)) => s.tracks.get(*i),
+            _ => None,
         }
     };
     // Which clip edge (if any) is under the pointer: (track, a time inside the clip, top edge?).

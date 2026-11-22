@@ -414,6 +414,9 @@ pub struct App {
     /// The track picked in the lane headers (its card leads the inspector).
     selected_track: Option<u32>,
     track_ui: track::State,
+    /// The group picked in the lanes' group strip (its card leads the inspector).
+    selected_group: Option<u32>,
+    group_ui: track::GroupState,
     /// Starred captures and IRs (album-relative), saved in the album's `starred.json`.
     starred: std::collections::BTreeSet<String>,
     /// Guitar in/out peaks in dBFS with a short decay, and the input's slow peak.
@@ -510,6 +513,8 @@ impl App {
             bouncing: Bouncing::default(),
             selected_track: None,
             track_ui: track::State::default(),
+            selected_group: None,
+            group_ui: track::GroupState::default(),
             starred: project::stars::load(&album),
             tone_in_db: -120.0,
             tone_out_db: -120.0,
@@ -890,6 +895,7 @@ impl App {
             _ => None,
         };
         let picked = self.selected_track.and_then(|id| self.snap.song.as_deref().and_then(|s| s.track(id))).map(|t| format!("the track {} (its card is open)", t.name));
+        let picked = picked.or_else(|| self.selected_group.and_then(|id| self.snap.song.as_deref().and_then(|s| s.group(id))).map(|g| format!("the group {} (its card is open)", g.name)));
         let sel = match (sel, picked) {
             (Some(a), Some(b)) => Some(format!("{a}; also {b}")),
             (a, b) => a.or(b),
@@ -1498,6 +1504,7 @@ impl App {
                 self.selection = None;
             } else {
                 self.selected_track = None;
+                self.selected_group = None;
             }
         }
     }
@@ -1931,7 +1938,7 @@ impl App {
         let mut add = None;
         let mut cancel = false;
         let w = 380.0;
-        let pos = Pos2::new(song_rect.right() - w - 16.0, song_rect.top() + lanes::HEADER_H + 8.0);
+        let pos = Pos2::new(song_rect.right() - w - 16.0, song_rect.top() + song.as_deref().map_or(lanes::HEADER_H, lanes::header_h) + 8.0);
         egui::Area::new(egui::Id::unique("add_track_popover")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
             egui::Frame::new().fill(t.panel).stroke(Stroke::new(1.5, t.accent)).corner_radius(CornerRadius::same(14)).inner_margin(egui::Margin::same(18)).show(ui, |ui| {
                 ui.set_width(w - 36.0);
@@ -2084,6 +2091,12 @@ impl App {
                     };
                     track_acts = track::card_ui(ui, &tv, &mut self.track_ui);
                     ui.add_space(14.0);
+                } else if let Some(song) = self.snap.song.as_deref()
+                    && let Some(g) = self.selected_group.and_then(|id| song.group(id))
+                {
+                    let color = song.members(g.id).next().map(|tr| lanes::track_color(&t, tr)).unwrap_or(t.accent);
+                    track_acts = track::group_card_ui(ui, &track::GroupView { t: &t, song, group: g, color }, &mut self.group_ui);
+                    ui.add_space(14.0);
                 }
                 if let (Some(sel), Some(song)) = (self.selection, self.snap.song.as_deref()) {
                     clip_actions = inspector::clip_card(ui, &t, song, sel, self.range_all_tracks);
@@ -2208,7 +2221,18 @@ impl App {
             match a {
                 track::Action::Run(cmd) => self.quick(cmd),
                 track::Action::RunSlow(cmd, label) => self.run(vec![(cmd, Who::You)], label),
-                track::Action::Close => self.selected_track = None,
+                track::Action::Close => {
+                    self.selected_track = None;
+                    self.selected_group = None;
+                }
+                track::Action::ShowGroup(id) => {
+                    self.selected_track = None;
+                    self.selected_group = Some(id);
+                }
+                track::Action::ShowTrack(id) => {
+                    self.selected_group = None;
+                    self.selected_track = Some(id);
+                }
                 track::Action::Bounce(id) => self.start_track_bounce(id),
                 track::Action::Open(dir) => self.bounce_action(bounce::Action::Open(dir)),
             }
@@ -2346,6 +2370,7 @@ impl eframe::App for Shell {
                 show_bar1: app.mode == Mode::Arrange,
                 selection: app.selection,
                 selected_track: app.selected_track,
+                selected_group: app.selected_group,
                 take_peaks: &app.take_peaks,
                 rec: (app.mode == Mode::Record).then_some(lanes::RecView {
                     armed: app.snap.armed,
@@ -2370,7 +2395,14 @@ impl eframe::App for Shell {
                     lanes::Action::Pan(track, pan) => app.quick(Command::SetPan { track, pan }),
                     lanes::Action::Solo(track, on) => app.quick(Command::SetSolo { track, on }),
                     lanes::Action::Select(sel) => app.selection = sel,
-                    lanes::Action::SelectTrack(id) => app.selected_track = if app.selected_track == Some(id) { None } else { Some(id) },
+                    lanes::Action::SelectTrack(id) => {
+                        app.selected_group = None;
+                        app.selected_track = if app.selected_track == Some(id) { None } else { Some(id) };
+                    }
+                    lanes::Action::SelectGroup(id) => {
+                        app.selected_track = None;
+                        app.selected_group = if app.selected_group == Some(id) { None } else { Some(id) };
+                    }
                     lanes::Action::Arm(track) => app.quick(Command::Arm { track }),
                     lanes::Action::PickTake { track, take } => app.quick(Command::PickTake { track, take }),
                     lanes::Action::AddTrack => {

@@ -288,6 +288,31 @@ pub enum Command {
         #[serde(default)]
         keep_originals: bool,
     },
+    /// Put tracks into a group (a folder with its own mute, solo, level and pan over its
+    /// tracks), making the group if there is none of that name. Grouped tracks sit side by side;
+    /// added ones go after the group's last track. A track moves out of any group it was in.
+    GroupTracks { tracks: Vec<String>, group: String },
+    /// Take tracks out of their group (an emptied group goes away).
+    UngroupTracks { tracks: Vec<String> },
+    /// Change a group: any of its name, level (dB, added to each track's), pan (a balance,
+    /// −1…+1), mute, solo, and folded (shown as one column).
+    SetGroup {
+        group: String,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        db: Option<f32>,
+        #[serde(default)]
+        pan: Option<f32>,
+        #[serde(default)]
+        mute: Option<bool>,
+        #[serde(default)]
+        solo: Option<bool>,
+        #[serde(default)]
+        folded: Option<bool>,
+    },
+    /// Remove a group; its tracks stay, ungrouped, with their own settings.
+    DeleteGroup { group: String },
     /// Record: arms a track (one at a time) so Record records onto it; null disarms.
     Arm { track: Option<String> },
     /// Record: starts recording on the armed track, after the count-in. With a loop it starts at
@@ -748,6 +773,8 @@ impl Engine {
                         let gain_of = match &cmd {
                             Command::SetGain { track, .. } => Some(format!("gain:{}", track.to_lowercase())),
                             Command::SetPan { track, .. } => Some(format!("pan:{}", track.to_lowercase())),
+                            Command::SetGroup { group, db: Some(_), name: None, pan: None, mute: None, solo: None, folded: None } => Some(format!("gdb:{}", group.to_lowercase())),
+                            Command::SetGroup { group, pan: Some(_), name: None, db: None, mute: None, solo: None, folded: None } => Some(format!("gpan:{}", group.to_lowercase())),
                             _ => None,
                         };
                         let merge = matches!((&gain_of, &self.last_gain), (Some(g), Some((lg, at, n))) if g == lg && at.elapsed().as_secs_f32() < 1.5 && *n == self.history.len());
@@ -788,8 +815,19 @@ impl Engine {
         let s = self.song.as_mut().ok_or(Error::NoSong)?;
         let mut next = (**s).clone();
         let r = f(&mut next)?;
+        next.tidy_groups();
         *s = Arc::new(next);
         Ok(r)
+    }
+
+    fn find_group(song: &Song, name: &str) -> Result<u32, Error> {
+        let n = name.trim().to_lowercase();
+        song.groups
+            .iter()
+            .find(|g| g.name.to_lowercase() == n || g.id.to_string() == n)
+            .or_else(|| (!n.is_empty()).then(|| song.groups.iter().find(|g| g.name.to_lowercase().contains(&n))).flatten())
+            .map(|g| g.id)
+            .ok_or_else(|| Error::Invalid(format!("there is no group called {name}{}", if song.groups.is_empty() { String::new() } else { format!(" (groups: {})", song.groups.iter().map(|g| g.name.as_str()).collect::<Vec<_>>().join(", ")) })))
     }
 
     fn find_track(song: &Song, name: &str) -> Result<u32, Error> {
@@ -1348,7 +1386,7 @@ impl Engine {
                     Some(k) => return Err(Error::Invalid(format!("kind is guitar, bass or vocal, not {k}"))),
                 };
                 let id = s.tracks.iter().map(|t| t.id).max().map_or(0, |m| m + 1);
-                let track = Track { id, name: name.to_string(), role, source: Source::Recorded, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(Vec::new()), takes: Vec::new() };
+                let track = Track { id, name: name.to_string(), role, source: Source::Recorded, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(Vec::new()), takes: Vec::new(), group_id: None };
                 self.edit(|song| {
                     song.tracks.push(track);
                     Ok(())
@@ -1397,6 +1435,133 @@ impl Engine {
                 format!("Deleted {old}")
             }
             Command::MergeTracks { tracks, name, keep_originals } => self.merge_tracks(tracks, name, *keep_originals)?,
+            Command::GroupTracks { tracks, group } => {
+                let s = self.song.as_ref().ok_or(Error::NoSong)?;
+                let mut ids: Vec<u32> = Vec::new();
+                for n in tracks {
+                    let id = Self::find_track(s, n)?;
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                }
+                if ids.is_empty() {
+                    return Err(Error::Invalid("name the tracks to group".into()));
+                }
+                let gname = group.trim().to_string();
+                let existing = Self::find_group(s, &gname).ok();
+                if existing.is_none() && gname.is_empty() {
+                    return Err(Error::Invalid("give the group a name".into()));
+                }
+                if existing.is_none() && s.tracks.iter().any(|t| t.name.eq_ignore_ascii_case(&gname)) {
+                    return Err(Error::Invalid(format!("there is a track called {gname}: pick another name for the group")));
+                }
+                let names = Self::who_label(s, &ids);
+                self.edit(|song| {
+                    let gid = match existing {
+                        Some(g) => g,
+                        None => {
+                            let id = song.groups.iter().map(|g| g.id).max().map_or(1, |m| m + 1);
+                            song.groups.push(starfire_model::Group { id, name: gname.clone(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, folded: false });
+                            id
+                        }
+                    };
+                    // The moved tracks go after the group's last track (or, for a new group,
+                    // where the first of them is).
+                    let moving: Vec<Track> = ids.iter().filter_map(|id| song.track(*id).cloned()).collect();
+                    let anchor = song.tracks.iter().position(|t| ids.contains(&t.id)).unwrap_or(0);
+                    let last_member = song.tracks.iter().rposition(|t| t.group_id == Some(gid) && !ids.contains(&t.id));
+                    let before = |i: usize| song.tracks[..i].iter().filter(|t| ids.contains(&t.id)).count();
+                    let at = match last_member {
+                        Some(i) => i + 1 - before(i + 1),
+                        None => anchor,
+                    };
+                    song.tracks.retain(|t| !ids.contains(&t.id));
+                    for (k, mut t) in moving.into_iter().enumerate() {
+                        t.group_id = Some(gid);
+                        song.tracks.insert((at + k).min(song.tracks.len()), t);
+                    }
+                    Ok(format!("{names} → group {}", song.group(gid).unwrap().name))
+                })?
+            }
+            Command::UngroupTracks { tracks } => {
+                let s = self.song.as_ref().ok_or(Error::NoSong)?;
+                let mut ids = Vec::new();
+                for n in tracks {
+                    ids.push(Self::find_track(s, n)?);
+                }
+                if !ids.iter().any(|id| s.track(*id).is_some_and(|t| t.group_id.is_some())) {
+                    return Err(Error::Invalid("those tracks are not in a group".into()));
+                }
+                let names = Self::who_label(s, &ids);
+                self.edit(|song| {
+                    // Each goes just after its group's tracks, so it stays near them.
+                    for id in &ids {
+                        let Some(i) = song.tracks.iter().position(|t| t.id == *id) else { continue };
+                        let Some(g) = song.tracks[i].group_id else { continue };
+                        let mut t = song.tracks.remove(i);
+                        t.group_id = None;
+                        let end = song.tracks.iter().rposition(|x| x.group_id == Some(g)).map_or(i, |j| j + 1);
+                        song.tracks.insert(end.min(song.tracks.len()), t);
+                    }
+                    Ok(())
+                })?;
+                format!("{names} out of the group")
+            }
+            Command::SetGroup { group, name, db, pan, mute, solo, folded } => {
+                let s = self.song.as_ref().ok_or(Error::NoSong)?;
+                let gid = Self::find_group(s, group)?;
+                if let Some(n) = name {
+                    let n = n.trim();
+                    if n.is_empty() {
+                        return Err(Error::Invalid("give the group a name".into()));
+                    }
+                    if s.groups.iter().any(|g| g.id != gid && g.name.eq_ignore_ascii_case(n)) {
+                        return Err(Error::Invalid(format!("there is already a group called {n}")));
+                    }
+                }
+                self.edit(|song| {
+                    let g = song.group_mut(gid).unwrap();
+                    let mut said = Vec::new();
+                    if let Some(n) = name {
+                        said.push(format!("renamed {} → {}", g.name, n.trim()));
+                        g.name = n.trim().to_string();
+                    }
+                    if let Some(db) = db {
+                        g.gain_db = db.clamp(-96.0, 12.0);
+                        said.push(format!("{:+.1} dB", g.gain_db));
+                    }
+                    if let Some(p) = pan {
+                        g.pan = if p.is_finite() { p.clamp(-1.0, 1.0) } else { 0.0 };
+                        said.push(format!("panned {}", starfire_model::pan_label(g.pan)));
+                    }
+                    if let Some(m) = mute {
+                        g.mute = *m;
+                        said.push((if *m { "muted" } else { "unmuted" }).into());
+                    }
+                    if let Some(x) = solo {
+                        g.solo = *x;
+                        said.push((if *x { "soloed" } else { "unsoloed" }).into());
+                    }
+                    if let Some(f) = folded {
+                        g.folded = *f;
+                        said.push((if *f { "folded" } else { "unfolded" }).into());
+                    }
+                    if said.is_empty() {
+                        return Err(Error::Invalid("say what to change: name, db, pan, mute, solo or folded".into()));
+                    }
+                    Ok(format!("Group {} {}", g.name, said.join(", ")))
+                })?
+            }
+            Command::DeleteGroup { group } => {
+                let s = self.song.as_ref().ok_or(Error::NoSong)?;
+                let gid = Self::find_group(s, group)?;
+                let gname = s.group(gid).map(|g| g.name.clone()).unwrap_or_default();
+                self.edit(|song| {
+                    song.groups.retain(|g| g.id != gid);
+                    Ok(())
+                })?;
+                format!("Group {gname} removed (its tracks stay)")
+            }
             Command::Arm { track } => match track.as_deref().map(str::trim).filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("none")) {
                 None => {
                     if self.rec.is_some() {
@@ -1672,12 +1837,14 @@ impl Engine {
     /// and each take that has clips), with mute, solo, level and pan applied. `silent` is a track
     /// that plays nothing (the one being recorded: you hear yourself live).
     fn mix_tracks(&self, s: &Song, silent: Option<u32>) -> Vec<RenderTrack> {
-        let any_solo = s.tracks.iter().any(|t| t.solo);
         let sr_f = s.sample_rate as f64;
         let mut tracks = Vec::new();
         for (owner, t) in s.tracks.iter().enumerate() {
-            let audible = !t.mute && (!any_solo || t.solo) && silent != Some(t.id);
-            let gain = if audible { db_to_gain(t.gain_db) } else { 0.0 };
+            let audible = s.audible(t) && silent != Some(t.id);
+            let group = s.group_of(t);
+            let gain = if audible { db_to_gain(t.gain_db + group.map_or(0.0, |g| g.gain_db)) } else { 0.0 };
+            // The group's pan balances its tracks' mix, after each track's own pan.
+            let balance = group.filter(|g| g.pan != 0.0).map(|g| render::pan_gains(g.pan, false));
             let mut sources: Vec<Option<u32>> = Vec::new();
             for c in t.clips() {
                 if !sources.contains(&c.take) {
@@ -1692,7 +1859,11 @@ impl Engine {
                 let Some(audio) = audio else { continue };
                 let mine: Vec<Clip> = t.clips().iter().filter(|c| c.take == src).cloned().collect();
                 let clips = render_clips(&mine, audio.frames() as u64, sr_f);
-                tracks.push(RenderTrack { pan: render::pan_gains(t.pan, audio.channels.len() == 1), audio: audio.clone(), gain, clips, owner });
+                let mut pan = render::pan_gains(t.pan, audio.channels.len() == 1);
+                if let Some(b) = balance {
+                    pan = [pan[0] * b[0], pan[1] * b[1]];
+                }
+                tracks.push(RenderTrack { pan, audio: audio.clone(), gain, clips, owner });
             }
         }
         tracks
@@ -1725,10 +1896,20 @@ impl Engine {
             return Err(Error::Invalid(format!("there is already a track called {name}")));
         }
         // Every merged track heard at its own level and pan, whatever mute and solo say.
+        // Tracks all from one group: the new track joins it, so the group's level and pan stay
+        // out of the render (it adds them again). Otherwise they are mixed in, as heard.
+        let groups: Vec<Option<u32>> = s.tracks.iter().filter(|t| ids.contains(&t.id)).map(|t| t.group_id).collect();
+        let join = groups[0].filter(|_| groups.iter().all(|g| *g == groups[0]));
         let mut heard = (*s).clone();
         for t in &mut heard.tracks {
             t.mute = !ids.contains(&t.id);
             t.solo = false;
+        }
+        for g in &mut heard.groups {
+            (g.mute, g.solo) = (false, false);
+            if join == Some(g.id) {
+                (g.gain_db, g.pan) = (0.0, 0.0);
+            }
         }
         let sr = s.sample_rate as f64;
         let length = (s.length_s * sr) as u64;
@@ -1751,7 +1932,7 @@ impl Engine {
         // The new track takes the first one's place, so it keeps its role (and colour).
         let role = roles[0];
         let id = s.tracks.iter().map(|t| t.id).max().map_or(0, |m| m + 1);
-        let track = Track { id, name: name.to_string(), role, source: Source::Stem, file: rel.clone(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::whole(audio.seconds())]), takes: Vec::new() };
+        let track = Track { id, name: name.to_string(), role, source: Source::Stem, file: rel.clone(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::whole(audio.seconds())]), takes: Vec::new(), group_id: join };
         self.audio.insert(id, audio);
         let merged: Vec<String> = s.tracks.iter().filter(|t| ids.contains(&t.id)).map(|t| t.name.clone()).collect();
         self.edit(|song| {
@@ -1798,6 +1979,9 @@ impl Engine {
             for t in &mut m.tracks {
                 t.mute = t.id != id;
                 t.solo = false;
+            }
+            for g in &mut m.groups {
+                (g.mute, g.solo) = (false, false);
             }
         }
         let s = &s;
@@ -1948,7 +2132,7 @@ impl Engine {
             bpm: s.bpm,
             bar1_offset_s: s.bar1_offset_s,
             bars: s.bar_count(),
-            tracks: s.tracks.iter().map(|t| format!("{} ({:?}, {:+.1} dB{}{})", t.name, t.role, t.gain_db, if t.mute { ", muted" } else { "" }, if t.solo { ", solo" } else { "" })).collect(),
+            tracks: s.tracks.iter().map(|t| format!("{} ({:?}, {:+.1} dB{}{}{})", t.name, t.role, t.gain_db, if t.mute { ", muted" } else { "" }, if t.solo { ", solo" } else { "" }, s.group_of(t).map(|g| format!(", in group {}", g.name)).unwrap_or_default())).collect(),
             sections: s.sections.clone(),
             sync: s.sync.clone(),
             clips: s.tracks.iter().filter_map(|t| describe_clips(s, t, self.file_len(t.id)).map(|d| format!("{}: {d}", t.name))).collect(),
@@ -2088,6 +2272,7 @@ mod tests {
             notes: vec![],
             master_db: -6.0,
             practice: Default::default(),
+            groups: Vec::new(),
         }
     }
 
@@ -2121,7 +2306,7 @@ mod tests {
         e.set_autosave(false);
         let mut song = empty_song();
         song.length_s = 1.0;
-        let stem = |id: u32, name: &str, pan: f32, mute: bool| Track { id, name: name.into(), role: Role::Guitar, source: Source::Stem, file: PathBuf::new(), gain_db: -6.0, pan, mute, solo: false, clips: Some(vec![Clip::whole(1.0)]), takes: vec![] };
+        let stem = |id: u32, name: &str, pan: f32, mute: bool| Track { id, name: name.into(), role: Role::Guitar, source: Source::Stem, file: PathBuf::new(), gain_db: -6.0, pan, mute, solo: false, clips: Some(vec![Clip::whole(1.0)]), takes: vec![], group_id: None };
         song.tracks = vec![stem(0, "Drums", 0.0, false), stem(1, "Gtr L", -1.0, false), stem(2, "Gtr R", 1.0, true)];
         song.tracks[0].role = Role::Drums;
         e.song = Some(Arc::new(song));
@@ -2145,6 +2330,50 @@ mod tests {
     }
 
     #[test]
+    fn groups_keep_their_tracks_together_and_act_on_them() {
+        let mut e = Engine::new(std::env::temp_dir().join("starfire-no-album"));
+        e.set_autosave(false);
+        let mut song = empty_song();
+        let tr = |id: u32, name: &str| Track { id, name: name.into(), role: Role::Guitar, source: Source::Stem, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::whole(1.0)]), takes: vec![], group_id: None };
+        song.tracks = vec![tr(0, "Gtr L"), tr(1, "Drums"), tr(2, "Gtr R"), tr(3, "Bass")];
+        e.song = Some(Arc::new(song));
+        e.song_dir = Some(std::env::temp_dir());
+        for id in 0..4 {
+            e.audio.insert(id, Arc::new(project::Audio { sample_rate: 48_000, channels: vec![vec![0.5; 48_000]] }));
+        }
+        let order = |e: &Engine| e.song().unwrap().tracks.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
+        e.execute(Command::GroupTracks { tracks: vec!["Gtr L".into(), "Gtr R".into()], group: "Guitars".into() }, Who::You).unwrap();
+        assert_eq!(order(&e), ["Gtr L", "Gtr R", "Drums", "Bass"], "a group's tracks sit side by side");
+        e.execute(Command::GroupTracks { tracks: vec!["Bass".into()], group: "guitars".into() }, Who::You).unwrap();
+        assert_eq!(order(&e), ["Gtr L", "Gtr R", "Bass", "Drums"], "joining goes after the last member");
+        assert_eq!(e.song().unwrap().groups.len(), 1);
+
+        // Group level adds to each track; group mute silences them; group solo plays them all.
+        e.execute(Command::SetGroup { group: "Guitars".into(), name: None, db: Some(-6.0), pan: None, mute: None, solo: None, folded: None }, Who::You).unwrap();
+        let s = e.song().unwrap().clone();
+        let gains: Vec<f32> = e.mix_tracks(&s, None).iter().map(|t| t.gain).collect();
+        assert!((gains[0] - db_to_gain(-6.0)).abs() < 1e-6 && (gains[3] - 1.0).abs() < 1e-6, "{gains:?}");
+        e.execute(Command::SetGroup { group: "Guitars".into(), name: None, db: None, pan: None, mute: None, solo: Some(true), folded: None }, Who::You).unwrap();
+        let s = e.song().unwrap().clone();
+        let heard: Vec<bool> = e.mix_tracks(&s, None).iter().map(|t| t.gain > 0.0).collect();
+        assert_eq!(heard, [true, true, true, false], "a soloed group plays all its tracks, nothing else");
+        e.execute(Command::SetGroup { group: "Guitars".into(), name: None, db: None, pan: None, mute: Some(true), solo: Some(false), folded: None }, Who::You).unwrap();
+        let s = e.song().unwrap().clone();
+        let heard: Vec<bool> = e.mix_tracks(&s, None).iter().map(|t| t.gain > 0.0).collect();
+        assert_eq!(heard, [false, false, false, true]);
+
+        e.execute(Command::UngroupTracks { tracks: vec!["Gtr L".into()] }, Who::You).unwrap();
+        assert_eq!(order(&e), ["Gtr R", "Bass", "Gtr L", "Drums"], "an ungrouped track lands just after its old group");
+        e.execute(Command::UngroupTracks { tracks: vec!["Gtr R".into(), "Bass".into()] }, Who::You).unwrap();
+        assert!(e.song().unwrap().groups.is_empty(), "an emptied group goes away");
+        e.undo();
+        e.undo();
+        assert_eq!(e.song().unwrap().members(e.song().unwrap().groups[0].id).count(), 3, "undo brings the group back");
+        e.execute(Command::DeleteGroup { group: "Guitars".into() }, Who::You).unwrap();
+        assert!(e.song().unwrap().groups.is_empty() && e.song().unwrap().tracks.iter().all(|t| t.group_id.is_none()));
+    }
+
+    #[test]
     fn takes_play_where_they_were_recorded_and_can_be_picked_deleted_and_undone() {
         let mut e = Engine::new(std::env::temp_dir().join("starfire-no-album"));
         e.set_autosave(false);
@@ -2165,6 +2394,7 @@ mod tests {
             notes: vec![],
             master_db: -6.0,
             practice: Default::default(),
+            groups: Vec::new(),
         }));
         e.song_dir = Some(std::env::temp_dir());
         e.execute(Command::AddTrack { name: "Gtr".into(), kind: None }, Who::You).unwrap();
@@ -2238,6 +2468,7 @@ mod tests {
             notes: vec![],
             master_db: -6.0,
             practice: Default::default(),
+            groups: Vec::new(),
         };
         let at = |t: &str| resolve_pos(&s, &Pos::At(t.into())).unwrap();
         assert_eq!(resolve_pos(&s, &Pos::Bar(2.5)).unwrap(), 4.0);

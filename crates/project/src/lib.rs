@@ -216,6 +216,7 @@ pub fn import_zip(zip_path: &Path, album_dir: &Path) -> Result<(PathBuf, Song), 
             pan: 0.0,
             clips: None,
             takes: Vec::new(),
+            group_id: None,
         });
     }
     tracks.sort_by_key(|t| (t.role.order(), t.name.clone()));
@@ -240,6 +241,7 @@ pub fn import_zip(zip_path: &Path, album_dir: &Path) -> Result<(PathBuf, Song), 
         notes: Vec::new(),
         master_db: -6.0,
         practice: Default::default(),
+        groups: Vec::new(),
     };
     song.save(&song_dir)?;
     Ok((song_dir, song))

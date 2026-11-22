@@ -7,7 +7,7 @@ use crate::tone::{caps, dim, toggle_chip};
 use crate::widgets::{self, badge, card};
 use eframe::egui::{self, RichText, Ui, Vec2};
 use starfire_engine::Command;
-use starfire_model::{Role, Song, Source, Track};
+use starfire_model::{Group, Role, Song, Source, Track};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -61,6 +61,24 @@ pub enum Action {
     Close,
     Bounce(u32),
     Open(PathBuf),
+    /// Show this group's card (or, from the Group card, this track's).
+    ShowGroup(u32),
+    ShowTrack(u32),
+}
+
+/// What a [`Command::SetGroup`] changes.
+#[derive(Default)]
+struct GroupChange {
+    name: Option<String>,
+    db: Option<f32>,
+    pan: Option<f32>,
+    mute: Option<bool>,
+    solo: Option<bool>,
+    folded: Option<bool>,
+}
+
+fn set_group(g: &Group, c: GroupChange) -> Command {
+    Command::SetGroup { group: g.name.clone(), name: c.name, db: c.db, pan: c.pan, mute: c.mute, solo: c.solo, folded: c.folded }
 }
 
 fn role_name(r: Role) -> &'static str {
@@ -183,6 +201,33 @@ pub fn card_ui(ui: &mut Ui, v: &View, st: &mut State) -> Vec<Action> {
         });
         ui.add_space(10.0);
 
+        // Its group.
+        caps(ui, "GROUP", t.dim);
+        if let Some(g) = v.song.group_of(tr) {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(format!("In {}", g.name)).font(fonts::semi(12.0)).color(t.bright));
+                if widgets::pill_small(ui, t, "Open group").clicked() {
+                    out.push(Action::ShowGroup(g.id));
+                }
+                if widgets::pill_small(ui, t, "Take out").on_hover_text("Out of the group (its level and pan stop applying)").clicked() {
+                    out.push(Action::Run(Command::UngroupTracks { tracks: vec![name.clone()] }));
+                }
+            });
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                for g in &v.song.groups {
+                    if toggle_chip(ui, t, &format!("+ {}", g.name), false) {
+                        out.push(Action::Run(Command::GroupTracks { tracks: vec![name.clone()], group: g.name.clone() }));
+                    }
+                }
+                if toggle_chip(ui, t, "New group", false) {
+                    out.push(Action::Run(Command::GroupTracks { tracks: vec![name.clone()], group: v.song.new_group_name(&[tr]) }));
+                }
+            });
+            dim(ui, t, "Or drag its name onto another track or a group.");
+        }
+        ui.add_space(10.0);
+
         // Bounce it alone.
         caps(ui, "BOUNCE", t.dim);
         ui.horizontal(|ui| {
@@ -244,6 +289,149 @@ pub fn card_ui(ui: &mut Ui, v: &View, st: &mut State) -> Vec<Action> {
             }
         }
         if armed_delete {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+        }
+    });
+    out
+}
+
+/// What the Group card remembers while one group is shown.
+#[derive(Default)]
+pub struct GroupState {
+    pub group: Option<u32>,
+    pub rename: String,
+    pub merge_name: String,
+    pub confirm_ungroup: Option<Instant>,
+}
+
+pub struct GroupView<'a> {
+    pub t: &'a Theme,
+    pub song: &'a Song,
+    pub group: &'a Group,
+    pub color: egui::Color32,
+}
+
+/// The inspector's Group card: a group's controls, its tracks, and what can be done to it.
+pub fn group_card_ui(ui: &mut Ui, v: &GroupView, st: &mut GroupState) -> Vec<Action> {
+    let t = v.t;
+    let g = v.group;
+    if st.group != Some(g.id) {
+        *st = GroupState { group: Some(g.id), rename: g.name.clone(), merge_name: g.name.clone(), confirm_ungroup: None };
+    }
+    let mut out = Vec::new();
+    let members: Vec<&Track> = v.song.members(g.id).collect();
+    card(ui, t, |ui| {
+        ui.horizontal(|ui| {
+            let (r, _) = ui.allocate_exact_size(Vec2::new(14.0, 14.0), egui::Sense::hover());
+            ui.painter().rect_stroke(r, egui::CornerRadius::same(4), egui::Stroke::new(2.0, v.color), egui::StrokeKind::Inside);
+            ui.label(RichText::new(&g.name).font(fonts::semi(18.0)).color(t.bright));
+            badge(ui, "GROUP", t.raised, t.dim);
+            if g.mute {
+                badge(ui, "MUTED", t.raised, t.orange);
+            }
+            if g.solo {
+                badge(ui, "SOLO", t.accent, t.bg);
+            }
+            if g.folded {
+                badge(ui, "FOLDED", t.raised, t.dim);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if widgets::pill_small(ui, t, "✕").on_hover_text("Close (Esc)").clicked() {
+                    out.push(Action::Close);
+                }
+            });
+        });
+        ui.add_space(4.0);
+        ui.label(RichText::new(format!("{} track{} · level {:+.1} dB · pan {}", members.len(), if members.len() == 1 { "" } else { "s" }, g.gain_db, starfire_model::pan_label(g.pan)).replace('-', "−")).font(fonts::mono(12.0)).color(t.text));
+        dim(ui, t, "Its mute, solo, level and pan act on all its tracks, on top of their own.");
+        ui.add_space(8.0);
+
+        ui.horizontal_wrapped(|ui| {
+            if toggle_chip(ui, t, "Mute", g.mute) {
+                out.push(Action::Run(set_group(g, GroupChange { mute: Some(!g.mute), ..Default::default() })));
+            }
+            if toggle_chip(ui, t, "Solo", g.solo) {
+                out.push(Action::Run(set_group(g, GroupChange { solo: Some(!g.solo), ..Default::default() })));
+            }
+            if toggle_chip(ui, t, "Folded", g.folded) {
+                out.push(Action::Run(set_group(g, GroupChange { folded: Some(!g.folded), ..Default::default() })));
+            }
+            if g.gain_db != 0.0 && toggle_chip(ui, t, "Level 0 dB", false) {
+                out.push(Action::Run(set_group(g, GroupChange { db: Some(0.0), ..Default::default() })));
+            }
+            if g.pan != 0.0 && toggle_chip(ui, t, "Centre", false) {
+                out.push(Action::Run(set_group(g, GroupChange { pan: Some(0.0), ..Default::default() })));
+            }
+        });
+        ui.add_space(10.0);
+
+        caps(ui, "TRACKS", t.dim);
+        for m in &members {
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(Vec2::new(10.0, 10.0), egui::Sense::hover());
+                ui.painter().rect_filled(r, egui::CornerRadius::same(3), crate::lanes::track_color(t, m));
+                let l = ui.add(egui::Label::new(RichText::new(&m.name).font(fonts::semi(12.0)).color(if m.mute { t.dim } else { t.bright })).sense(egui::Sense::click()));
+                if l.on_hover_text("Show this track").clicked() {
+                    out.push(Action::ShowTrack(m.id));
+                }
+                dim(ui, t, &format!("{:+.1} dB · {}", m.gain_db, starfire_model::pan_label(m.pan)).replace('-', "−"));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if widgets::pill_small(ui, t, "Take out").clicked() {
+                        out.push(Action::Run(Command::UngroupTracks { tracks: vec![m.name.clone()] }));
+                    }
+                });
+            });
+        }
+        let others: Vec<&Track> = v.song.tracks.iter().filter(|o| o.group_id != Some(g.id)).collect();
+        if !others.is_empty() {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Add").font(fonts::ui(12.0)).color(t.dim));
+                for o in others {
+                    if toggle_chip(ui, t, &o.name, false) {
+                        out.push(Action::Run(Command::GroupTracks { tracks: vec![o.name.clone()], group: g.name.clone() }));
+                    }
+                }
+            });
+        }
+        ui.add_space(10.0);
+
+        caps(ui, "NAME", t.dim);
+        ui.horizontal(|ui| {
+            let r = ui.add(egui::TextEdit::singleline(&mut st.rename).desired_width((ui.available_width() - 90.0).max(120.0)));
+            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let changed = st.rename.trim() != g.name && !st.rename.trim().is_empty();
+            if (enter || (changed && widgets::pill_small(ui, t, "Rename").clicked())) && changed {
+                out.push(Action::Run(set_group(g, GroupChange { name: Some(st.rename.trim().to_string()), ..Default::default() })));
+            }
+        });
+        ui.add_space(10.0);
+
+        if members.len() >= 2 {
+            caps(ui, "MERGE", t.dim);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Into").font(fonts::ui(12.0)).color(t.dim));
+                ui.add(egui::TextEdit::singleline(&mut st.merge_name).desired_width((ui.available_width() - 130.0).max(100.0)));
+                if widgets::pill_accent(ui, t, "Merge tracks").on_hover_text("Bounces the group's tracks (clips, levels, pan) into one new track in the group. Undo puts them back.").clicked() {
+                    out.push(Action::RunSlow(Command::MergeTracks { tracks: members.iter().map(|m| m.name.clone()).collect(), name: st.merge_name.trim().to_string(), keep_originals: false }, "Merging tracks…"));
+                }
+            });
+            ui.add_space(10.0);
+        }
+
+        let armed = st.confirm_ungroup.is_some_and(|at| at.elapsed().as_secs_f32() < 4.0);
+        let label = if armed { "Click again to ungroup".to_string() } else { "Ungroup".to_string() };
+        let r = ui.add(egui::Button::new(RichText::new(label).font(fonts::semi(12.0)).color(if armed { t.bg } else { t.rec })).fill(if armed { t.rec } else { t.bg }).stroke(egui::Stroke::new(1.0, t.rec)).corner_radius(egui::CornerRadius::same(8)).min_size(Vec2::new(0.0, 28.0)))
+            .on_hover_text("Removes the group; its tracks stay, with their own settings");
+        if r.clicked() {
+            if armed {
+                st.confirm_ungroup = None;
+                out.push(Action::Run(Command::DeleteGroup { group: g.name.clone() }));
+            } else {
+                st.confirm_ungroup = Some(Instant::now());
+            }
+        }
+        if armed {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
         }
     });
