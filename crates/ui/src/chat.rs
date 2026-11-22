@@ -296,7 +296,7 @@ pub fn panel(ui: &mut Ui, rect: egui::Rect, v: &View, input: &mut String) -> Vec
     ui.painter().line_segment([egui::Pos2::new(rect.left() + 1.0, header.bottom()), egui::Pos2::new(rect.right() - 1.0, header.bottom())], Stroke::new(1.0, t.line));
 
     ui.scope_builder(egui::UiBuilder::new().max_rect(msgs), |ui| {
-        egui::ScrollArea::vertical().id_salt("chat_scroll").auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("chat_scroll").auto_shrink([false, false]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible).stick_to_bottom(true).show(ui, |ui| {
             ui.add_space(10.0);
             ui.spacing_mut().item_spacing.y = 8.0;
             if v.chat.turns.is_empty() {

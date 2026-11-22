@@ -102,6 +102,8 @@ How to work:
 
 If you only need to answer a question, read the state and answer; don't run commands.
 
+STAR/FIRE is updated often and gains commands between turns. The command list below is the current one: it overrides anything said earlier in this conversation. Before you tell the musician something can't be done, check this list; if an earlier reply of yours said a thing was impossible and the list now has a command for it, say so and do it. Never offer a workaround outside STAR/FIRE when a command here does the job.
+
 {REFERENCE}"#;
 
 /// The chat system prompt.
@@ -114,6 +116,36 @@ pub fn system() -> String {
 pub fn work_dir() -> PathBuf {
     let base = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).unwrap_or_else(|| std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(".local/state"));
     base.join("starfire").join("assistant")
+}
+
+/// The command names the reference lists.
+pub fn command_names() -> std::collections::BTreeSet<String> {
+    let r = starfire_control::REFERENCE;
+    r.match_indices("{\"cmd\":\"").filter_map(|(i, m)| r[i + m.len()..].split('"').next().map(str::to_string)).collect()
+}
+
+/// A resumed conversation remembers the commands of the build it started on, and its earlier
+/// replies may say something "can't be done". When this build has commands that conversation
+/// hasn't been told about, the turn starts by naming them. Records what this session now knows.
+fn with_update_note(dir: &Path, session: &Session, request: &str) -> String {
+    let path = dir.join(format!("{}.commands", session.id));
+    let now = command_names();
+    let known: Option<std::collections::BTreeSet<String>> = std::fs::read_to_string(&path).ok().map(|s| s.lines().map(str::to_string).collect());
+    let _ = std::fs::write(&path, now.iter().cloned().collect::<Vec<_>>().join("\n"));
+    if !session.resume {
+        return request.to_string();
+    }
+    let note = match known {
+        Some(k) => {
+            let new: Vec<&str> = now.iter().filter(|c| !k.contains(*c)).map(String::as_str).collect();
+            if new.is_empty() {
+                return request.to_string();
+            }
+            format!("STAR/FIRE was updated since your last turn. New commands: {}. Check the command list in your instructions; anything you said earlier was impossible may be possible now.", new.join(", "))
+        }
+        None => "STAR/FIRE was updated since this conversation started. Check the command list in your instructions before saying anything can't be done: earlier replies may be out of date.".to_string(),
+    };
+    format!("[{note}]\n\n{request}")
 }
 
 fn write_mcp_config(dir: &Path, mcp: &McpServer) -> Result<PathBuf, Error> {
@@ -158,7 +190,8 @@ fn run(settings: &Settings, session: &Session, request: &str, mcp: &McpServer, c
     cmd.current_dir(&dir);
     // Only STAR/FIRE's tools: no claude.ai connectors either.
     cmd.env("ENABLE_CLAUDEAI_MCP_SERVERS", "false");
-    cmd.arg("--").arg(request);
+    let request = with_update_note(&dir, session, request);
+    cmd.arg("--").arg(&request);
     let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| Error::Spawn("claude", e))?;
     let stdout = child.stdout.take().expect("piped");
     let mut stderr = child.stderr.take().expect("piped");
@@ -274,6 +307,28 @@ fn result_text(c: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_resumed_chat_hears_about_new_commands() {
+        let names = command_names();
+        assert!(names.contains("merge_tracks") && names.contains("bounce") && names.contains("set_gain"));
+        let dir = std::env::temp_dir().join(format!("starfire-note-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::new();
+        // First turn: no note, and the commands are recorded.
+        assert_eq!(with_update_note(&dir, &s, "hi"), "hi");
+        s.resume = true;
+        assert_eq!(with_update_note(&dir, &s, "hi"), "hi");
+        // An older build didn't have merge_tracks.
+        let older: Vec<String> = names.iter().filter(|n| *n != "merge_tracks").cloned().collect();
+        std::fs::write(dir.join(format!("{}.commands", s.id)), older.join("\n")).unwrap();
+        let r = with_update_note(&dir, &s, "merge them");
+        assert!(r.contains("New commands: merge_tracks.") && r.ends_with("merge them"), "{r}");
+        // A session from before the commands were recorded gets the general note.
+        let old = Session { id: new_uuid(), resume: true };
+        assert!(with_update_note(&dir, &old, "x").starts_with("[STAR/FIRE was updated since this conversation started"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn uuids_look_like_uuids() {

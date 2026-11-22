@@ -65,6 +65,24 @@ pub struct RenderTrack {
     pub gain: f32,
     /// What plays, in time order, never overlapping; muted clips are left out.
     pub clips: Vec<RenderClip>,
+    /// Which song track this is (a recorded track plays as one of these per take).
+    pub owner: usize,
+    /// Left and right gains from the track's pan ([`pan_gains`]); `[1, 1]` is centre.
+    pub pan: [f32; 2],
+}
+
+/// Left/right gains for a pan position (−1 left … +1 right), both 1 at centre so centred
+/// tracks sound as they always did. A stereo file is balanced: the far side fades out, the
+/// near side stays. A mono file is panned at constant power (−3 dB law, normalised to centre),
+/// so it keeps its loudness as it moves.
+pub fn pan_gains(pan: f32, mono: bool) -> [f32; 2] {
+    let p = if pan.is_finite() { pan.clamp(-1.0, 1.0) } else { 0.0 };
+    if mono {
+        let a = (p + 1.0) * std::f32::consts::FRAC_PI_4;
+        [a.cos() * std::f32::consts::SQRT_2, a.sin() * std::f32::consts::SQRT_2]
+    } else {
+        [(1.0 - p).min(1.0), (1.0 + p).min(1.0)]
+    }
 }
 
 /// A clip in frames: `len` frames of the file from `src`, placed at song frame `start`.
@@ -91,11 +109,39 @@ fn fade_curve(x: f32) -> f32 {
     x * x * (3.0 - 2.0 * x)
 }
 
+/// Renders song frames `start..end` offline (for a bounce): the tracks, the master gain and the
+/// safety limiter, as playback does at normal speed, without the click, the count-in, the
+/// practice part or the listening volume. Returns left, right and how many frames the limiter
+/// caught. Without `limit` the safety limiter is left out (for merging tracks into a float file,
+/// which can hold peaks over full scale). `progress` gets the frames done so far.
+pub fn render_offline(state: &RenderState, start: u64, end: u64, limit: bool, progress: &mut dyn FnMut(u64)) -> (Vec<f32>, Vec<f32>, u64) {
+    const BLOCK: usize = 8192;
+    let n = end.saturating_sub(start) as usize;
+    let (mut left, mut right) = (vec![0.0f32; n], vec![0.0f32; n]);
+    let mut overs = 0u64;
+    let mut i = 0usize;
+    while i < n {
+        let c = BLOCK.min(n - i);
+        let (l, r) = (&mut left[i..i + c], &mut right[i..i + c]);
+        mix_tracks(state, start + i as u64, l, r, None);
+        for (a, b) in l.iter_mut().zip(r.iter_mut()) {
+            let (x, y) = (*a * state.master_gain, *b * state.master_gain);
+            if x.abs() > 1.0 || y.abs() > 1.0 {
+                overs += 1;
+            }
+            (*a, *b) = if limit { (safety(x), safety(y)) } else { (x, y) };
+        }
+        i += c;
+        progress(i as u64);
+    }
+    (left, right, overs)
+}
+
 /// Adds every track's clips for song frames `p0..p0 + out.len()` into `left`/`right`.
 fn mix_tracks(state: &RenderState, p0: u64, left: &mut [f32], right: &mut [f32], part: Option<PartGain>) {
     let p1 = p0 + left.len() as u64;
-    for (ti, t) in state.tracks.iter().enumerate() {
-        let pg = part.filter(|p| p.idx == ti);
+    for t in &state.tracks {
+        let pg = part.filter(|p| p.idx == t.owner);
         if t.gain == 0.0 || pg.is_some_and(|p| p.g0 <= 0.0 && p.step == 0.0) {
             continue;
         }
@@ -125,8 +171,8 @@ fn mix_tracks(state: &RenderState, p0: u64, left: &mut [f32], right: &mut [f32],
                 let s = (c.src + k) as usize;
                 let i = (f - p0) as usize;
                 if let Some(&x) = l_src.get(s) {
-                    left[i] += x * g;
-                    right[i] += r_src.get(s).copied().unwrap_or(x) * g;
+                    left[i] += x * g * t.pan[0];
+                    right[i] += r_src.get(s).copied().unwrap_or(x) * g * t.pan[1];
                 }
             }
         }
@@ -192,9 +238,17 @@ pub struct Transport {
     stretch_head: AtomicU64,
     stretch_phase: AtomicU64,
     stretch_grain: [AtomicU64; 2],
+    /// Recording: the audio thread hands what it hears to the recorder.
+    recording: AtomicBool,
 }
 
 impl Transport {
+    pub fn recording(&self) -> bool {
+        self.recording.load(Ordering::Acquire)
+    }
+    pub fn set_recording(&self, on: bool) {
+        self.recording.store(on, Ordering::Release);
+    }
     pub fn playing(&self) -> bool {
         self.playing.load(Ordering::Relaxed)
     }
@@ -280,7 +334,7 @@ fn click_sample(frames_since_beat: f64, accent: bool, sample_rate: f64) -> f32 {
 /// The master's safety limiter: transparent below −1 dBFS, then a soft knee that can never
 /// exceed full scale. It is a guard against crackle, not a mastering limiter.
 #[inline]
-fn safety(x: f32) -> f32 {
+pub fn safety(x: f32) -> f32 {
     const T: f32 = 0.891; // −1 dBFS
     let a = x.abs();
     if a <= T {
@@ -498,6 +552,15 @@ fn render_scrub(state: &RenderState, transport: &Transport, left: &mut [f32], ri
 
 /// Renders one block into `left`/`right` (same length) and advances the transport.
 pub fn render_block(state: &RenderState, transport: &Transport, left: &mut [f32], right: &mut [f32]) {
+    render_block_at(state, transport, left, right, None);
+}
+
+/// [`render_block`], also writing the song frame each output sample played into `positions`
+/// ([`crate::record::NONE`] while stopped, counting in or slowed), for recording.
+pub fn render_block_at(state: &RenderState, transport: &Transport, left: &mut [f32], right: &mut [f32], mut positions: Option<&mut [u64]>) {
+    if let Some(ps) = positions.as_deref_mut() {
+        ps.fill(crate::record::NONE);
+    }
     left.fill(0.0);
     right.fill(0.0);
     if transport.has_pending.swap(false, Ordering::AcqRel) {
@@ -592,6 +655,11 @@ pub fn render_block(state: &RenderState, transport: &Transport, left: &mut [f32]
                 };
                 let run = ((n - i) as u64).min(room) as usize;
                 mix_tracks(state, p, &mut left[i..i + run], &mut right[i..i + run], part.map(|g| g.at(i)));
+                if let Some(ps) = positions.as_deref_mut() {
+                    for (j, slot) in ps.iter_mut().skip(i).take(run).enumerate() {
+                        *slot = p + j as u64;
+                    }
+                }
                 if let Some(c) = state.click {
                     for j in 0..run {
                         let v = click_at(&c, (p + j as u64) as f64, 1.0, sr, false);
@@ -696,14 +764,14 @@ mod tests {
 
     fn state(frames: usize) -> RenderState {
         let audio = Arc::new(Audio { sample_rate: 48_000, channels: vec![vec![0.5; frames], vec![0.25; frames]] });
-        RenderState { sample_rate: 48_000, length_frames: frames as u64, master_gain: 1.0, tracks: vec![RenderTrack { audio, gain: 0.5, clips: vec![RenderClip::whole(frames as u64)] }], click: None, ..Default::default() }
+        RenderState { sample_rate: 48_000, length_frames: frames as u64, master_gain: 1.0, tracks: vec![RenderTrack { audio, gain: 0.5, clips: vec![RenderClip::whole(frames as u64)], owner: 0, pan: [1.0, 1.0] }], click: None, ..Default::default() }
     }
 
     /// A ramp, so where the read head is can be told from the sample values.
     fn ramp_state(frames: usize) -> RenderState {
         let ch: Vec<f32> = (0..frames).map(|i| i as f32 / frames as f32).collect();
         let audio = Arc::new(Audio { sample_rate: 48_000, channels: vec![ch.clone(), ch] });
-        RenderState { sample_rate: 48_000, length_frames: frames as u64, master_gain: 1.0, tracks: vec![RenderTrack { audio, gain: 1.0, clips: vec![RenderClip::whole(frames as u64)] }], ..Default::default() }
+        RenderState { sample_rate: 48_000, length_frames: frames as u64, master_gain: 1.0, tracks: vec![RenderTrack { audio, gain: 1.0, clips: vec![RenderClip::whole(frames as u64)], owner: 0, pan: [1.0, 1.0] }], ..Default::default() }
     }
 
     #[test]
@@ -757,7 +825,7 @@ mod tests {
         let frames = 480_000;
         let ch: Vec<f32> = (0..frames).map(|i| (2.0 * std::f64::consts::PI * 440.0 * i as f64 / 48_000.0).sin() as f32 * 0.5).collect();
         let audio = Arc::new(Audio { sample_rate: 48_000, channels: vec![ch.clone(), ch] });
-        let s = RenderState { sample_rate: 48_000, length_frames: frames as u64, master_gain: 1.0, tracks: vec![RenderTrack { audio, gain: 1.0, clips: vec![RenderClip::whole(frames as u64)] }], ..Default::default() };
+        let s = RenderState { sample_rate: 48_000, length_frames: frames as u64, master_gain: 1.0, tracks: vec![RenderTrack { audio, gain: 1.0, clips: vec![RenderClip::whole(frames as u64)], owner: 0, pan: [1.0, 1.0] }], ..Default::default() };
         // `every`: the UI sends a new playhead every that many blocks, the way a drag arrives
         // (one jump per screen frame, or per pixel when moving slowly).
         for (speed, dir, every) in [(0.6, 1i64, 1), (2.0, 1, 1), (1.0, -1, 1), (1.0, 1, 3), (0.5, 1, 6)] {
@@ -924,7 +992,7 @@ mod tests {
     fn safety_limiter_never_exceeds_full_scale_and_counts_overs() {
         let audio = Arc::new(Audio { sample_rate: 48_000, channels: vec![vec![0.9; 256], vec![-0.9; 256]] });
         // Two loud tracks: 1.8 before the limiter.
-        let s = RenderState { sample_rate: 48_000, length_frames: 256, master_gain: 1.0, tracks: vec![RenderTrack { audio: audio.clone(), gain: 1.0, clips: vec![RenderClip::whole(256)] }, RenderTrack { audio, gain: 1.0, clips: vec![RenderClip::whole(256)] }], click: None, ..Default::default() };
+        let s = RenderState { sample_rate: 48_000, length_frames: 256, master_gain: 1.0, tracks: vec![RenderTrack { audio: audio.clone(), gain: 1.0, clips: vec![RenderClip::whole(256)], owner: 0, pan: [1.0, 1.0] }, RenderTrack { audio, gain: 1.0, clips: vec![RenderClip::whole(256)], owner: 1, pan: [1.0, 1.0] }], click: None, ..Default::default() };
         let t = Transport::default();
         t.set_playing(true);
         let (mut l, mut r) = (vec![0.0; 64], vec![0.0; 64]);
@@ -1007,7 +1075,7 @@ mod tests {
         let ch: Vec<f32> = (0..frames).map(|i| (2.0 * std::f64::consts::PI * 440.0 * i as f64 / 48_000.0).sin() as f32 * 0.5).collect();
         let audio = Arc::new(Audio { sample_rate: 48_000, channels: vec![ch.clone(), ch] });
         for speed in [0.5, 0.75, 0.9] {
-            let s = RenderState { sample_rate: 48_000, length_frames: frames as u64, master_gain: 1.0, tracks: vec![RenderTrack { audio: audio.clone(), gain: 1.0, clips: vec![RenderClip::whole(frames as u64)] }], speed, ..Default::default() };
+            let s = RenderState { sample_rate: 48_000, length_frames: frames as u64, master_gain: 1.0, tracks: vec![RenderTrack { audio: audio.clone(), gain: 1.0, clips: vec![RenderClip::whole(frames as u64)], owner: 0, pan: [1.0, 1.0] }], speed, ..Default::default() };
             let t = Transport::default();
             t.locate(100_000);
             t.set_playing(true);
@@ -1061,5 +1129,22 @@ mod tests {
         assert!(l.windows(2).all(|w| w[1] <= w[0]));
         render_block(&s, &t, &mut l, &mut r);
         assert!(l.iter().all(|v| *v == 0.0), "then silent");
+    }
+
+    #[test]
+    fn pan_keeps_centre_and_moves_sides() {
+        assert_eq!(pan_gains(0.0, false), [1.0, 1.0]);
+        let m = pan_gains(0.0, true);
+        assert!((m[0] - 1.0).abs() < 1e-6 && (m[1] - 1.0).abs() < 1e-6, "{m:?}");
+        assert_eq!(pan_gains(-1.0, false), [1.0, 0.0]);
+        assert_eq!(pan_gains(0.5, false), [0.5, 1.0]);
+        let r = pan_gains(1.0, true);
+        assert!(r[0].abs() < 1e-6 && (r[1] - std::f32::consts::SQRT_2).abs() < 1e-5, "{r:?}");
+        // Constant power for mono: L² + R² stays 2 everywhere.
+        for p in [-0.7f32, -0.2, 0.3, 0.9] {
+            let g = pan_gains(p, true);
+            assert!((g[0] * g[0] + g[1] * g[1] - 2.0).abs() < 1e-5);
+        }
+        assert_eq!(pan_gains(f32::NAN, false), [1.0, 1.0]);
     }
 }

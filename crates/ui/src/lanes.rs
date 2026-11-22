@@ -16,7 +16,7 @@ use std::sync::Arc;
 pub const MAP_W: f32 = 260.0;
 /// The section cards end here (from the map's left); the bar ruler fills the rest of the map.
 const CARDS_R: f32 = 210.0;
-pub const HEADER_H: f32 = 110.0;
+pub const HEADER_H: f32 = 132.0;
 const BODY_GAP: f32 = 14.0;
 /// Track columns grow with the song area between these widths; below the minimum the lanes
 /// scroll sideways (the section map stays put).
@@ -42,6 +42,10 @@ pub enum Action {
     Run(starfire_engine::Command),
     Mute(String, bool),
     Solo(String, bool),
+    /// A track's level was changed in its header (dB).
+    Gain(String, f32),
+    /// A track's left/right position was changed in its header (−1…+1).
+    Pan(String, f32),
     /// Click (a point: `a_s == b_s`) or drag (a range) in a lane; `None` clears it.
     Select(Option<Selection>),
     /// A clip edge was dragged: the clip holding `at_s` gets a new start or end (song seconds).
@@ -51,6 +55,23 @@ pub enum Action {
         start_s: Option<f64>,
         end_s: Option<f64>,
     },
+    /// Arm this track for recording (`None` disarms).
+    Arm(Option<String>),
+    /// The + Track column was clicked.
+    AddTrack,
+    /// A take strip was clicked: play take `take` (its number) there.
+    PickTake { track: String, take: u32 },
+    /// A track's name was clicked: show it in the inspector (clicked again: hide it).
+    SelectTrack(u32),
+}
+
+/// Record mode's extras in the lanes.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RecView {
+    pub armed: Option<u32>,
+    pub recording: Option<u32>,
+    /// The take being written: from where (song seconds) and its number.
+    pub live: Option<(f64, u32)>,
 }
 
 /// What is selected in the lanes: a clip (by a time inside it) or a time range on a track.
@@ -85,6 +106,160 @@ enum Gesture {
 const EDGE_GRAB: f32 = 5.0;
 /// How close (px) the pointer has to be to the playhead to grab it.
 const PLAYHEAD_GRAB: f32 = 7.0;
+
+/// The level range a track header's fader covers, dB (the engine allows down to −96).
+const LEVEL_MIN: f32 = -48.0;
+const LEVEL_MAX: f32 = 12.0;
+
+/// Where `db` sits along the fader, 0–1. The top 24 dB take most of the width, as on a desk.
+fn level_pos(db: f32) -> f32 {
+    let x = ((db - LEVEL_MIN) / (LEVEL_MAX - LEVEL_MIN)).clamp(0.0, 1.0);
+    x.powf(0.6)
+}
+
+/// A typed level: "-6", "−6.5 dB", "+2", "3,5". None if it isn't a number.
+fn parse_db(s: &str) -> Option<f32> {
+    let s = s.trim().to_lowercase().replace('−', "-").replace(',', ".");
+    let s = s.trim_end_matches("db").trim();
+    s.parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(-96.0, LEVEL_MAX))
+}
+
+/// What a header slider controls: its range, feel and text.
+struct Knob {
+    salt: &'static str,
+    value: f32,
+    lo: f32,
+    hi: f32,
+    /// Value → 0–1 along the bar.
+    pos: fn(f32) -> f32,
+    /// Where the fill starts from (0 for level: from the left; the centre for pan).
+    from: f32,
+    /// Value change per pixel dragged, normal and with Shift.
+    per_px: (f32, f32),
+    /// Value change per scroll notch, normal and with Shift.
+    step: (f32, f32),
+    /// Smallest change worth sending.
+    quantum: f32,
+    label: fn(f32) -> String,
+    /// What the typing box starts with.
+    typed: fn(f32) -> String,
+    parse: fn(&str) -> Option<f32>,
+    hint: &'static str,
+}
+
+/// A thin slider in a track header with its value written over it. Click to type a value,
+/// drag left/right (Shift for fine), or scroll. `tag` replaces the text until hovered.
+/// Returns a new value.
+#[allow(clippy::too_many_arguments)]
+fn header_slider(ui: &mut egui::Ui, p: &egui::Painter, t: &Theme, r: Rect, clip: Rect, tr: &Track, color: Color32, k: &Knob, tag: Option<(&str, Color32)>) -> Option<f32> {
+    let id = ui.make_persistent_id((k.salt, tr.id));
+    let edit_id = id.with("typing");
+    let changed = |v: f32| ((v - k.value).abs() >= k.quantum * 0.5).then_some(v);
+    // Typing: Enter (or clicking away) sets it, Esc leaves it as it was.
+    if let Some(mut text) = ui.data(|d| d.get_temp::<String>(edit_id)) {
+        let field_id = id.with("field");
+        let field = egui::TextEdit::singleline(&mut text).id(field_id).font(fonts::mono_medium(11.0)).align(Align2::CENTER_CENTER).desired_width(r.width()).margin(egui::Margin::symmetric(2, 1));
+        let fr = ui.put(Rect::from_center_size(r.center(), Vec2::new(r.width(), 20.0)), field);
+        if !fr.has_focus() && !fr.lost_focus() {
+            fr.request_focus();
+            // Select it all, so typing replaces the old value.
+            if let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), field_id) {
+                let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(text.chars().count()));
+                st.cursor.set_char_range(Some(all));
+                st.store(ui.ctx(), field_id);
+            }
+        }
+        let (enter, esc) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
+        if esc {
+            ui.data_mut(|d| d.remove::<String>(edit_id));
+            return None;
+        }
+        if fr.lost_focus() || enter {
+            ui.data_mut(|d| d.remove::<String>(edit_id));
+            return (k.parse)(&text).map(|v| v.clamp(k.lo, k.hi)).and_then(changed);
+        }
+        ui.data_mut(|d| d.insert_temp(edit_id, text));
+        return None;
+    }
+    let resp = ui.interact(r.intersect(clip), id, Sense::click_and_drag()).on_hover_text(k.hint);
+    if resp.clicked() {
+        ui.data_mut(|d| d.insert_temp(edit_id, (k.typed)(k.value)));
+        ui.ctx().request_repaint();
+    }
+    let hot = resp.hovered() || resp.dragged();
+    let fine = ui.input(|i| i.modifiers.shift);
+    let mut out = None;
+    // While dragging: the value the drag started from plus the distance dragged so far (kept
+    // here, so it doesn't depend on the song snapshot catching up each frame).
+    if resp.drag_started() {
+        ui.data_mut(|d| d.insert_temp(id, k.value));
+    }
+    if resp.dragged() {
+        let per_px = if fine { k.per_px.1 } else { k.per_px.0 * 84.0 / r.width().max(40.0) };
+        let now = (ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(k.value) + resp.drag_delta().x * per_px).clamp(k.lo, k.hi);
+        ui.data_mut(|d| d.insert_temp(id, now));
+        out = changed((now / k.quantum).round() * k.quantum);
+    }
+    if hot && !resp.dragged() {
+        let dy = ui.input(|i| i.smooth_scroll_delta.y);
+        if dy != 0.0 {
+            ui.input_mut(|i| i.smooth_scroll_delta.y = 0.0);
+            let step = if fine { k.step.1 } else { k.step.0 };
+            out = changed((k.value + dy.signum() * step).clamp(k.lo, k.hi));
+        }
+    }
+    let v = out.unwrap_or(k.value);
+    let p = p.with_clip_rect(clip);
+    let bar = Rect::from_center_size(Pos2::new(r.center().x, r.bottom() - 2.0), Vec2::new(r.width(), 3.0));
+    p.rect_filled(bar, CornerRadius::same(2), if hot { t.line } else { t.raised });
+    let at = |x: f32| bar.left() + bar.width() * x;
+    let (x, x0) = (at((k.pos)(v)), at(k.from));
+    let fill = if tr.mute { t.dim } else { color.gamma_multiply(if hot { 1.0 } else { 0.7 }) };
+    p.rect_filled(Rect::from_min_max(Pos2::new(x.min(x0), bar.top()), Pos2::new(x.max(x0).max(x.min(x0) + 1.0), bar.bottom())), CornerRadius::same(2), fill);
+    let mark = at((k.pos)(0.0));
+    p.line_segment([Pos2::new(mark, bar.top() - 2.0), Pos2::new(mark, bar.bottom() + 1.0)], Stroke::new(1.0, t.dim));
+    if hot {
+        p.circle_filled(Pos2::new(x, bar.center().y), 4.0, t.bright);
+    }
+    let (text, col) = match tag {
+        Some((s, c)) if !hot => (s.to_string(), c),
+        _ => ((k.label)(v), if hot { t.bright } else { t.dim }),
+    };
+    p.text(Pos2::new(r.center().x, r.top() + 5.0), Align2::CENTER_CENTER, text, fonts::mono_medium(10.0), col);
+    out
+}
+
+const LEVEL: fn(f32) -> Knob = |db| Knob {
+    salt: "track_level",
+    value: db,
+    lo: -96.0,
+    hi: LEVEL_MAX,
+    pos: level_pos,
+    from: 0.0,
+    per_px: (0.43, 0.05),
+    step: (0.5, 0.1),
+    quantum: 0.1,
+    label: |v| format!("{v:+.1} dB").replace('-', "−"),
+    typed: |v| format!("{v:.1}"),
+    parse: parse_db,
+    hint: "Track level: click to type it (0 for unity), drag ← → (Shift for fine), or scroll",
+};
+
+const PAN: fn(f32) -> Knob = |pan| Knob {
+    salt: "track_pan",
+    value: pan,
+    lo: -1.0,
+    hi: 1.0,
+    pos: |v| (v + 1.0) / 2.0,
+    from: 0.5,
+    per_px: (0.025, 0.005),
+    step: (0.05, 0.01),
+    quantum: 0.01,
+    label: |v| format!("◂ {} ▸", starfire_model::pan_label(v)),
+    typed: starfire_model::pan_label,
+    parse: starfire_model::parse_pan,
+    hint: "Left/right: click to type it (C, L30, R15), drag ← → (Shift for fine), or scroll",
+};
 
 /// Fade gain at `k` seconds into a clip (the render's smoothstep, for drawing).
 fn fade_gain(c: &Clip, k: f64) -> f32 {
@@ -166,6 +341,12 @@ pub struct View<'a> {
     pub analysed: Option<u32>,
     pub show_bar1: bool,
     pub selection: Option<Selection>,
+    /// Waveforms of recorded takes, by (track id, take id).
+    pub take_peaks: &'a HashMap<(u32, u32), Arc<Vec<f32>>>,
+    /// Set in Record mode: R buttons, the armed track, take strips and the + Track column.
+    pub rec: Option<RecView>,
+    /// The track shown in the inspector's Track card.
+    pub selected_track: Option<u32>,
 }
 
 pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
@@ -175,7 +356,9 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, CornerRadius::ZERO, t.bg);
 
-    let n = s.tracks.len().max(1) as f32;
+    let armed = v.rec.and_then(|r| r.armed);
+    // Record mode adds a column for + Track after the tracks.
+    let n = (s.tracks.len() + usize::from(v.rec.is_some())).max(1) as f32;
     // Everything right of the section map; the track columns scroll inside it.
     let lanes_area = Rect::from_min_max(Pos2::new(rect.left() + MAP_W, rect.top()), rect.max);
     let col_w = (lanes_area.width() / n).clamp(COL_MIN, COL_MAX);
@@ -260,8 +443,21 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
         }
         let painter = &lane_painter;
         let color = track_color(t, tr);
-        if Some(tr.id) == v.analysed {
+        let picked = v.selected_track == Some(tr.id);
+        if picked || Some(tr.id) == v.analysed || Some(tr.id) == armed {
             painter.rect_filled(col, CornerRadius::ZERO, t.raised);
+        }
+        // The colour bar and the name select the track (its details open in the inspector).
+        let name_hit = Rect::from_min_max(col.min, Pos2::new(col.right(), col.top() + 58.0)).intersect(lanes_area);
+        let nresp = ui.interact(name_hit, ui.make_persistent_id(("track_pick", tr.id)), Sense::click()).on_hover_text("Click to show this track's details and actions on the right");
+        if nresp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if nresp.clicked() {
+            actions.push(Action::SelectTrack(tr.id));
+        }
+        if picked {
+            painter.rect_stroke(col.shrink(1.0), CornerRadius::same(6), Stroke::new(1.5, t.accent), egui::StrokeKind::Inside);
         }
         painter.rect_filled(
             Rect::from_center_size(
@@ -288,7 +484,7 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
         );
         let btns = Rect::from_center_size(
             Pos2::new(col.center().x, col.top() + 70.0),
-            Vec2::new(48.0, 20.0),
+            Vec2::new(if v.rec.is_some() { 74.0 } else { 48.0 }, 20.0),
         );
         ui.scope_builder(egui::UiBuilder::new().max_rect(btns), |ui| {
             ui.set_clip_rect(ui.clip_rect().intersect(lanes_area));
@@ -300,20 +496,46 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
                 if widgets::square(ui, t, "S", tr.solo, t.accent).clicked() {
                     actions.push(Action::Solo(tr.name.clone(), !tr.solo));
                 }
+                if v.rec.is_some() {
+                    let on = Some(tr.id) == armed;
+                    if widgets::square(ui, t, "R", on, t.rec).on_hover_text(if on { "Armed: Record (R) records onto this track. Click to disarm" } else { "Arm this track for recording" }).clicked() {
+                        actions.push(Action::Arm((!on).then(|| tr.name.clone())));
+                    }
+                }
             });
         });
-        let tag = if Some(tr.id) == v.analysed {
-            ("analysed".to_string(), t.ok)
+        let tag = if Some(tr.id) == armed {
+            Some(("● armed", t.rec))
+        } else if Some(tr.id) == v.analysed {
+            Some(("analysed", t.ok))
         } else {
-            (format!("{:+.1} dB", tr.gain_db), t.dim)
+            None
         };
-        painter.text(
-            Pos2::new(col.center().x, col.top() + 96.0),
-            Align2::CENTER_CENTER,
-            tag.0,
-            fonts::mono_medium(10.0),
-            tag.1,
-        );
+        let w = (col_w - 16.0).max(40.0);
+        if let Some(db) = header_slider(ui, painter, t, Rect::from_center_size(Pos2::new(col.center().x, col.top() + 96.0), Vec2::new(w, 18.0)), lanes_area, tr, color, &LEVEL(tr.gain_db), tag) {
+            actions.push(Action::Gain(tr.name.clone(), db));
+        }
+        if let Some(pan) = header_slider(ui, painter, t, Rect::from_center_size(Pos2::new(col.center().x, col.top() + 119.0), Vec2::new(w, 18.0)), lanes_area, tr, color, &PAN(tr.pan), None) {
+            actions.push(Action::Pan(tr.name.clone(), pan));
+        }
+    }
+
+    if v.rec.is_some() {
+        let x = lanes_area.left() + s.tracks.len() as f32 * col_w - off;
+        let col = Rect::from_min_size(Pos2::new(x, header.top()), Vec2::new(col_w, HEADER_H));
+        if col.right() >= lanes_area.left() && col.left() <= lanes_area.right() {
+            let b = Rect::from_center_size(col.center(), Vec2::new((col_w - 16.0).max(40.0), 92.0));
+            let r = ui.interact(b.intersect(lanes_area), ui.make_persistent_id("add_track"), Sense::click()).on_hover_text("Add a track to record on (guitar, bass or vocal)");
+            let hot = r.hovered();
+            if hot {
+                lane_painter.rect_filled(b, CornerRadius::same(10), t.accent.gamma_multiply(0.08));
+            }
+            dashed_rect(&lane_painter, b, Stroke::new(1.5, t.accent.gamma_multiply(if hot { 1.0 } else { 0.7 })));
+            lane_painter.text(b.center(), Align2::CENTER_CENTER, "+ Track", fonts::semi(13.0), t.accent);
+            if r.clicked() {
+                actions.push(Action::AddTrack);
+            }
+        }
     }
 
     // ── Body ───────────────────────────────────────────────────────────────────────────────
@@ -322,7 +544,7 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
     let lanes_left = rect.left() + MAP_W;
     for (i, tr) in s.tracks.iter().enumerate() {
         let x = lanes_left + i as f32 * col_w - off;
-        let bg = if Some(tr.id) == v.analysed {
+        let bg = if Some(tr.id) == v.analysed || Some(tr.id) == armed {
             t.raised
         } else {
             t.bg
@@ -503,7 +725,11 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
                 Stroke::new(1.0, ink.gamma_multiply(if c.mute { 0.35 } else { 0.5 }))
             };
             lane_painter.rect_stroke(r, radius, stroke, egui::StrokeKind::Inside);
-            let Some(p) = v.peaks.get(&tr.id) else {
+            let p = match c.take {
+                Some(k) => v.take_peaks.get(&(tr.id, k)),
+                None => v.peaks.get(&tr.id),
+            };
+            let Some(p) = p else {
                 continue;
             };
             let fill = ink.gamma_multiply(if c.mute {
@@ -575,6 +801,61 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
         }
     }
     lane_painter.add(egui::Shape::mesh(mesh));
+
+    // Record: a strip per take where a run made more than one (the picked one strong), and the
+    // take being recorded as a dashed outline growing down to the playhead.
+    let mut strips: Vec<(Rect, String, u32)> = Vec::new();
+    if let Some(rv) = v.rec {
+        for (i, tr) in s.tracks.iter().enumerate() {
+            let x0 = lanes_left + i as f32 * col_w - off + 4.0;
+            let w = col_w - 8.0;
+            if x0 + w < lanes_area.left() || x0 > lanes_area.right() {
+                continue;
+            }
+            let mut groups: Vec<u32> = tr.takes.iter().map(|k| k.group).collect();
+            groups.sort_unstable();
+            groups.dedup();
+            for g in groups {
+                let mut ks: Vec<&starfire_model::Take> = tr.group(g).collect();
+                if ks.len() < 2 {
+                    continue;
+                }
+                ks.sort_by_key(|k| k.number);
+                // Right-aligned in the column, 23 px wide and 26 apart, narrower when crowded.
+                let pitch = (26.0f32).min((w * 0.6) / ks.len() as f32);
+                let sw = (pitch - 3.0).max(4.0);
+                for (j, k) in ks.iter().enumerate() {
+                    let sx = x0 + w - 2.0 - (ks.len() - j) as f32 * pitch;
+                    let (ya, yb) = (y_of(k.start_s), y_of(k.end_s()));
+                    let r = Rect::from_min_max(Pos2::new(sx, ya + 1.0), Pos2::new(sx + sw, (yb - 1.0).max(ya + 4.0)));
+                    let col = crate::record::take_color(t, k.number);
+                    let picked = tr.picked(k.id);
+                    lane_painter.rect_filled(r, CornerRadius::same(3), col.gamma_multiply(if picked { 0.85 } else { 0.28 }));
+                    let tg = Rect::from_min_size(Pos2::new(r.center().x - 11.0, r.top() + 3.0), Vec2::new(22.0, 18.0));
+                    if sw >= 14.0 && r.height() >= 24.0 {
+                        lane_painter.rect_filled(tg, CornerRadius::same(4), if picked { t.bg } else { col });
+                        lane_painter.text(tg.center(), Align2::CENTER_CENTER, k.number.to_string(), fonts::mono(11.0), if picked { col } else { t.bg });
+                    }
+                    strips.push((r, tr.name.clone(), k.number));
+                }
+            }
+        }
+        if let (Some(id), Some((from_s, number))) = (rv.recording, rv.live)
+            && let Some(i) = s.tracks.iter().position(|x| x.id == id)
+        {
+            let x0 = lanes_left + i as f32 * col_w - off + 4.0;
+            let w = col_w - 8.0;
+            let (ya, yb) = (y_of(from_s), y_of(v.play_s));
+            if yb > ya + 1.0 {
+                let r = Rect::from_min_max(Pos2::new(x0, ya), Pos2::new(x0 + w, yb));
+                lane_painter.rect_filled(r, CornerRadius::ZERO, t.rec.gamma_multiply(0.10));
+                dashed_rect(&lane_painter, r, Stroke::new(1.5, t.rec));
+                if r.height() >= 24.0 {
+                    lane_painter.text(Pos2::new(r.center().x, r.top() + 12.0), Align2::CENTER_CENTER, format!("● take {number}"), fonts::mono(11.0), t.rec);
+                }
+            }
+        }
+    }
 
     // The range selection, and a range or edge being dragged right now.
     let gesture_id = ui.make_persistent_id("lanes_gesture");
@@ -968,6 +1249,20 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
             actions.push(Action::Select(sel));
         }
     }
+    // Take strips sit over the lanes and take their clicks.
+    for (k, (r, track, take)) in strips.into_iter().enumerate() {
+        let r = r.intersect(lanes_area);
+        if r.width() <= 0.0 || r.height() <= 0.0 {
+            continue;
+        }
+        let hit = ui.interact(r, ui.make_persistent_id(("take_strip", k)), Sense::click()).on_hover_text(format!("Take {take}: click to play it here"));
+        if hit.hovered() {
+            lane_painter.rect_stroke(r, CornerRadius::same(3), Stroke::new(1.5, t.bright), egui::StrokeKind::Inside);
+        }
+        if hit.clicked() {
+            actions.push(Action::PickTake { track, take });
+        }
+    }
     context_menu(ui, &resp, s, play_s, v.snap, rect, &on_playhead, &to_s, &mut actions);
     actions
 }
@@ -1152,11 +1447,46 @@ fn tag(p: &egui::Painter, min: Pos2, size: Vec2, text: &str, fill: Color32, fg: 
     );
 }
 
+/// A dashed outline (Record's + Track button and the take being recorded).
+fn dashed_rect(p: &egui::Painter, r: Rect, stroke: Stroke) {
+    let seg = |a: Pos2, b: Pos2| {
+        let len = a.distance(b);
+        let d = (b - a) / len.max(1e-3);
+        let mut k = 0.0;
+        while k < len {
+            let e = (k + 6.0).min(len);
+            p.line_segment([a + d * k, a + d * e], stroke);
+            k += 11.0;
+        }
+    };
+    seg(r.left_top(), r.right_top());
+    seg(r.right_top(), r.right_bottom());
+    seg(r.right_bottom(), r.left_bottom());
+    seg(r.left_bottom(), r.left_top());
+}
+
 fn dashed(p: &egui::Painter, a: Pos2, b: Pos2, stroke: Stroke) {
     let mut x = a.x;
     while x < b.x {
         let e = (x + 6.0).min(b.x);
         p.line_segment([Pos2::new(x, a.y), Pos2::new(e, a.y)], stroke);
         x += 11.0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_db;
+
+    #[test]
+    fn typed_levels() {
+        assert_eq!(parse_db("-6"), Some(-6.0));
+        assert_eq!(parse_db(" −6.5 dB"), Some(-6.5));
+        assert_eq!(parse_db("+2"), Some(2.0));
+        assert_eq!(parse_db("3,5db"), Some(3.5));
+        assert_eq!(parse_db("40"), Some(12.0));
+        assert_eq!(parse_db("-200"), Some(-96.0));
+        assert_eq!(parse_db("loud"), None);
+        assert_eq!(parse_db(""), None);
     }
 }

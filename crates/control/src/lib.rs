@@ -30,10 +30,12 @@ pub const REFERENCE: &str = r#"Commands (JSON objects with a "cmd" field; bars a
 - {"cmd":"set_bar1","seconds":N}           where bar 1 starts in the audio
 - {"cmd":"nudge_bar1","ms":N}              negative is earlier
 - {"cmd":"set_gain","track":NAME,"db":N}   0 is unity, -12 is a lot quieter
+- {"cmd":"set_pan","track":NAME,"pan":N}   -1 hard left, 0 centre, 1 hard right (0.3 = R30)
 - {"cmd":"set_mute","track":NAME,"on":B}
 - {"cmd":"set_solo","track":NAME,"on":B}
 - {"cmd":"set_sections","sections":[{"name":S,"start_bar":N,"end_bar":N,"note":S}, ...]}   replaces ALL sections; no overlaps; cover the song
 - {"cmd":"rename_section","from":S,"to":S}
+- {"cmd":"rename_song","name":S}  (the title shown everywhere; the folder keeps its name)
 - {"cmd":"split_section","at_bar":POS,"name":S}   slice the section holding at_bar in two there (moved to the nearest beat; add "snap":"bar" for the nearest bar line, or "eighth", "sixteenth", "off"); the first part keeps its name, the second is a new section called name (e.g. split Chorus at "Chorus+6 bars" into "Post-Chorus"). Prefer this to set_sections for one change.
 - {"cmd":"move_section_edge","name":S,"edge":"start","to_bar":POS}   move a section's start (or "edge":"end": its end, exclusive, i.e. the bar line after its last bar) to another position (moved to the nearest beat unless "snap" says "bar", "eighth", "sixteenth" or "off"; e.g. "to_bar":"Chorus 1-1 beat" starts it a beat early, a pickup); a neighbour sharing that border moves with it. Prefer this to set_sections for one change.
 - {"cmd":"delete_section","name":S,"then":THEN}   delete a section; THEN is "merge_previous", "merge_next", "leave_gap" or "close_gap". merge_previous/merge_next: the neighbour takes its bars; leave_gap: the bars stay with no section; close_gap: the bars and their audio are taken out of the song and everything after moves up (only when the user wants the music itself removed). If the user doesn't say, ask which.
@@ -42,6 +44,12 @@ pub const REFERENCE: &str = r#"Commands (JSON objects with a "cmd" field; bars a
 - {"cmd":"set_loop","start_bar":N,"end_bar":N}   (N may be fractional: 16.75 is beat 4 of bar 16 in 4/4)  {"cmd":"loop_section","name":S}  {"cmd":"clear_loop"}
 - {"cmd":"locate","bar":POS}  {"cmd":"play"}  {"cmd":"stop"}
 
+
+Tracks, merging and bouncing (STAR/FIRE CAN do all of this; the musician also has these on the Track card, opened by clicking a track name, and the Bounce card in Mix mode):
+- {"cmd":"merge_tracks","tracks":["Keyboard","Synth"],"name":"Keys + Synth","keep_originals":false}   combine two or more tracks into ONE new track: their clips, fades, levels and pan are rendered (bounced) into a new audio file, audio/<name> (merged).wav, and a new track plays it in the first track's place. Mute and solo are ignored. The originals are removed (keep_originals true keeps them, muted, for comparing). One undo step brings everything back. This is the answer to "merge", "combine", "join", "bounce down", "consolidate", "make X and Y one track", "glue the guitars together". Pick a short name from the parts ("Keys + Synth", "Guitars", "Vocals") unless the musician gives one. The new track starts at 0 dB, centre (the levels are already in the audio).
+- {"cmd":"bounce","range":"song","stems":false,"format":"flac24","rate":44100,"normalize_db":-1}   export a file: the mix through the master and limiter (or, with stems true, each audible track as its own file in a "<song> stems" folder) into the folder the musician chose; "bounce" in the state shows that folder and the saved settings. range "song" or "loop"; format "wav16", "wav24", "wav32f", "flac16", "flac24", "mp3_320" or "mp3_v0"; rate 44100 or 48000; normalize_db -1 or -0.3 peaks the file there (leave it out to keep the level as mixed). Give only what the musician asked for; anything left out uses the saved settings. If "bounce.folder" is null, it fails: ask them to pick a folder on the Bounce card in Mix mode (you can't choose one). It takes a few seconds; reply with the file it wrote. "Export", "render", "mixdown", "make an MP3" all mean bounce. Merging tracks inside the song is merge_tracks, not bounce.
+- {"cmd":"rename_track","track":NAME,"name":S}  {"cmd":"delete_track","track":NAME}   undoable; deleting leaves the audio file on disk
+When "selection" names a track ("the track X (its card is open)"), "this track" or "it" means that track.
 Practice (these apply only while the Practice tab is showing, "practice.active" in the state; they are settings saved with the song, not undo steps):
 - {"cmd":"set_count_in","bars":N,"each_pass":B}   N bars of click (0–4, 0 = off) before playback starts; each_pass true also counts in before every loop pass (leave it out to keep it)
 - {"cmd":"set_practice_part","track":NAME}        the part the musician is learning or replacing ("none" for none)
@@ -49,6 +57,15 @@ Practice (these apply only while the Practice tab is showing, "practice.active" 
 - {"cmd":"compare_part","on":B}                   A/B: on plays the part at its mix level to hear how it goes, off dims it again
 - {"cmd":"set_speed","percent":N}                 50–100; slows the song without changing its pitch (the click follows)
 "Help me learn the chorus guitar" is: set_practice_part guitar, set_part_level -60 (or -12 to keep a guide), loop_section, and a count-in if none is set. If the user isn't in Practice, say these take effect on the Practice tab.
+
+Guitar tone (no song needed; "tone" in the state shows the current tone, what loaded, and the album's saved tones, amp captures and cab IRs; tone changes save at once and are not undo steps). Chain: input → boost → pedal capture → amp capture → gate → EQ → cab (IR A/B blend) → output → delay, reverb.
+- {"cmd":"set_tone","path":P,"value":V}       one setting; P is e.g. "amp.input_db" (drive into the amp), "amp.output_db", "amp.level" ("normalized" default, "raw", "calibrated"), "gate.threshold_db" (-100..-20), "gate.on", "compressor.on", "compressor.threshold_db" (-60..0, lower = more sustain), "compressor.ratio" (1..20), "compressor.attack_ms", "compressor.release_ms", "compressor.level_db" (make-up), "compressor.blend" (0 dry..1, parallel), "boost.on", "boost.level_db", "boost.tight_hz" (low cut before the amp), "boost.mid_db", "phaser.on", "phaser.rate_hz" (0.01..10), "phaser.depth" (0..1), "phaser.feedback" (0..0.9), "phaser.mix" (0.5 classic), "eq.bass_db|mid_db|treble_db" (±12), "eq.mid_hz", "eq.low_cut_hz", "eq.high_cut_hz", "cab.on", "cab.blend" (0 = A, 1 = B), "delay.on", "delay.beats" (0.75 = dotted eighth, synced to the song tempo), "delay.feedback", "delay.mix", "reverb.on", "reverb.size", "reverb.mix", "input_db", "output_db"
+- {"cmd":"load_capture","slot":"amp"|"pedal","path":P}   a .nam file from "tone.amps" ("none" empties the slot)
+- {"cmd":"load_cab","slot":"a"|"b","path":P}             a .wav IR from "tone.cabs" ("none" empties it). If "tone.amp_includes_cab" is true, suggest cab.on false.
+- {"cmd":"open_tone","name":S}  {"cmd":"new_tone","name":S,"copy":B}  {"cmd":"rename_tone","name":S}   saved tones; copy true starts from the current tone (do this before big changes so the user can go back)
+- {"cmd":"set_monitor","on":B,"db":N}        hear the guitar through the tone
+- {"cmd":"set_interface_level","dbu":N}      the interface's level at 0 dBFS (Scarlett instrument input at minimum gain ≈ +12); calibrated captures then hear the guitar as hard as the real amp did
+Describe tone moves in player's terms ("more drive", "tighter low end", "less fizz": lower eq.high_cut_hz or eq.treble_db) and keep steps small (2–3 dB).
 
 Editing audio (like Logic's regions). Each track plays clips: pieces of its file on the timeline. "track" may be "all" where noted. The state lists edited tracks under "clips"; a track not listed plays its whole file.
 
@@ -68,6 +85,12 @@ Use the user's own words: "two seconds into the first chorus" is "Chorus 1+2s"; 
 - {"cmd":"set_clip_gain","track":NAME,"at_bar":POS,"db":N}
 - {"cmd":"delete_clip","track":NAME,"at_bar":POS}
 - {"cmd":"restore_track","track":NAME}                              throw away all clip edits on a track: the whole file plays again (track may be "all")
+- {"cmd":"add_track","name":NAME,"kind":"guitar"|"bass"|"vocal"}   Record: a new empty track at the right, armed
+- {"cmd":"arm","track":NAME}                                       Record: the track Record records onto (one at a time; null disarms)
+- {"cmd":"record"}                                                 Record: start recording the armed track after the count-in (with a loop: from the loop start, every pass a take; without: from the playhead until stop). Again stops. The musician plays, so only start it when they ask
+- {"cmd":"pick_take","track":NAME,"take":N}                        Record: take N plays where it was recorded ("record" in song_state lists the takes)
+- {"cmd":"delete_take","track":NAME,"take":N}                      Record: remove take N (undo brings it back)
+- {"cmd":"listen_take","track":NAME,"take":N}                      Record: play take N on its own, once
 Pick the fade by what the user wants: "fade the vocal out two seconds into Chorus 1" is fade out from "Chorus 1+2s" to the end of a fade length (2–4 s unless they give one, e.g. to "Chorus 1+5s"); "fade it and clip it", "fade and cut the rest" or "get rid of the tail" all mean one fade command: it already clips. "The rest" means the rest of that section unless the user says the song; the part comes back in later sections. Use "levels" to check where the part plays again and say so ("the vocal comes back at Verse 2, bar 65"). Use set_fades only to shape the existing edges of a clip. A fade can't span a gap or an existing split; split work into one fade per clip if it must. Fades go to silence; there is no partial volume ride yet (say so if asked to "duck" or "bring down" a part over time, and offer a fade or set_clip_gain on a split-out piece instead).
 Cuts and splits get a tiny automatic declick, so they never pop; use set_fades for audible fades. To "clip out" a part (e.g. the original guitar in bars 33–40), use cut_region; to keep it for later, use mute_region. After a cut, add short fades (10–50 ms) only if asked or if the cut lands mid-note.
 
@@ -142,9 +165,11 @@ fn pairs(v: &[(String, String)], a: &str, b: &str) -> Value {
 
 /// The song in brief: what `run_commands` reports afterwards.
 fn brief(e: &Engine) -> Value {
-    let Some(s) = e.song() else { return json!({ "song": null }) };
+    let tone = serde_json::to_value(e.tone.summary()).unwrap_or_default();
+    let Some(s) = e.song() else { return json!({ "song": null, "tone": tone }) };
     let sum = e.summary();
     json!({
+        "tone": tone,
         "song": s.name,
         "bpm": s.bpm,
         "bar1_offset_s": s.bar1_offset_s,
@@ -157,6 +182,7 @@ fn brief(e: &Engine) -> Value {
         "click": s.click.enabled,
         "master_db": s.master_db,
         "practice": sum.as_ref().map(|x| serde_json::to_value(&x.practice).unwrap_or_default()),
+        "record": serde_json::to_value(e.record_summary()).unwrap_or_default(),
     })
 }
 
@@ -183,6 +209,16 @@ fn song_state(e: &Engine, args: &Value, extra: &Extra) -> Value {
     v["playhead"] = playhead(e);
     v["selection"] = json!(extra.selection);
     v["mode"] = json!(extra.mode);
+    let b = starfire_engine::bounce::Options::load(e.album_dir());
+    v["bounce"] = json!({
+        "folder": b.folder.as_ref().map(|f| f.display().to_string()),
+        "format": serde_json::to_value(b.format).unwrap_or_default(),
+        "label": b.format.label(),
+        "rate": if b.rate == 0 { json!("song") } else { json!(b.rate) },
+        "range": serde_json::to_value(b.range).unwrap_or_default(),
+        "stems": b.stems,
+        "normalize_db": b.normalize_db,
+    });
     let h = e.history();
     v["recent_changes"] = json!(h.iter().rev().take(12).map(|c| format!("{}: {}", if c.who == Who::Ai { "assistant" } else { "musician" }, c.label)).collect::<Vec<_>>());
     if !e.notes.is_empty() {
@@ -425,6 +461,10 @@ mod tests {
                 let filled = json
                     .replace(":POS", ":\"Chorus 1+2s\"")
                     .replace(":P", ":\"/x\"")
+                    .replace(":V", ":1")
+                    .replace("\"|\"pedal\"", "\"")
+                    .replace("\"|\"b\"", "\"")
+                    .replace("\"|\"bass\"|\"vocal\"", "\"")
                     .replace(":NAME", ":\"Drums\"")
                     .replace(":N", ":1")
                     .replace(":B", ":true")

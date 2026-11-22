@@ -12,11 +12,16 @@
 //! requests run on worker threads that lock the engine. The audio thread only reads the
 //! engine's lock-free render snapshot and transport.
 
+mod bounce;
 mod chat;
 mod fonts;
 mod inspector;
 mod lanes;
+mod record;
+mod t3k;
 mod theme;
+mod tone;
+mod track;
 mod update;
 mod widgets;
 
@@ -25,7 +30,7 @@ use starfire_engine::{Command, Engine, Who, render::Transport};
 use starfire_model::Song;
 use starfire_project::{self as project, StemZip};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -41,8 +46,10 @@ const SONG_W: f32 = 1028.0;
 const SONG_W_MIN: f32 = 420.0;
 const INSPECTOR_W_MIN: f32 = 380.0;
 /// The assistant panel's smallest height, the cards' smallest height above it, and the gap.
-const CHAT_H_MIN: f32 = 240.0;
+const CHAT_H_MIN: f32 = 160.0;
 const CARDS_H_MIN: f32 = 160.0;
+/// How close the cards/assistant border must come to a card's bottom edge to click onto it.
+const SNAP_PX: f32 = 18.0;
 const CHAT_GAP: f32 = 14.0;
 const DIVIDER_HIT_W: f32 = 14.0;
 /// Padding inside the inspector column; also the gap between the lanes and the status bar.
@@ -68,13 +75,15 @@ pub(crate) enum ClipOp {
 enum Mode {
     Arrange,
     Practice,
+    Tone,
     Record,
     Mix,
 }
 
-const MODES: [(&str, Mode); 4] = [
+const MODES: [(&str, Mode); 5] = [
     ("Arrange", Mode::Arrange),
     ("Practice", Mode::Practice),
+    ("Tone", Mode::Tone),
     ("Record", Mode::Record),
     ("Mix", Mode::Mix),
 ];
@@ -138,6 +147,46 @@ struct Snapshot {
     loop_bars: Option<(f64, f64)>,
     /// Practice A/B: hearing the part at its mix level.
     comparing: bool,
+    tone: ToneSnap,
+    /// Record: the armed track, the track being recorded, the take being written, a Listen.
+    armed: Option<u32>,
+    recording: Option<u32>,
+    live_take: Option<u32>,
+    auditioning: Option<(u32, u32)>,
+}
+
+/// The + Track popover: the kind (0 guitar, 1 bass, 2 vocal) and the name typed so far.
+struct AddTrackForm {
+    kind: usize,
+    name: String,
+}
+
+const TRACK_KINDS: [(&str, &str); 3] = [("Guitar", "guitar"), ("Bass", "bass"), ("Vocal", "vocal")];
+
+/// A name for a new track of this kind that the song doesn't use yet.
+fn free_track_name(song: Option<&Song>, kind: usize) -> String {
+    let taken = |n: &str| song.is_some_and(|s| s.tracks.iter().any(|t| t.name.eq_ignore_ascii_case(n)));
+    let base: &[&str] = match kind {
+        0 => &["Rhythm L", "Rhythm R", "Lead"],
+        1 => &["Bass"],
+        _ => &["Vocal"],
+    };
+    if let Some(n) = base.iter().find(|n| !taken(n)) {
+        return n.to_string();
+    }
+    let stem = TRACK_KINDS[kind.min(2)].0;
+    (2..).map(|k| format!("{stem} {k}")).find(|n| !taken(n)).unwrap()
+}
+
+/// The guitar rig as the Tone mode shows it.
+#[derive(Default)]
+struct ToneSnap {
+    tone: starfire_model::tone::Tone,
+    rig: starfire_model::tone::Rig,
+    amp: Option<starfire_devices::CaptureInfo>,
+    pedal: Option<starfire_devices::CaptureInfo>,
+    problems: Vec<String>,
+    album: PathBuf,
 }
 
 /// Every assistant exchange is appended here, so it can be read back or pointed to later.
@@ -182,6 +231,13 @@ fn log_exchange(text: &str, song: Option<&str>) {
 
 /// Puts text on the system clipboard. On Wayland this goes through `wl-copy`, which keeps the
 /// text available after STAR/FIRE closes; egui's own clipboard is the fallback.
+/// Opens a web page in the default browser.
+fn open_url(url: &str) {
+    if url.starts_with("https://") {
+        let _ = std::process::Command::new("xdg-open").arg(url).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+    }
+}
+
 fn copy_to_clipboard(ctx: &egui::Context, text: String) {
     use std::io::Write;
     if std::env::var_os("WAYLAND_DISPLAY").is_some() {
@@ -233,6 +289,49 @@ enum Done {
     ChatEnded(Result<starfire_ai::chat::Finished, String>),
     /// The assistant opened or imported a song through the control socket.
     Remote { peaks: Option<(PathBuf, PeakMap)> },
+    /// The album's tones, captures and IRs, read on a worker.
+    ToneLibrary(starfire_engine::tone::Library),
+    /// TONE3000: the sign-in code to show (or why there isn't one).
+    T3kCode(Result<(String, String), String>),
+    /// TONE3000: sign-in finished.
+    T3kSignedIn(Result<(), String>),
+    /// TONE3000: a page of search results.
+    T3kPage(t3k3::Search, Result<t3k3::Page, String>),
+    /// TONE3000: a pack finished downloading.
+    T3kGot(String, Result<t3k3::Got, String>),
+    /// The bounce folder chooser closed (with a folder, or cancelled); bounce next if asked.
+    BounceFolder(Result<Option<PathBuf>, String>, bool),
+    /// A bounce finished.
+    Bounced(Result<starfire_engine::bounce::Report, String>),
+}
+
+use starfire_project::tone3000 as t3k3;
+
+/// Mix mode's Bounce card: the album's settings, and the bounce running now or last done.
+#[derive(Default)]
+struct Bouncing {
+    /// Loaded from the album's bounce.json the first time the card is drawn.
+    opts: Option<starfire_engine::bounce::Options>,
+    progress: Arc<std::sync::atomic::AtomicU32>,
+    running: bool,
+    choosing: bool,
+    last: Option<Result<starfire_engine::bounce::Report, String>>,
+    /// A track bounce waiting for the folder to be chosen.
+    then_track: Option<u32>,
+}
+
+/// The TONE3000 tab's app-side state.
+#[derive(Default)]
+struct T3k {
+    signed_in: bool,
+    signing: Option<(String, String)>,
+    page: Option<t3k3::Page>,
+    shown: Option<t3k3::Search>,
+    searching: bool,
+    error: Option<String>,
+    have: HashMap<u64, (usize, usize)>,
+    /// The download running now: tone id, files done, files to get (written by the worker).
+    downloading: Arc<Mutex<Option<(u64, usize, usize)>>>,
 }
 
 /// Waveforms for every track of the open song.
@@ -305,6 +404,34 @@ pub struct App {
     resume: Option<update::Resume>,
     /// When this process took over from an older build (for the status bar).
     updated_at: Option<Instant>,
+    /// The guitar input's level meters (read without the engine lock).
+    meters: Arc<starfire_devices::Meters>,
+    tone_ui: tone::State,
+    library: Option<starfire_engine::tone::Library>,
+    scanning: bool,
+    t3k: T3k,
+    bouncing: Bouncing,
+    /// The track picked in the lane headers (its card leads the inspector).
+    selected_track: Option<u32>,
+    track_ui: track::State,
+    /// Starred captures and IRs (album-relative), saved in the album's `starred.json`.
+    starred: std::collections::BTreeSet<String>,
+    /// Guitar in/out peaks in dBFS with a short decay, and the input's slow peak.
+    tone_in_db: f32,
+    tone_out_db: f32,
+    tone_hold_db: f32,
+    /// The compressor's gain reduction, falling back slowly like a VU needle.
+    tone_squash_db: f32,
+    /// Waveforms of recorded takes by (track id, take id), and the song they belong to.
+    take_peaks: HashMap<(u32, u32), Arc<Vec<f32>>>,
+    take_peaks_for: Option<PathBuf>,
+    /// The take being written (its number) and where it began (song seconds).
+    live_from: Option<(u32, f64)>,
+    add_track: Option<AddTrackForm>,
+    /// Recording time left on the song's disk (hours), checked every few seconds.
+    disk: Option<(Instant, Option<f64>)>,
+    /// A short confirmation for the status bar ("take 2 recorded").
+    info: Option<(String, Instant)>,
 }
 
 impl App {
@@ -320,7 +447,7 @@ impl App {
         let theme = choice.resolve();
         let album = project::default_album_dir();
         let _ = std::fs::create_dir_all(&album);
-        let engine = Engine::new(album.clone());
+        let mut engine = Engine::new(album.clone());
         let transport = engine.transport();
         let render = engine.render_state();
         transport.set_volume_db(saved.volume_db.unwrap_or(0.0));
@@ -330,7 +457,13 @@ impl App {
             .buffer
             .filter(|b| BUFFER_CHOICES.contains(b))
             .unwrap_or(DEFAULT_FRAMES);
-        let audio = starfire_audio::Audio::start(render, transport.clone(), frames);
+        let meters = engine.tone.meters();
+        let guitar = engine.tone.take_processor().map(|tone| {
+            let (recorder, capture) = starfire_engine::record::Recorder::new();
+            engine.attach_recorder(recorder);
+            starfire_audio::Guitar { tone, port: engine.tone.rig.input.clone(), capture: Some(capture) }
+        });
+        let audio = starfire_audio::Audio::start(render, transport.clone(), frames, guitar);
         let (tx, rx) = channel();
         let mut app = App {
             engine: Arc::new(Mutex::new(engine)),
@@ -369,6 +502,25 @@ impl App {
             last_input: Instant::now(),
             resume: update::take_resume(),
             updated_at: None,
+            meters,
+            tone_ui: tone::State::default(),
+            library: None,
+            scanning: false,
+            t3k: T3k { signed_in: t3k3::signed_in(), ..Default::default() },
+            bouncing: Bouncing::default(),
+            selected_track: None,
+            track_ui: track::State::default(),
+            starred: project::stars::load(&album),
+            tone_in_db: -120.0,
+            tone_out_db: -120.0,
+            tone_hold_db: -120.0,
+            tone_squash_db: 0.0,
+            take_peaks: HashMap::new(),
+            take_peaks_for: None,
+            live_from: None,
+            add_track: None,
+            disk: None,
+            info: None,
         };
         if let Some(r) = &app.resume {
             app.updated_at = Some(Instant::now());
@@ -413,7 +565,7 @@ impl App {
             let after = e.song_dir().map(|p| p.to_path_buf());
             let loaded = results.iter().any(|r| {
                 r.as_ref()
-                    .map(|s| s.starts_with("Imported") || s.starts_with("Opened"))
+                    .map(|s| s.starts_with("Imported") || s.starts_with("Opened") || s.starts_with("Merged"))
                     .unwrap_or(false)
             });
             let peaks = if loaded || before != after { song_peaks(&e) } else { None };
@@ -443,6 +595,256 @@ impl App {
         }
     }
 
+    /// Reads the album's tones, captures and IRs on a worker (captures are opened to read them).
+    fn scan_tone_library(&mut self) {
+        if self.scanning {
+            return;
+        }
+        self.scanning = true;
+        let album = self.snap.tone.album.clone();
+        let album = if album.as_os_str().is_empty() { project::default_album_dir() } else { album };
+        let tx = self.tx.clone();
+        let repaint = self.repaint.clone();
+        std::thread::spawn(move || {
+            let lib = starfire_engine::tone::scan_library(&album);
+            let _ = tx.send(Done::ToneLibrary(lib));
+            if let Some(c) = repaint.lock().ok().and_then(|g| g.clone()) {
+                c.request_repaint();
+            }
+        });
+    }
+
+    /// The Tone workbench in the song area.
+    fn tone_workbench(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        if self.library.is_none() && !self.scanning {
+            self.scan_tone_library();
+        }
+        let t = self.theme;
+        let s = &self.snap.tone;
+        let v = tone::View {
+            t: &t,
+            tone: &s.tone,
+            amp: s.amp.as_ref(),
+            pedal: s.pedal.as_ref(),
+            rig: &s.rig,
+            problems: &s.problems,
+            library: self.library.as_ref(),
+            album: &s.album,
+            busy: self.busy.as_deref(),
+            squash_db: self.tone_squash_db,
+            t3k: t3k::View {
+                signed_in: self.t3k.signed_in,
+                signing: self.t3k.signing.as_ref(),
+                page: self.t3k.page.as_ref(),
+                shown: self.t3k.shown.as_ref(),
+                searching: self.t3k.searching,
+                error: self.t3k.error.as_deref(),
+                have: &self.t3k.have,
+                downloading: self.t3k.downloading.lock().ok().and_then(|g| *g),
+            },
+            starred: &self.starred,
+        };
+        let acts = tone::workbench(ui, rect, &mut self.tone_ui, &v);
+        for a in acts {
+            match a {
+                tone::Action::Run(cmd) => self.quick(cmd),
+                tone::Action::Load(cmd) => {
+                    let label = match &cmd {
+                        Command::LoadCapture { .. } => "Loading the capture…",
+                        Command::LoadCab { .. } => "Loading the IR…",
+                        _ => "Loading the tone…",
+                    };
+                    self.run(vec![(cmd, Who::You)], label);
+                }
+                tone::Action::Rescan => {
+                    self.library = None;
+                    self.scan_tone_library();
+                }
+                tone::Action::T3k(a) => self.t3k_action(a),
+                tone::Action::Star(key) => self.toggle_star(&key),
+                tone::Action::OpenFolder(dir) => {
+                    let _ = std::fs::create_dir_all(&dir);
+                    if let Err(e) = std::process::Command::new("xdg-open").arg(&dir).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn() {
+                        self.error = Some((format!("Couldn't open {}: {e}", dir.display()), Instant::now()));
+                    }
+                }
+            }
+        }
+    }
+
+    fn bounce_opts(&mut self) -> starfire_engine::bounce::Options {
+        if self.bouncing.opts.is_none() {
+            self.bouncing.opts = Some(starfire_engine::bounce::Options::load(&self.album_dir()));
+        }
+        self.bouncing.opts.clone().unwrap_or_default()
+    }
+
+    fn bounce_action(&mut self, a: bounce::Action) {
+        match a {
+            bounce::Action::Set(o) => {
+                if let Err(e) = o.save(&self.album_dir()) {
+                    self.error = Some((format!("Couldn't save the bounce settings: {e}"), Instant::now()));
+                }
+                self.bouncing.opts = Some(o);
+            }
+            bounce::Action::Choose { then_bounce } => {
+                if self.bouncing.choosing {
+                    return;
+                }
+                self.bouncing.choosing = true;
+                let start = self.bounce_opts().folder.filter(|f| f.is_dir()).unwrap_or_else(|| self.album_dir());
+                self.spawn_done(move || Done::BounceFolder(bounce::pick_folder(&start), then_bounce));
+            }
+            bounce::Action::Bounce => self.start_bounce(),
+            bounce::Action::Open(dir) => {
+                if let Err(e) = std::process::Command::new("xdg-open").arg(&dir).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn() {
+                    self.error = Some((format!("Couldn't open {}: {e}", dir.display()), Instant::now()));
+                }
+            }
+        }
+    }
+
+    /// Bounces with the saved settings on a worker (the engine is only held to gather the job).
+    fn start_bounce(&mut self) {
+        if self.bouncing.running {
+            return;
+        }
+        let o = self.bounce_opts();
+        if o.folder.is_none() {
+            self.bounce_action(bounce::Action::Choose { then_bounce: true });
+            return;
+        }
+        let job = self.engine.lock().unwrap_or_else(|p| p.into_inner()).bounce_job(&o);
+        match job {
+            Ok(job) => {
+                self.bouncing.running = true;
+                self.bouncing.progress.store(0, std::sync::atomic::Ordering::Relaxed);
+                let p = self.bouncing.progress.clone();
+                self.spawn_done(move || Done::Bounced(starfire_engine::bounce::run(&job, &o, &p)));
+            }
+            Err(e) => self.bouncing.last = Some(Err(e.to_string())),
+        }
+    }
+
+    /// Bounces one track alone (its level and pan, no master or limiter) with the Mix settings.
+    fn start_track_bounce(&mut self, id: u32) {
+        if self.bouncing.running {
+            return;
+        }
+        let o = self.bounce_opts();
+        if o.folder.is_none() {
+            self.bouncing.then_track = Some(id);
+            self.bounce_action(bounce::Action::Choose { then_bounce: true });
+            return;
+        }
+        let job = self.engine.lock().unwrap_or_else(|p| p.into_inner()).bounce_track_job(&o, id);
+        match job {
+            Ok(job) => {
+                self.bouncing.running = true;
+                self.bouncing.progress.store(0, std::sync::atomic::Ordering::Relaxed);
+                let p = self.bouncing.progress.clone();
+                self.spawn_done(move || Done::Bounced(starfire_engine::bounce::run(&job, &o, &p)));
+            }
+            Err(e) => self.error = Some((e.to_string(), Instant::now())),
+        }
+    }
+
+    /// The album folder the Tone library lives in.
+    fn album_dir(&self) -> PathBuf {
+        let a = self.snap.tone.album.clone();
+        if a.as_os_str().is_empty() { project::default_album_dir() } else { a }
+    }
+
+    /// Runs `job` on a worker and hands its result to the UI loop.
+    fn spawn_done(&self, job: impl FnOnce() -> Done + Send + 'static) {
+        let tx = self.tx.clone();
+        let repaint = self.repaint.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(job());
+            if let Some(c) = repaint.lock().ok().and_then(|g| g.clone()) {
+                c.request_repaint();
+            }
+        });
+    }
+
+    /// Stars or unstars a capture or IR (album-relative path) and says so in the status bar.
+    fn toggle_star(&mut self, key: &str) {
+        let album = self.album_dir();
+        let key = Path::new(key).strip_prefix(&album).map(|p| p.display().to_string()).unwrap_or_else(|_| key.to_string());
+        let name = Path::new(&key).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        match project::stars::toggle(&album, &mut self.starred, &key) {
+            Ok(on) => self.info = Some((format!("{} {name}", if on { "★ Starred" } else { "Unstarred" }), Instant::now())),
+            Err(e) => self.error = Some((format!("Couldn't save the stars: {e}"), Instant::now())),
+        }
+    }
+
+    /// The TONE3000 tab's buttons. Nothing reaches the network unless one was pressed.
+    fn t3k_action(&mut self, a: t3k::Action) {
+        match a {
+            t3k::Action::SignIn => {
+                self.t3k.error = None;
+                let tx = self.tx.clone();
+                let repaint = self.repaint.clone();
+                std::thread::spawn(move || {
+                    let ping = || {
+                        if let Some(c) = repaint.lock().ok().and_then(|g| g.clone()) {
+                            c.request_repaint();
+                        }
+                    };
+                    match t3k3::device_start() {
+                        Ok(d) => {
+                            let _ = tx.send(Done::T3kCode(Ok((d.user_code.clone(), d.url.clone()))));
+                            ping();
+                            let _ = tx.send(Done::T3kSignedIn(t3k3::device_wait(&d)));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Done::T3kCode(Err(e)));
+                        }
+                    }
+                    ping();
+                });
+            }
+            t3k::Action::SignOut => {
+                t3k3::sign_out();
+                self.t3k = T3k { have: std::mem::take(&mut self.t3k.have), ..Default::default() };
+            }
+            t3k::Action::Search(s) => {
+                if self.t3k.searching {
+                    return;
+                }
+                self.t3k.searching = true;
+                self.spawn_done(move || {
+                    let r = t3k3::search(&s);
+                    Done::T3kPage(s, r)
+                });
+            }
+            t3k::Action::Download { tone, all } => {
+                let prog = self.t3k.downloading.clone();
+                if let Ok(mut g) = prog.lock() {
+                    if g.is_some() {
+                        return;
+                    }
+                    *g = Some((tone.id, 0, 0));
+                }
+                let album = self.album_dir();
+                let repaint = self.repaint.clone();
+                self.spawn_done(move || {
+                    let id = tone.id;
+                    let r = t3k3::download(&album, &tone, all, &|done, of| {
+                        if let Ok(mut g) = prog.lock() {
+                            *g = Some((id, done, of));
+                        }
+                        if let Some(c) = repaint.lock().ok().and_then(|g| g.clone()) {
+                            c.request_repaint();
+                        }
+                    });
+                    Done::T3kGot(tone.title.clone(), r)
+                });
+            }
+            t3k::Action::Open(url) => open_url(&url),
+        }
+    }
+
     /// Opens the control socket the assistant's MCP server talks to.
     fn start_control(&mut self) {
         let engine = self.engine.clone();
@@ -455,7 +857,7 @@ impl App {
             let before = e.song_dir().map(|p| p.to_path_buf());
             let r = starfire_control::call(&mut e, tool, args, &extra);
             let loads = args.get("commands").and_then(|c| c.as_array()).is_some_and(|cs| {
-                cs.iter().any(|c| matches!(c.get("cmd").and_then(|v| v.as_str()), Some("import_zip" | "open_song")))
+                cs.iter().any(|c| matches!(c.get("cmd").and_then(|v| v.as_str()), Some("import_zip" | "open_song" | "merge_tracks")))
             });
             let peaks = if loads || e.song_dir() != before.as_deref() { song_peaks(&e) } else { None };
             drop(e);
@@ -486,6 +888,11 @@ impl App {
                 })
             }
             _ => None,
+        };
+        let picked = self.selected_track.and_then(|id| self.snap.song.as_deref().and_then(|s| s.track(id))).map(|t| format!("the track {} (its card is open)", t.name));
+        let sel = match (sel, picked) {
+            (Some(a), Some(b)) => Some(format!("{a}; also {b}")),
+            (a, b) => a.or(b),
         };
         let x = starfire_control::Extra {
             zips: self.zips.iter().map(|g| (g[0].title.clone(), g[0].path.display().to_string())).collect(),
@@ -640,6 +1047,89 @@ impl App {
                     self.apply_peaks(peaks);
                 }
                 Done::Remote { peaks } => self.apply_peaks(peaks),
+                Done::ToneLibrary(lib) => {
+                    self.scanning = false;
+                    self.library = Some(lib);
+                    self.t3k.have = t3k3::downloaded(&self.album_dir());
+                    self.starred = project::stars::load(&self.album_dir());
+                }
+                Done::T3kCode(r) => match r {
+                    Ok((code, url)) => {
+                        open_url(&url);
+                        self.t3k.signing = Some((code, url));
+                    }
+                    Err(e) => self.t3k.error = Some(e),
+                },
+                Done::T3kSignedIn(r) => {
+                    self.t3k.signing = None;
+                    match r {
+                        Ok(()) => {
+                            self.t3k.signed_in = true;
+                            self.t3k.error = None;
+                            self.info = Some(("Signed in to TONE3000.".into(), Instant::now()));
+                        }
+                        Err(e) => self.t3k.error = Some(e),
+                    }
+                }
+                Done::T3kPage(search, r) => {
+                    self.t3k.searching = false;
+                    match r {
+                        Ok(p) => {
+                            self.t3k.page = Some(p);
+                            self.t3k.shown = Some(search);
+                            self.t3k.error = None;
+                        }
+                        Err(e) => {
+                            if !t3k3::signed_in() {
+                                self.t3k.signed_in = false;
+                            }
+                            self.t3k.error = Some(e);
+                        }
+                    }
+                }
+                Done::BounceFolder(r, then) => {
+                    self.bouncing.choosing = false;
+                    match r {
+                        Ok(Some(dir)) => {
+                            let mut o = self.bounce_opts();
+                            o.folder = Some(dir);
+                            self.bounce_action(bounce::Action::Set(o));
+                            if then {
+                                match self.bouncing.then_track.take() {
+                                    Some(id) => self.start_track_bounce(id),
+                                    None => self.start_bounce(),
+                                }
+                            }
+                        }
+                        Ok(None) => self.bouncing.then_track = None,
+                        Err(e) => {
+                            self.bouncing.then_track = None;
+                            self.error = Some((format!("Couldn't ask for a folder: {e}"), Instant::now()));
+                        }
+                    }
+                }
+                Done::Bounced(r) => {
+                    self.bouncing.running = false;
+                    match &r {
+                        Ok(rep) => self.info = Some((rep.summary(), Instant::now())),
+                        Err(e) => self.error = Some((format!("Bounce failed: {e}"), Instant::now())),
+                    }
+                    self.bouncing.last = Some(r);
+                }
+                Done::T3kGot(title, r) => {
+                    if let Ok(mut g) = self.t3k.downloading.lock() {
+                        *g = None;
+                    }
+                    match r {
+                        Ok(got) => {
+                            let rel = got.folder.strip_prefix(self.album_dir()).unwrap_or(&got.folder).display().to_string();
+                            self.info = Some((format!("{title}: {} new file{} in {rel} ({} of {}). Load one from the Amps or Cabs tab.", got.new_files, if got.new_files == 1 { "" } else { "s" }, got.have, got.total), Instant::now()));
+                        }
+                        Err(e) => self.error = Some((format!("{title}: {e}"), Instant::now())),
+                    }
+                    self.library = None;
+                    self.scan_tone_library();
+                }
                 Done::ChatEvent(ev) => {
                     use starfire_ai::chat::Event;
                     if let Some(t) = self.chat.running() {
@@ -689,6 +1179,49 @@ impl App {
     fn refresh_snapshot(&mut self) {
         if let Ok(mut e) = self.engine.try_lock() {
             e.set_practicing(self.mode == Mode::Practice);
+            e.set_record_mode(self.mode == Mode::Record);
+            for m in e.poll() {
+                if m.starts_with("Recording:") {
+                    self.error = Some((m, Instant::now()));
+                } else {
+                    self.info = Some((m, Instant::now()));
+                }
+            }
+            // Waveforms for takes not drawn yet (a new take, or a song just opened).
+            let dir = e.song_dir().map(|p| p.to_path_buf());
+            if dir != self.take_peaks_for {
+                self.take_peaks.clear();
+                self.take_peaks_for = dir;
+            }
+            if let Some(song) = e.song() {
+                for tr in &song.tracks {
+                    for k in &tr.takes {
+                        if !self.take_peaks.contains_key(&(tr.id, k.id))
+                            && let Some(a) = e.take_audio(tr.id, k.id)
+                        {
+                            self.take_peaks.insert((tr.id, k.id), Arc::new(lanes::peaks(a)));
+                        }
+                    }
+                }
+            }
+            let live = e.live_take();
+            match (live, self.live_from) {
+                (Some(n), Some((m, _))) if n == m => {}
+                (Some(n), _) => {
+                    // The writer opened a take: it began a round trip ago, or at the loop's
+                    // start if the playhead just wrapped there.
+                    let sr = e.song().map(|s| s.sample_rate).unwrap_or(48_000) as f64;
+                    let now = self.transport.position() as f64 / sr;
+                    let st = self.audio.status();
+                    let rt = starfire_audio::Latency::for_buffer(st.buffer).round_trip_frames as f64 / sr;
+                    let from = match e.loop_bars().zip(e.song()) {
+                        Some(((a, _), s)) if (now - s.bar_to_s(a)).abs() < 0.5 => s.bar_to_s(a),
+                        _ => (now - rt).max(0.0),
+                    };
+                    self.live_from = Some((n, from));
+                }
+                (None, _) => self.live_from = None,
+            }
             self.snap = Snapshot {
                 song: e.song().cloned(),
                 song_dir: e.song_dir().map(|p| p.to_path_buf()),
@@ -700,6 +1233,18 @@ impl App {
                     .collect(),
                 loop_bars: e.loop_bars(),
                 comparing: e.comparing(),
+                tone: ToneSnap {
+                    tone: e.tone.tone.clone(),
+                    rig: e.tone.rig.clone(),
+                    amp: e.tone.amp.clone(),
+                    pedal: e.tone.pedal.clone(),
+                    problems: e.tone.problems.clone(),
+                    album: e.tone.album().to_path_buf(),
+                },
+                armed: e.armed(),
+                recording: e.recording(),
+                live_take: live,
+                auditioning: e.auditioning(),
             };
         }
     }
@@ -764,7 +1309,7 @@ impl App {
             }
             return;
         }
-        let idle = !self.transport.playing() && self.busy.is_none() && !self.chat_busy() && self.resume.is_none() && self.last_input.elapsed() >= update::IDLE;
+        let idle = !self.transport.playing() && self.snap.recording.is_none() && self.busy.is_none() && !self.chat_busy() && self.resume.is_none() && self.last_input.elapsed() >= update::IDLE;
         if !idle {
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
             return;
@@ -878,12 +1423,64 @@ impl App {
                 self.quick(Command::SetSpeed { percent: pct.clamp(50.0, 100.0) });
             }
         }
+        // Tone: 1–9 and 0 pick a block, B switches it on or off, M switches monitoring.
+        if self.mode == Mode::Tone {
+            const KEYS: [Key; 10] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9, Key::Num0];
+            let picked = ctx.input(|i| KEYS.iter().position(|k| i.modifiers.is_none() && i.key_pressed(*k)));
+            if let Some(n) = picked {
+                self.tone_ui.sel = tone::BLOCKS[n];
+            }
+            let (b, m) = ctx.input(|i| (i.modifiers.is_none() && i.key_pressed(Key::B), i.modifiers.is_none() && i.key_pressed(Key::M)));
+            if b && let Some(path) = self.tone_ui.sel.on_path() {
+                let on = self.tone_ui.sel.is_on(&self.snap.tone.tone);
+                self.quick(Command::SetTone { path: path.into(), value: serde_json::json!(!on) });
+            }
+            if m {
+                self.quick(Command::SetMonitor { on: Some(!self.snap.tone.rig.monitor), db: None });
+            }
+            // S stars what the selected block has loaded (Amp, Pedal, or the Cab slot the library loads into).
+            if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(Key::S)) {
+                let tn = &self.snap.tone.tone;
+                let loaded = match self.tone_ui.sel {
+                    tone::Block::Amp => tn.amp.model.clone(),
+                    tone::Block::Pedal => tn.pedal.model.clone(),
+                    tone::Block::Cab => if self.tone_ui.cab_slot == 1 { tn.cab.ir_b.clone() } else { tn.cab.ir.clone() },
+                    _ => None,
+                };
+                if let Some(p) = loaded {
+                    self.toggle_star(&p.display().to_string());
+                }
+            }
+        }
+        // Record: R records (or stops), 1–9 pick the armed track's takes as listed, M monitoring.
+        if self.mode == Mode::Record {
+            const KEYS: [Key; 9] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
+            let (r, m, picked) = ctx.input(|i| {
+                (
+                    i.modifiers.is_none() && i.key_pressed(Key::R),
+                    i.modifiers.is_none() && i.key_pressed(Key::M),
+                    KEYS.iter().position(|k| i.modifiers.is_none() && i.key_pressed(*k)),
+                )
+            });
+            if r {
+                self.record();
+            }
+            if m {
+                self.quick(Command::SetMonitor { on: Some(!self.snap.tone.rig.monitor), db: None });
+            }
+            if let Some(n) = picked
+                && let Some(tr) = self.snap.armed.and_then(|id| self.snap.song.as_ref().and_then(|s| s.track(id)).cloned())
+                && let Some(k) = record::listed_takes(&tr).get(n)
+            {
+                self.quick(Command::PickTake { track: tr.name.clone(), take: k.number });
+            }
+        }
         // Editing, as in Logic: Ctrl+T split at the playhead, Delete/Backspace remove, M mute.
         let (split, delete, mute, esc) = ctx.input(|i| {
             (
                 i.modifiers.command && i.key_pressed(Key::T),
                 i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace),
-                !i.modifiers.command && i.key_pressed(Key::M),
+                !matches!(self.mode, Mode::Tone | Mode::Record) && !i.modifiers.command && i.key_pressed(Key::M),
                 i.key_pressed(Key::Escape),
             )
         });
@@ -897,7 +1494,11 @@ impl App {
             self.clip_op(ClipOp::ToggleMute);
         }
         if esc {
-            self.selection = None;
+            if self.selection.is_some() {
+                self.selection = None;
+            } else {
+                self.selected_track = None;
+            }
         }
     }
 
@@ -987,6 +1588,18 @@ impl App {
         });
     }
 
+    /// Record pressed: shows Record mode (its count-in applies) and starts or stops recording.
+    fn record(&mut self) {
+        if self.snap.song.is_none() {
+            return;
+        }
+        self.mode = Mode::Record;
+        if let Ok(mut e) = self.engine.try_lock() {
+            e.set_record_mode(true);
+        }
+        self.quick(Command::Record);
+    }
+
     fn undo(&mut self) {
         if let Ok(mut e) = self.engine.try_lock() {
             e.undo();
@@ -1026,6 +1639,22 @@ impl App {
             let (fill, fg, g, tip) = if playing { (t.accent, t.bg, widgets::Glyph::Stop, "Stop (Space)") } else { (t.accent, t.bg, widgets::Glyph::Play, "Play (Space)") };
             if widgets::icon_button(ui, &t, Vec2::new(56.0, 40.0), fill, fg, g, tip).clicked() {
                 self.toggle_play();
+            }
+            let recording = self.snap.recording.is_some();
+            // Recording: solid, pulsing once a second; armed: a red dot; otherwise dim.
+            let (fill, fg) = if recording {
+                let now = ui.input(|i| i.time);
+                let on = (now * 2.0).floor() as i64 % 2 == 0;
+                ui.ctx().request_repaint_after(Duration::from_millis(100));
+                (if on { t.rec } else { theme::mix(t.rec, t.bg, 0.35) }, t.bg)
+            } else if self.snap.armed.is_some() {
+                (t.raised, t.rec)
+            } else {
+                (t.raised, t.dim)
+            };
+            let tip = if recording { "Stop recording (R in Record mode)" } else if self.snap.armed.is_some() { "Record onto the armed track (R in Record mode)" } else { "Record: arm a track first (R on its header, or + Track in Record mode)" };
+            if widgets::icon_button(ui, &t, Vec2::new(56.0, 40.0), fill, fg, widgets::Glyph::Record, tip).clicked() {
+                self.record();
             }
             if widgets::icon_button(ui, &t, Vec2::splat(40.0), t.raised, t.text, widgets::Glyph::Forward, "Next section (→)").clicked() {
                 self.jump_section(true);
@@ -1206,7 +1835,28 @@ impl App {
         } else {
             ""
         };
-        let left = format!("{audio}   ·   {master}   ·   Snap: {}   ·   {click} {rate_warn}{update}", self.saved.snap.label());
+        // Record: what is being written now, and how much more fits on the disk.
+        let mut rec = String::new();
+        if let (Some(id), Some(s)) = (self.snap.recording, &self.snap.song)
+            && let Some(tr) = s.track(id)
+        {
+            match self.snap.live_take {
+                Some(n) => rec = format!("● {} take {n} → audio/{}/take-{n}.wav + DI   ·   ", tr.name, tr.name),
+                None => rec = format!("● {} armed, waiting for the count-in   ·   ", tr.name),
+            }
+        }
+        if self.mode == Mode::Record
+            && let Some(dir) = &self.snap.song_dir
+        {
+            if self.disk.is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(5)) {
+                let sr = self.snap.song.as_ref().map(|s| s.sample_rate).unwrap_or(48_000);
+                self.disk = Some((Instant::now(), starfire_engine::record::minutes_left(dir, sr).map(|m| m / 60.0)));
+            }
+            if let Some((_, Some(h))) = self.disk {
+                rec.push_str(&format!("Disk: {} of recording left   ·   ", if h >= 10.0 { format!("{h:.0} h") } else if h >= 1.0 { format!("{h:.1} h") } else { format!("{:.0} min", h * 60.0) }));
+            }
+        }
+        let left = format!("{rec}{audio}   ·   {master}   ·   Snap: {}   ·   {click} {rate_warn}{update}", self.saved.snap.label());
         let p = ui.painter();
         let g = p.layout_no_wrap(
             left,
@@ -1248,8 +1898,9 @@ impl App {
                 t.rec,
             );
         }
-        let right = match &self.error {
-            Some((e, at)) if at.elapsed() < Duration::from_secs(12) => (e.clone(), t.rec),
+        let right = match (&self.error, &self.info) {
+            (Some((e, at)), _) if at.elapsed() < Duration::from_secs(12) => (e.clone(), t.rec),
+            (_, Some((m, at))) if at.elapsed() < Duration::from_secs(8) => (m.clone(), t.ok),
             _ => (
                 format!(
                     "Assistant: {}",
@@ -1270,22 +1921,95 @@ impl App {
         );
     }
 
+    /// The + Track popover (Record), at the top right of the song area.
+    fn add_track_popover(&mut self, ctx: &egui::Context, song_rect: Rect) {
+        let t = self.theme;
+        let Some(form) = &mut self.add_track else { return };
+        let song = self.snap.song.clone();
+        let tone = self.snap.tone.rig.tone.clone().unwrap_or_else(|| "unsaved".into());
+        let port = self.audio.guitar_port().map(|p| p.to_string()).unwrap_or_else(|| "Scarlett input 1 (guitar)".into());
+        let mut add = None;
+        let mut cancel = false;
+        let w = 380.0;
+        let pos = Pos2::new(song_rect.right() - w - 16.0, song_rect.top() + lanes::HEADER_H + 8.0);
+        egui::Area::new(egui::Id::unique("add_track_popover")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
+            egui::Frame::new().fill(t.panel).stroke(Stroke::new(1.5, t.accent)).corner_radius(CornerRadius::same(14)).inner_margin(egui::Margin::same(18)).show(ui, |ui| {
+                ui.set_width(w - 36.0);
+                ui.spacing_mut().item_spacing.y = 10.0;
+                widgets::card_title(ui, &t, "New track");
+                if let Some(k) = widgets::segmented(ui, &t, &TRACK_KINDS.map(|k| k.0), form.kind, 34.0, true)
+                    && k != form.kind
+                {
+                    // Keep a name the user typed; replace one we suggested.
+                    let suggested = free_track_name(song.as_deref(), form.kind);
+                    if form.name.trim().is_empty() || form.name == suggested {
+                        form.name = free_track_name(song.as_deref(), k);
+                    }
+                    form.kind = k;
+                }
+                let field = ui.add(egui::TextEdit::singleline(&mut form.name).hint_text("Track name").desired_width(f32::INFINITY).font(fonts::ui(14.0)));
+                let name = form.name.trim().to_string();
+                let taken = song.as_deref().is_some_and(|s| s.tracks.iter().any(|x| x.name.eq_ignore_ascii_case(&name)));
+                if taken {
+                    ui.label(RichText::new(format!("There is already a track called “{name}”.")).font(fonts::ui(12.0)).color(t.rec));
+                }
+                let row = |ui: &mut egui::Ui, k: &str, v: &str| {
+                    ui.horizontal(|ui| {
+                        ui.add_sized(Vec2::new(64.0, 18.0), egui::Label::new(RichText::new(k).font(fonts::semi(12.0)).color(t.dim)));
+                        ui.label(RichText::new(v).font(fonts::ui(13.0)).color(t.text));
+                    });
+                };
+                let what = if form.kind == 0 { format!("{name} · the current tone ({tone})") } else { format!("the current tone ({tone})") };
+                row(ui, "Input", &port);
+                row(ui, "Tone", &what);
+                row(ui, "Saves", "your tone + the clean DI");
+                let ok = !name.is_empty() && !taken;
+                let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                ui.horizontal(|ui| {
+                    if widgets::pill(ui, &t, "Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                        cancel = true;
+                    }
+                    let b = ui.add_enabled_ui(ok, |ui| widgets::pill_accent(ui, &t, "Add and arm")).inner;
+                    if ok && (b.clicked() || enter) {
+                        add = Some((name.clone(), TRACK_KINDS[form.kind].1.to_string()));
+                    }
+                });
+            });
+        });
+        if cancel {
+            self.add_track = None;
+        }
+        if let Some((name, kind)) = add {
+            self.add_track = None;
+            self.quick(Command::AddTrack { name, kind: Some(kind) });
+        }
+    }
+
     fn inspector(&mut self, ui: &mut egui::Ui, rect: Rect) {
         let t = self.theme;
         let mut actions = Vec::new();
         let mut clip_actions = Vec::new();
         let mut section_cmds = Vec::new();
-        // Cards on top, the assistant below. The border between them snaps to a card's bottom
-        // edge, so the assistant never sits over half a card; it drags (double-click resets).
+        let mut tone_cmds = Vec::new();
+        let mut rec_acts = Vec::new();
+        let mut bounce_acts = Vec::new();
+        let mut track_acts = Vec::new();
+        // Cards on top, the assistant below. The border drags freely (double-click resets); near a
+        // card's bottom edge it clicks onto it, so a card isn't cut by a few pixels.
         let area = rect.shrink(INSPECTOR_PAD);
         let layout_id = ui.make_persistent_id("cards_layout");
         // Last frame's cards: content height and each card's bottom, from the content's top.
         let (content_h, bottoms): (f32, Vec<f32>) = ui.data(|d| d.get_temp(layout_id)).unwrap_or((f32::INFINITY, Vec::new()));
         let max_cards = (area.height() - CHAT_H_MIN - CHAT_GAP).max(CARDS_H_MIN);
-        let want = self.saved.cards_h.unwrap_or(area.height() * 0.45);
-        let mut cards_h = want.min(content_h).min(max_cards).max(CARDS_H_MIN.min(max_cards));
+        // By default the cards take up to 45%, less when they fit in less; a height the musician
+        // dragged to is kept even when the cards are shorter (the assistant stays that size).
+        let want = match self.saved.cards_h {
+            Some(h) => h,
+            None => (area.height() * 0.45).min(content_h),
+        };
+        let mut cards_h = want.min(max_cards).max(CARDS_H_MIN.min(max_cards));
         if cards_h < content_h - 0.5
-            && let Some(b) = bottoms.iter().copied().filter(|b| *b <= cards_h + 0.5 && *b >= CARDS_H_MIN * 0.5).reduce(f32::max)
+            && let Some(b) = bottoms.iter().copied().filter(|b| (*b - cards_h).abs() <= SNAP_PX && *b >= CARDS_H_MIN * 0.5 && *b <= max_cards).min_by(|a, b| (a - cards_h).abs().total_cmp(&(b - cards_h).abs()))
         {
             cards_h = b;
         }
@@ -1298,7 +2022,7 @@ impl App {
             ui.data_mut(|d| d.insert_temp(raw_id, cards_h));
         }
         if r.dragged() {
-            // Follow the hand; the drawn border jumps from card edge to card edge.
+            // Follow the hand.
             let raw: f32 = ui.data(|d| d.get_temp(raw_id)).unwrap_or(cards_h) + r.drag_delta().y;
             ui.data_mut(|d| d.insert_temp(raw_id, raw));
             self.saved.cards_h = Some(raw.clamp(CARDS_H_MIN, max_cards));
@@ -1339,8 +2063,28 @@ impl App {
         ui.ctx().data_mut(|d| d.remove::<Vec<Rect>>(widgets::card_rects_id()));
         let mut content_top = cards_rect.top();
         let viewport = ui.scope_builder(egui::UiBuilder::new().max_rect(cards_rect), |ui| {
-            egui::ScrollArea::vertical().id_salt("inspector_cards").auto_shrink([false, false]).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("inspector_cards").auto_shrink([false, false]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible).show(ui, |ui| {
                 content_top = ui.min_rect().top();
+                let o = self.bounce_opts();
+                if let Some(song) = self.snap.song.as_deref()
+                    && let Some(tr) = self.selected_track.and_then(|id| song.track(id))
+                {
+                    let file = self.engine.try_lock().ok().and_then(|e| e.audio(tr.id).map(|a| track::FileInfo { seconds: a.seconds(), channels: a.channels.len(), sample_rate: a.sample_rate }));
+                    let tv = track::View {
+                        t: &t,
+                        song,
+                        track: tr,
+                        color: lanes::track_color(&t, tr),
+                        file,
+                        peaks: self.peaks.get(&tr.id).map(|p| p.as_slice()),
+                        armed: self.snap.armed == Some(tr.id),
+                        song_dir: self.snap.song_dir.as_deref(),
+                        bounce_to: o.folder.as_ref().map(|f| format!("to {} · {}", bounce::short_path(f), o.format.label())),
+                        bouncing: self.bouncing.running,
+                    };
+                    track_acts = track::card_ui(ui, &tv, &mut self.track_ui);
+                    ui.add_space(14.0);
+                }
                 if let (Some(sel), Some(song)) = (self.selection, self.snap.song.as_deref()) {
                     clip_actions = inspector::clip_card(ui, &t, song, sel, self.range_all_tracks);
                     ui.add_space(14.0);
@@ -1381,8 +2125,61 @@ impl App {
                             inspector::later(ui, &t, "Practice", "M2", "Import or open a song first.");
                         }
                     }
-                    Mode::Record => inspector::later(ui, &t, "Record", "M3", "Guitar through the built-in NAM amp (Mark IIC+ Lead), loop takes and comping, recorded takes lined up using the measured 3.44 ms round trip."),
-                    Mode::Mix => inspector::later(ui, &t, "Mix", "M4", "Plugin chains (CLAP, VST3, LV2) per track and the headphone mix."),
+                    Mode::Tone => {
+                        let iv = tone::InputView {
+                            t: &t,
+                            rig: &self.snap.tone.rig,
+                            port: self.audio.guitar_port(),
+                            running: self.meters.running(),
+                            in_db: self.tone_in_db,
+                            out_db: self.tone_out_db,
+                            in_hold_db: self.tone_hold_db,
+                            gate_open: self.meters.gate_open(),
+                        };
+                        tone_cmds = tone::input_card(ui, &iv);
+                    }
+                    Mode::Record => {
+                        if let Some(song) = self.snap.song.as_deref() {
+                            let st = self.audio.status();
+                            let l = starfire_audio::Latency::for_buffer(st.buffer);
+                            let counting = self.transport.counting_in().map(|f| (f / (song.beat_s() * song.sample_rate as f64)).ceil() as u32);
+                            let rv = record::View {
+                                t: &t,
+                                song,
+                                armed: self.snap.armed,
+                                recording: self.snap.recording,
+                                live_take: self.snap.live_take,
+                                play_s: self.play_s(),
+                                loop_bars: self.snap.loop_bars,
+                                counting_in: counting,
+                                in_db: self.tone_in_db,
+                                round_trip_ms: starfire_audio::Latency::ms(l.round_trip_frames, st.sample_rate.max(1)),
+                                tone: &self.snap.tone.tone,
+                                rig: &self.snap.tone.rig,
+                                auditioning: self.snap.auditioning,
+                            };
+                            rec_acts = record::cards(ui, &rv);
+                        } else {
+                            inspector::later(ui, &t, "Record", "M3", "Import or open a song first.");
+                        }
+                    }
+                    Mode::Mix => {
+                        let opts = self.bounce_opts();
+                        if let Some(song) = self.snap.song.as_deref() {
+                            let bv = bounce::View {
+                                t: &t,
+                                opts: &opts,
+                                song_rate: song.sample_rate,
+                                loop_bars: self.snap.loop_bars,
+                                running: self.bouncing.running.then(|| self.bouncing.progress.load(std::sync::atomic::Ordering::Relaxed) as f32 / 1000.0),
+                                choosing: self.bouncing.choosing,
+                                last: self.bouncing.last.as_ref(),
+                            };
+                            bounce_acts = bounce::card_ui(ui, &bv);
+                            ui.add_space(14.0);
+                        }
+                        inspector::later(ui, &t, "Mix", "M4", "Plugin chains (CLAP, VST3, LV2) per track and the headphone mix.");
+                    }
                 }
             })
         });
@@ -1402,6 +2199,33 @@ impl App {
             widgets::round_off(ui.painter(), edge, 14.0, top, t.bg, t.line);
         }
         for cmd in section_cmds {
+            self.quick(cmd);
+        }
+        for a in bounce_acts {
+            self.bounce_action(a);
+        }
+        for a in track_acts {
+            match a {
+                track::Action::Run(cmd) => self.quick(cmd),
+                track::Action::RunSlow(cmd, label) => self.run(vec![(cmd, Who::You)], label),
+                track::Action::Close => self.selected_track = None,
+                track::Action::Bounce(id) => self.start_track_bounce(id),
+                track::Action::Open(dir) => self.bounce_action(bounce::Action::Open(dir)),
+            }
+        }
+        for a in rec_acts {
+            match a {
+                record::Action::Run(cmd) => self.quick(cmd),
+                record::Action::Record => self.record(),
+                record::Action::Stop => {
+                    if self.transport.playing() {
+                        self.quick(Command::Stop);
+                    }
+                }
+                record::Action::ToTone => self.mode = Mode::Tone,
+            }
+        }
+        for tone::InputAction::Run(cmd) in tone_cmds {
             self.quick(cmd);
         }
         for a in clip_actions {
@@ -1458,6 +2282,15 @@ impl eframe::App for Shell {
         app.refresh_snapshot();
         app.follow_song_chat();
         app.meter_peak = (app.meter_peak * 0.85).max(app.transport.take_peak());
+        if matches!(app.mode, Mode::Tone | Mode::Record) {
+            let to_db = |x: f32| if x > 1e-6 { 20.0 * x.log10() } else { -120.0 };
+            let (i, o) = (to_db(app.meters.take_input()), to_db(app.meters.take_output()));
+            app.tone_in_db = (app.tone_in_db - 1.5).max(i);
+            app.tone_out_db = (app.tone_out_db - 1.5).max(o);
+            app.tone_hold_db = (app.tone_hold_db - 0.15).max(i);
+            app.tone_squash_db = (app.tone_squash_db - 0.5).max(app.meters.take_compression()).max(0.0);
+            ctx.request_repaint_after(Duration::from_millis(33));
+        }
         app.follow_system_theme(&ctx);
         app.hotkeys(&ctx);
         app.apply_resume();
@@ -1495,7 +2328,9 @@ impl eframe::App for Shell {
         );
 
         app.title_bar(ui, title);
-        if let Some(song) = app.snap.song.clone() {
+        if app.mode == Mode::Tone {
+            app.tone_workbench(ui, song_rect);
+        } else if let Some(song) = app.snap.song.clone() {
             let v = lanes::View {
                 t: &t,
                 song: &song,
@@ -1510,6 +2345,13 @@ impl eframe::App for Shell {
                     .filter(|_| app.mode == Mode::Arrange),
                 show_bar1: app.mode == Mode::Arrange,
                 selection: app.selection,
+                selected_track: app.selected_track,
+                take_peaks: &app.take_peaks,
+                rec: (app.mode == Mode::Record).then_some(lanes::RecView {
+                    armed: app.snap.armed,
+                    recording: app.snap.recording,
+                    live: app.live_from.map(|(n, from)| (from, n)),
+                }),
             };
             let acts = lanes::draw(ui, song_rect, &v);
             for a in acts {
@@ -1524,8 +2366,20 @@ impl eframe::App for Shell {
                     }
                     lanes::Action::Run(cmd) => app.quick(cmd),
                     lanes::Action::Mute(track, on) => app.quick(Command::SetMute { track, on }),
+                    lanes::Action::Gain(track, db) => app.quick(Command::SetGain { track, db }),
+                    lanes::Action::Pan(track, pan) => app.quick(Command::SetPan { track, pan }),
                     lanes::Action::Solo(track, on) => app.quick(Command::SetSolo { track, on }),
                     lanes::Action::Select(sel) => app.selection = sel,
+                    lanes::Action::SelectTrack(id) => app.selected_track = if app.selected_track == Some(id) { None } else { Some(id) },
+                    lanes::Action::Arm(track) => app.quick(Command::Arm { track }),
+                    lanes::Action::PickTake { track, take } => app.quick(Command::PickTake { track, take }),
+                    lanes::Action::AddTrack => {
+                        if app.add_track.is_none() {
+                            app.add_track = Some(AddTrackForm { kind: 0, name: free_track_name(Some(&song), 0) });
+                        } else {
+                            app.add_track = None;
+                        }
+                    }
                     lanes::Action::Trim {
                         track,
                         at_s,
@@ -1557,6 +2411,11 @@ impl eframe::App for Shell {
                 fonts::ui(14.0),
                 t.dim,
             );
+        }
+        if app.mode == Mode::Record {
+            app.add_track_popover(ui.ctx(), song_rect);
+        } else {
+            app.add_track = None;
         }
         app.inspector(ui, insp_rect);
         let r = ui
@@ -1601,6 +2460,10 @@ impl eframe::App for Shell {
         }
         app.status_bar(ui, status);
 
+        if app.snap.recording.is_some() {
+            // The recording ends a moment after Stop; keep polling until its tail is in.
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
         if app.transport.playing() || app.busy.is_some() || app.chat_busy() {
             // ~60 fps is plenty for a moving playhead; redrawing at the monitor's full rate
             // (144 Hz on the M32U) only competes with the audio threads.

@@ -1,0 +1,361 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>STAR/FIRE · Record</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&amp;family=Inter:wght@400;500;600&amp;family=JetBrains+Mono:wght@500;700&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0}
+button{font-family:inherit}
+</style>
+</helmet>
+<div style="width: 1707px; height: 1920px; box-sizing: border-box; background: {{t.bg}}; color: {{t.text}}; font-family: Inter, system-ui, sans-serif; font-size: 14px; display: flex; flex-direction: column; overflow: hidden">
+
+<header style="height: 76px; flex-shrink: 0; display: flex; align-items: center; gap: 18px; padding: 0 24px; border-bottom: 1px solid {{t.line}}">
+<span style="font-family: Space Grotesk, sans-serif; font-weight: 700; font-size: 18px; letter-spacing: 0.32em; color: {{t.bright}}; white-space: nowrap">STAR/FIRE</span>
+<nav aria-label="Modes" style="display: flex; gap: 4px; padding: 4px; border-radius: 10px; background: {{t.panel}}">
+<sc-for list="{{modes}}" as="m" hint-placeholder-count="5">
+<button style="{{m.style}}">{{m.name}}</button>
+</sc-for>
+</nav>
+<div style="display: flex; align-items: center; gap: 6px">
+<button aria-label="To the beginning" style="{{tBtn}}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 5v14M19 5l-9 7 9 7z"></path></svg></button>
+<button aria-label="Stop" style="{{playBtn}}"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="1.5"></rect></svg></button>
+<button aria-label="Record" style="{{recBtn}}"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="12" cy="12" r="7"></circle></svg></button>
+<span style="font-family: JetBrains Mono, monospace; font-size: 24px; font-weight: 700; color: {{t.bright}}; margin-left: 8px">97.1</span>
+<span style="font-family: JetBrains Mono, monospace; font-size: 14px; color: {{t.dim}}">3:10.5</span>
+</div>
+<div style="flex-grow: 1"></div>
+<span style="color: {{t.dim}}">Aquafire ›</span>
+<button style="{{songBtn}}">Fellowship</button>
+<span style="font-family: JetBrains Mono, monospace; color: {{t.dim}}">121 BPM · 4/4</span>
+<button style="{{pill}}">Kanagawa</button>
+</header>
+
+<div style="display: flex; flex-grow: 1; min-height: 0">
+
+<!-- Song area, 1028 px -->
+<div style="width: 1028px; flex-shrink: 0; display: flex; flex-direction: column; border-right: 1px solid {{t.line}}; position: relative">
+<div style="height: 110px; flex-shrink: 0; display: flex; border-bottom: 1px solid {{t.line}}">
+<div style="width: 260px; flex-shrink: 0; box-sizing: border-box; padding: 14px 18px; display: flex; flex-direction: column; gap: 6px; justify-content: center">
+<span style="font-family: Space Grotesk, sans-serif; font-weight: 700; color: {{t.bright}}; font-size: 18px">Whole song</span>
+<span style="color: {{t.dim}}; font-size: 12px">149 bars · 121 BPM · 4/4</span>
+<span style="color: {{t.dim}}; font-size: 12px">R arms a track · + Track adds one</span>
+</div>
+<sc-for list="{{cols}}" as="c" hint-placeholder-count="8">
+<div style="width: {{CW}}px; flex-shrink: 0; box-sizing: border-box; padding: 10px 4px; display: flex; flex-direction: column; gap: 6px; align-items: center; background: {{c.headBg}}">
+<div style="width: 34px; height: 5px; border-radius: 3px; background: {{c.col}}"></div>
+<span style="font-weight: 600; color: {{t.bright}}; font-size: 12px; text-align: center; line-height: 1.2; height: 30px">{{c.name}}</span>
+<div style="display: flex; gap: 3px">
+<button style="{{c.mStyle}}">M</button>
+<button style="{{c.sStyle}}">S</button>
+<button style="{{c.rStyle}}">R</button>
+</div>
+<span style="font-family: JetBrains Mono, monospace; font-size: 10px; color: {{c.volCol}}">{{c.vol}}</span>
+</div>
+</sc-for>
+<div style="width: {{CW}}px; flex-shrink: 0; box-sizing: border-box; padding: 8px 6px">
+<button style="{{addBtn}}"><span style="font-size: 22px; line-height: 1">+</span><span>Track</span></button>
+</div>
+</div>
+
+<div style="position: relative; flex-grow: 1">
+<svg width="1028" height="{{LH}}" viewBox="0 0 1028 {{LH}}" role="img" aria-label="Whole song with a new armed guitar track recording its third take over the Solo loop">
+<sc-for list="{{lanes}}" as="l" hint-placeholder-count="9">
+<rect x="{{l.x}}" y="0" width="{{CW}}" height="{{LH}}" fill="{{l.bg}}"></rect>
+</sc-for>
+<sc-for list="{{barLines}}" as="b" hint-placeholder-count="19">
+<line x1="260" x2="1028" y1="{{b.y}}" y2="{{b.y}}" stroke="{{t.text}}" stroke-opacity="0.06"></line>
+</sc-for>
+<rect x="260" y="{{loopY}}" width="768" height="{{loopH}}" fill="{{t.accent}}" fill-opacity="0.07"></rect>
+<sc-for list="{{sections}}" as="s" hint-placeholder-count="8">
+<g>
+<rect x="8" y="{{s.y}}" width="202" height="{{s.h}}" rx="10" fill="{{s.col}}" fill-opacity="{{s.op}}" stroke="{{s.col}}" stroke-opacity="{{s.bd}}" stroke-width="2"></rect>
+<text x="22" y="{{s.ty}}" font-size="16" font-weight="700" font-family="Space Grotesk, sans-serif" fill="{{s.ink}}">{{s.name}}</text>
+<text x="22" y="{{s.ty2}}" font-size="11" font-family="JetBrains Mono, monospace" fill="{{s.ink2}}">{{s.range}}</text>
+</g>
+</sc-for>
+<sc-for list="{{barTicks}}" as="b" hint-placeholder-count="19">
+<text x="250" y="{{b.ty}}" font-size="10" text-anchor="end" font-family="JetBrains Mono, monospace" fill="{{t.dim}}">{{b.n}}</text>
+</sc-for>
+<sc-for list="{{clips}}" as="c" hint-placeholder-count="14">
+<g>
+<rect x="{{c.x}}" y="{{c.y}}" width="{{c.w}}" height="{{c.h}}" fill="{{c.col}}" fill-opacity="{{c.bgOp}}" stroke="{{c.col}}" stroke-opacity="{{c.bdOp}}" stroke-width="{{c.sw}}" stroke-dasharray="{{c.dash}}"></rect>
+<path d="{{c.wave}}" fill="{{c.col}}" fill-opacity="{{c.op}}"></path>
+</g>
+</sc-for>
+<line x1="260" x2="1028" y1="{{loopY}}" y2="{{loopY}}" stroke="{{t.accent}}" stroke-dasharray="6 5" stroke-width="1.5"></line>
+<line x1="260" x2="1028" y1="{{loopY2}}" y2="{{loopY2}}" stroke="{{t.accent}}" stroke-dasharray="6 5" stroke-width="1.5"></line>
+<sc-for list="{{takeTags}}" as="g" hint-placeholder-count="3">
+<g>
+<rect x="{{g.x}}" y="{{g.y}}" width="22" height="18" rx="4" fill="{{g.col}}"></rect>
+<text x="{{g.tx}}" y="{{g.ty}}" text-anchor="middle" font-size="10" font-weight="700" font-family="JetBrains Mono, monospace" fill="{{t.bg}}">{{g.n}}</text>
+</g>
+</sc-for>
+<line x1="8" x2="1028" y1="{{playY}}" y2="{{playY}}" stroke="{{t.rec}}" stroke-width="2"></line>
+<rect x="140" y="{{playTagY}}" width="70" height="22" rx="6" fill="{{t.rec}}"></rect>
+<text x="175" y="{{playTextY}}" text-anchor="middle" font-size="12" font-weight="700" font-family="JetBrains Mono, monospace" fill="{{t.bg}}">97.1</text>
+</svg>
+
+<!-- The + Track popover, open -->
+<div role="dialog" aria-label="New track" style="position: absolute; right: 14px; top: 10px; width: 380px; box-sizing: border-box; padding: 18px; border-radius: 14px; background: {{t.panel}}; border: 1px solid {{t.accent}}; box-shadow: 0 14px 40px rgba(0,0,0,0.45); display: flex; flex-direction: column; gap: 14px">
+<div style="display: flex; align-items: baseline; gap: 10px">
+<h2 style="{{h2}}">New track</h2>
+<span style="color: {{t.dim}}; font-size: 12px">added at the right, armed</span>
+</div>
+<div style="display: flex; gap: 4px; padding: 4px; border-radius: 10px; background: {{t.bg}}">
+<button style="{{segOn}}">Guitar</button>
+<button style="{{segOff}}">Bass</button>
+<button style="{{segOff}}">Vocal</button>
+</div>
+<label style="display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: {{t.dim}}">Name
+<input value="Rhythm L" style="height: 40px; box-sizing: border-box; padding: 0 12px; border-radius: 8px; border: 1px solid {{t.accent}}; background: {{t.bg}}; color: {{t.bright}}; font-family: inherit; font-size: 15px">
+</label>
+<div style="display: grid; grid-template-columns: 90px 1fr; gap: 8px 12px; font-size: 13px">
+<span style="color: {{t.dim}}">Input</span><span style="color: {{t.bright}}">Scarlett input 1 (guitar)</span>
+<span style="color: {{t.dim}}">Tone</span><span style="color: {{t.bright}}">Mark lead <span style="color: {{t.dim}}">· the current tone</span></span>
+<span style="color: {{t.dim}}">Saves</span><span style="color: {{t.bright}}">your tone + the clean DI</span>
+</div>
+<div style="display: flex; gap: 8px; justify-content: flex-end">
+<button style="{{pill}}">Cancel</button>
+<button style="{{pillAccent}}">Add and arm</button>
+</div>
+</div>
+</div>
+</div>
+
+<!-- Inspector column -->
+<div style="flex-grow: 1; min-width: 0; box-sizing: border-box; padding: 18px; display: flex; flex-direction: column; gap: 14px">
+
+<section aria-label="Now recording" style="{{card}}">
+<div style="display: flex; align-items: center; gap: 10px">
+<span style="font-size: 11px; font-weight: 700; letter-spacing: 0.12em; padding: 4px 9px; border-radius: 4px; background: {{t.rec}}; color: {{t.bg}}">RECORDING</span>
+<span style="font-family: Space Grotesk, sans-serif; font-size: 19px; font-weight: 600; color: {{t.bright}}">Solo · bars 82–112</span>
+<span style="color: {{t.dim}}; font-size: 13px">Rhythm L · pass 3</span>
+</div>
+<div style="display: flex; align-items: center; gap: 18px">
+<span style="font-family: JetBrains Mono, monospace; font-size: 88px; font-weight: 700; line-height: 1; color: {{t.bright}}">97.1</span>
+<div style="display: flex; flex-direction: column; gap: 10px">
+<span style="font-family: JetBrains Mono, monospace; font-size: 18px; color: {{t.dim}}">3:10.5</span>
+<div style="display: flex; gap: 8px" aria-label="Beat 1 of 4">
+<sc-for list="{{beats}}" as="b" hint-placeholder-count="4">
+<div style="width: 20px; height: 20px; border-radius: 50%; background: {{b.bg}}; border: 2px solid {{b.bd}}"></div>
+</sc-for>
+</div>
+</div>
+<div style="flex-grow: 1"></div>
+<div style="display: flex; flex-direction: column; align-items: center; gap: 6px; height: 96px">
+<div style="flex-grow: 1; width: 16px; border-radius: 5px; background: {{t.raised}}; display: flex; align-items: flex-end"><div style="width: 16px; height: 62%; border-radius: 5px; background: {{t.ok}}"></div></div>
+<span style="font-size: 10px; color: {{t.dim}}">IN</span>
+</div>
+<div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px">
+<button aria-label="Stop (Space)" style="{{bigBtn}}"><svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="1.5"></rect></svg></button>
+<button aria-label="Record (R)" style="{{bigRec}}"><svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="12" cy="12" r="8"></circle></svg></button>
+<button style="{{bigPill}}">Count-in 1 bar</button>
+<button style="{{bigPill}}">Loop: Solo</button>
+</div>
+</div>
+<span style="font-size: 12px; color: {{t.dim}}">Record (R) starts after the count-in. With a loop on, every pass is kept as a new take; without one it records from the playhead until you stop (Space). Takes are lined up using the measured 3.4 ms round trip.</span>
+</section>
+
+<section aria-label="Takes" style="{{card}}">
+<div style="display: flex; align-items: baseline; gap: 10px">
+<h2 style="{{h2}}">Takes</h2>
+<span style="color: {{t.dim}}; font-size: 12px">Rhythm L · Solo, bars 82–112 · the picked take plays</span>
+</div>
+<sc-for list="{{takes}}" as="k" hint-placeholder-count="3">
+<div style="display: flex; align-items: center; gap: 12px; padding: 10px 12px; border-radius: 10px; background: {{k.bg}}; border: 1px solid {{k.bd}}">
+<div style="width: 18px; height: 18px; border-radius: 50%; box-sizing: border-box; border: 2px solid {{k.col}}; display: flex; align-items: center; justify-content: center"><div style="width: 8px; height: 8px; border-radius: 50%; background: {{k.dot}}"></div></div>
+<span style="width: 24px; height: 18px; border-radius: 4px; background: {{k.col}}; color: {{t.bg}}; font-family: JetBrains Mono, monospace; font-size: 10px; font-weight: 700; display: flex; align-items: center; justify-content: center">{{k.n}}</span>
+<span style="font-weight: 600; color: {{t.bright}}; width: 70px">Take {{k.n}}</span>
+<span style="flex-grow: 1; font-family: JetBrains Mono, monospace; font-size: 12px; color: {{t.dim}}">{{k.info}}</span>
+<button style="{{pillSmall}}">{{k.act}}</button>
+<button style="{{pillSmall}}">Delete</button>
+</div>
+</sc-for>
+<span style="font-size: 12px; color: {{t.dim}}">Click a take (or press 1–9) to make it the one that plays. Listen solos it once from the start of the loop. Comping bars from several takes comes next.</span>
+</section>
+
+<section aria-label="Tone" style="{{card}}">
+<div style="display: flex; align-items: center; gap: 10px">
+<h2 style="{{h2}}">Tone</h2>
+<span style="font-family: Space Grotesk, sans-serif; font-size: 16px; font-weight: 600; color: {{t.accent}}">Mark lead</span>
+<div style="flex-grow: 1"></div>
+<button style="{{monOn}}">Monitoring on (M)</button>
+<button style="{{pill}}">Edit in Tone (T)</button>
+</div>
+<nav aria-label="Signal chain" style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
+<sc-for list="{{chain}}" as="c" hint-placeholder-count="7">
+<div style="display: flex; align-items: center; gap: 6px">
+<span style="{{c.style}}">{{c.name}}</span>
+<sc-if value="{{c.arrow}}" hint-placeholder-val="{{ true }}">
+<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="{{t.dim}}" stroke-width="2" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"></path></svg>
+</sc-if>
+</div>
+</sc-for>
+</nav>
+<span style="font-size: 12px; color: {{t.dim}}">Each take saves what you hear and the clean guitar (DI). Re-amping a take through another tone comes later.</span>
+</section>
+
+<section aria-label="Assistant" style="{{cardGrow}}">
+<div style="display: flex; align-items: center; gap: 10px">
+<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="{{t.accent}}" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M12 2l2.6 6.9L22 9.3l-5.8 4.6L18.2 21 12 17l-6.2 4 2-7.1L2 9.3l7.4-.4z"></path></svg>
+<span style="font-size: 12px; font-weight: 700; letter-spacing: 0.1em; color: {{t.accent}}">ASSISTANT</span>
+<span style="color: {{t.dim}}; font-size: 12px">Claude</span>
+<div style="flex-grow: 1"></div>
+<button style="{{pillSmall}}">New chat</button>
+</div>
+<div style="flex-grow: 1; display: flex; flex-direction: column; gap: 12px; justify-content: flex-end; min-height: 0; overflow: hidden">
+<div style="align-self: flex-end; max-width: 80%; padding: 10px 14px; border-radius: 12px; background: {{t.raised}}; color: {{t.bright}}">Add a rhythm guitar track and loop the solo so I can do a few passes.</div>
+<div style="line-height: 1.55">Added “Rhythm L” (guitar, Mark lead) and armed it, and the Solo is looping with a 1-bar count-in. Press R when you're ready; every pass becomes a take.</div>
+<div style="padding: 10px 12px; border-radius: 10px; background: {{t.bg}}; display: flex; flex-direction: column; gap: 4px; font-size: 12px">
+<span style="color: {{t.dim}}">Ran 3 commands: add track, arm, loop section</span>
+<span style="font-family: JetBrains Mono, monospace; color: {{t.ok}}">✓ add_track guitar “Rhythm L” · arm · loop Solo</span>
+</div>
+</div>
+<div style="height: 78px; flex-shrink: 0; box-sizing: border-box; padding: 12px 14px; border-radius: 10px; background: {{t.bg}}; border: 1px solid {{t.line}}; color: {{t.dim}}">Tell STAR/FIRE what you want…</div>
+</section>
+</div>
+</div>
+
+<footer style="height: 36px; flex-shrink: 0; display: flex; align-items: center; gap: 18px; padding: 0 24px; border-top: 1px solid {{t.line}}; background: {{t.panel}}; color: {{t.dim}}; font-size: 12px">
+<span>Scarlett 2i2 · 48 kHz · 64 frames · 3.4 ms round trip</span>
+<span style="color: {{t.rec}}">● Rhythm L take 3 → audio/Rhythm L/take-3.wav + DI</span>
+<span>Disk: 9 h of recording left</span>
+<div style="flex-grow: 1"></div>
+<span>Assistant: Claude</span>
+</footer>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"theme":{"editor":"enum","options":["Gruvbox","Tokyo Night","Kanagawa","Catppuccin","Nord","Everforest"],"default":"Kanagawa"},"$preview":{"width":1707,"height":1920}}'>
+class Component extends DCLogic {
+  componentDidMount() {
+    fetch("/_blob/d5ca7cafaf3ee570fff99867b6e0cb87").then((r) => r.json()).then((d) => this.setState({ env: d.env })).catch(() => {});
+  }
+  themes() {
+    return {
+      "Gruvbox": { bg: "#282828", panel: "#32302f", raised: "#3c3836", line: "#504945", text: "#d4be98", bright: "#ebdbb2", dim: "#a89984", accent: "#d8a657", rec: "#ea6962", ok: "#a9b665", blue: "#7daea3", mag: "#d3869b", cyan: "#89b482", orange: "#e78a4e" },
+      "Tokyo Night": { bg: "#1a1b26", panel: "#1f2335", raised: "#292e42", line: "#3b4261", text: "#a9b1d6", bright: "#c0caf5", dim: "#9aa5ce", accent: "#7aa2f7", rec: "#f7768e", ok: "#9ece6a", blue: "#7dcfff", mag: "#bb9af7", cyan: "#73daca", orange: "#ff9e64" },
+      "Kanagawa": { bg: "#1f1f28", panel: "#2a2a37", raised: "#363646", line: "#54546d", text: "#dcd7ba", bright: "#f2ecbc", dim: "#a6a69c", accent: "#e6c384", rec: "#e46876", ok: "#98bb6c", blue: "#7e9cd8", mag: "#957fb8", cyan: "#7aa89f", orange: "#ffa066" },
+      "Catppuccin": { bg: "#1e1e2e", panel: "#181825", raised: "#313244", line: "#45475a", text: "#cdd6f4", bright: "#f5e0dc", dim: "#a6adc8", accent: "#cba6f7", rec: "#f38ba8", ok: "#a6e3a1", blue: "#89b4fa", mag: "#f5c2e7", cyan: "#94e2d5", orange: "#fab387" },
+      "Nord": { bg: "#2e3440", panel: "#3b4252", raised: "#434c5e", line: "#4c566a", text: "#d8dee9", bright: "#eceff4", dim: "#aab3c2", accent: "#88c0d0", rec: "#bf616a", ok: "#a3be8c", blue: "#81a1c1", mag: "#b48ead", cyan: "#8fbcbb", orange: "#d08770" },
+      "Everforest": { bg: "#2d353b", panel: "#343f44", raised: "#3d484d", line: "#475258", text: "#d3c6aa", bright: "#e9dfc4", dim: "#9da9a0", accent: "#a7c080", rec: "#e67e80", ok: "#83c092", blue: "#7fbbb3", mag: "#d699b6", cyan: "#83c092", orange: "#e69875" }
+    };
+  }
+  vwave(a, t0, t1, y0, y1, x0, w, seed) {
+    if (!a) return "";
+    const bps = 600 / 295.016, i0 = Math.max(0, Math.floor(t0 * bps)), i1 = Math.min(a.length - 1, Math.ceil(t1 * bps));
+    const mid = x0 + w / 2, amp = w / 2 * 0.86, l = [], r = [];
+    for (let i = i0; i <= i1; i++) {
+      const tt = Math.min(t1, Math.max(t0, (i + 0.5) / bps));
+      const y = y0 + (tt - t0) / (t1 - t0) * (y1 - y0);
+      let v = a[i] / 99;
+      if (seed) v = Math.min(1, v * (0.72 + 0.34 * Math.abs(Math.sin(i * seed))));
+      const d = Math.max(0.5, v * amp);
+      l.push((mid - d).toFixed(1) + "," + y.toFixed(1));
+      r.unshift((mid + d).toFixed(1) + "," + y.toFixed(1));
+    }
+    return "M" + l.join("L") + "L" + r.join("L") + "Z";
+  }
+  renderVals() {
+    const all = this.themes();
+    const themeName = this.props.theme ?? "Kanagawa";
+    const t = all[themeName] || all["Kanagawa"];
+    const env = (this.state && this.state.env) || null;
+    const LH = 1698, DUR = 295.016, CW = 84;
+    const bar = (b) => 0.115 + (b - 1) * 240 / 121;
+    const Y = (tt) => tt / DUR * LH;
+    const pillBase = "height: 34px; padding: 0 14px; border-radius: 8px; font-size: 13px; font-weight: 600; cursor: pointer; white-space: nowrap; ";
+    const pill = pillBase + "border: 1px solid " + t.line + "; background: " + t.raised + "; color: " + t.text;
+    const pillAccent = pillBase + "border: none; background: " + t.accent + "; color: " + t.bg;
+    const pillSmall = pillBase + "height: 28px; padding: 0 10px; font-size: 12px; border: 1px solid " + t.line + "; background: " + t.raised + "; color: " + t.text;
+    const seg = (on) => pillBase + "height: 40px; padding: 0 18px; font-size: 14px; border: none; background: " + (on ? t.accent : "transparent") + "; color: " + (on ? t.bg : t.dim);
+    const modes = ["Arrange", "Practice", "Tone", "Record", "Mix"].map((name) => ({ name, style: seg(name === "Record") }));
+    const segOn = seg(true) + "; flex: 1";
+    const segOff = seg(false) + "; flex: 1";
+    const tBase = "height: 40px; border-radius: 10px; display: flex; align-items: center; justify-content: center; cursor: pointer; ";
+    const tBtn = tBase + "width: 40px; border: 1px solid " + t.line + "; background: " + t.raised + "; color: " + t.text;
+    const playBtn = tBase + "width: 56px; border: none; background: " + t.accent + "; color: " + t.bg;
+    const recBtn = tBase + "width: 56px; border: none; background: " + t.rec + "; color: " + t.bg;
+    const songBtn = pillBase + "height: 40px; font-family: Space Grotesk, sans-serif; font-size: 16px; border: 1px solid " + t.line + "; background: " + t.panel + "; color: " + t.bright;
+    const card = "border-radius: 14px; padding: 16px 20px; display: flex; flex-direction: column; gap: 12px; background: " + t.panel + "; border: 1px solid " + t.line;
+    const cardGrow = card + "; flex-grow: 1; min-height: 0; overflow: hidden";
+    const h2 = "margin: 0; font-family: Space Grotesk, sans-serif; font-size: 18px; color: " + t.bright;
+    const monOn = pillBase + "border: none; background: " + t.ok + "; color: " + t.bg;
+    const sq = (on, col) => "width: 22px; height: 20px; padding: 0; border-radius: 5px; font-size: 10px; font-weight: 700; cursor: pointer; border: 1px solid " + (on ? col : t.line) + "; background: " + (on ? col : t.raised) + "; color: " + (on ? t.bg : t.dim);
+    const addBtn = "width: 100%; height: 92px; border-radius: 10px; border: 1.5px dashed " + t.accent + "; background: " + t.raised + "; color: " + t.accent + "; font-weight: 700; font-size: 12px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; cursor: pointer";
+    const MINE = "Rhythm L";
+    const defs = [
+      ["Drums", "Drums", t.orange, "0.0 dB"], ["Bass", "Bass", t.blue, "0.0 dB"], ["Guitar (ref)", "Guitar", t.mag, "−12 dB"],
+      ["Keys", "Keyboard", t.cyan, "0.0 dB"], ["Synth", "Synth", t.ok, "0.0 dB"],
+      ["Lead Vox", "Lead Vocals", t.bright, "0.0 dB"], ["Backing Vox", "Backing Vocals", t.dim, "muted"], [MINE, null, t.accent, "● armed"]
+    ];
+    const cols = defs.map(([name, , col, vol]) => ({ name, col, vol, volCol: name === MINE ? t.rec : t.dim, headBg: name === MINE ? t.raised : "transparent", mStyle: sq(name === "Backing Vox", t.blue), sStyle: sq(false, t.accent), rStyle: sq(name === MINE, t.rec) }));
+    const lanes = defs.map(([name], i) => ({ x: 260 + i * CW, bg: name === MINE ? t.raised : t.bg }));
+    lanes.push({ x: 260 + defs.length * CW, bg: t.bg });
+    const C = (x, w, y0, y1, col, picked, src, seed, op, dash) => ({
+      x: x, y: (Y(y0) + 1.5).toFixed(1), w: w, h: (Y(y1) - Y(y0) - 3).toFixed(1), col, dash: dash || "",
+      bgOp: picked ? 0.16 : 0.05, bdOp: picked ? 0.75 : 0.3, sw: picked ? 1.5 : 1, op: op != null ? op : (picked ? 0.85 : 0.28),
+      wave: env ? this.vwave(env[src], y0, y1, Y(y0), Y(y1), x, w, seed) : ""
+    });
+    const clips = [];
+    defs.forEach(([name, key, col], i) => {
+      const x = 260 + i * CW + 4;
+      if (key) {
+        const op = name === "Guitar (ref)" || name === "Backing Vox" ? 0.3 : 0.8;
+        clips.push(C(x, CW - 8, 0, DUR, col, true, key, 0, op));
+      } else {
+        // Verse 1 recorded earlier (one take); the Solo loop with three passes.
+        clips.push(C(x, CW - 8, bar(17), bar(33), col, true, "Guitar", 1.7));
+        const w = 23, gx = [x, x + 26, x + 52];
+        clips.push(C(gx[0], w, bar(82), bar(113), t.blue, false, "Guitar", 1.3));
+        clips.push(C(gx[1], w, bar(82), bar(113), t.cyan, true, "Guitar", 2.1));
+        clips.push(C(gx[2], w, bar(82), bar(97), t.rec, false, "Guitar", 2.9, 0.6, "4 3"));
+      }
+    });
+    const mineX = 260 + 7 * CW + 4;
+    const takeTags = [[0, t.blue, "1"], [26, t.cyan, "2"], [52, t.rec, "3"]].map(([dx, col, n]) => ({ x: mineX + dx, y: (Y(bar(82)) + 6).toFixed(1), tx: mineX + dx + 11, ty: (Y(bar(82)) + 19).toFixed(1), col, n }));
+    const sec = [
+      ["Intro", 1, 17, t.dim], ["Verse 1", 17, 33, t.blue], ["Chorus", 33, 49, t.accent],
+      ["Break", 49, 64, t.cyan], ["Verse 2", 64, 82, t.blue], ["Solo", 82, 113, t.orange],
+      ["Bridge", 113, 121, t.mag], ["Outro", 121, 149.7, t.ok]
+    ];
+    const sections = sec.map(([name, a, b, col]) => {
+      const y = Y(bar(a)) + 2, h = Y(bar(b)) - Y(bar(a)) - 4, loop = name === "Solo";
+      return { name, col, y: y.toFixed(1), h: h.toFixed(1), ty: (y + 24).toFixed(1), ty2: (y + 41).toFixed(1),
+        range: "bars " + a + "–" + (Math.ceil(b) - 1), op: loop ? 0.3 : 0.1, bd: loop ? 0.9 : 0, ink: loop ? t.bright : col, ink2: loop ? t.bright : t.dim };
+    });
+    const barTicks = [], barLines = [];
+    for (let b = 1; b <= 145; b += 8) { const y = Y(bar(b)); barLines.push({ y: y.toFixed(1) }); if (b > 1) barTicks.push({ ty: (y + 4).toFixed(1), n: b }); }
+    const beats = [0, 1, 2, 3].map((i) => ({ bg: i === 0 ? t.rec : t.raised, bd: i === 0 ? t.rec : t.line }));
+    const bigBase = "height: 44px; border-radius: 10px; display: flex; align-items: center; justify-content: center; cursor: pointer; ";
+    const bigBtn = bigBase + "width: 112px; border: 1px solid " + t.line + "; background: " + t.raised + "; color: " + t.text;
+    const bigRec = bigBase + "width: 112px; border: none; background: " + t.rec + "; color: " + t.bg;
+    const bigPill = bigBase + "padding: 0 10px; font-size: 13px; font-weight: 600; border: 1px solid " + t.line + "; background: " + t.bg + "; color: " + t.text;
+    const T = (n, col, picked, info, act, rec) => ({ n, col, info, act, bg: picked ? t.raised : t.bg, bd: picked ? t.accent : t.line, dot: picked ? col : "transparent" });
+    const takes = [
+      T("1", t.blue, false, "bars 82–112 · 1:00 · 21:04", "Listen"),
+      T("2", t.cyan, true, "bars 82–112 · 1:00 · 21:05 · plays", "Listen"),
+      T("3", t.rec, false, "recording… bar 97 of 112", "—")
+    ];
+    const chainDefs = [["Gate", true], ["Comp", true], ["Phaser 10%", true], ["JCM2000 L2 G6", true], ["EQ", true], ["Bogren IR", true], ["Echo 1/8 dotted", true], ["Room", true]];
+    const chain = chainDefs.map(([name], i) => ({ name, arrow: i < chainDefs.length - 1,
+      style: "display: inline-flex; align-items: center; height: 28px; padding: 0 10px; border-radius: 8px; font-size: 12px; font-weight: 600; border: 1px solid " + t.line + "; background: " + t.bg + "; color: " + t.text }));
+    return {
+      t, CW, pill, pillAccent, pillSmall, modes, segOn, segOff, tBtn, playBtn, recBtn, songBtn, card, cardGrow, h2, monOn, addBtn,
+      cols, lanes, clips, takeTags, sections, barTicks, barLines, LH,
+      loopY: Y(bar(82)).toFixed(1), loopY2: Y(bar(113)).toFixed(1), loopH: (Y(bar(113)) - Y(bar(82))).toFixed(1),
+      playY: Y(bar(97)).toFixed(1), playTagY: (Y(bar(97)) - 11).toFixed(1), playTextY: (Y(bar(97)) + 4).toFixed(1),
+      beats, bigBtn, bigRec, bigPill, takes, chain
+    };
+  }
+}
+</script>
+</body>
+</html>

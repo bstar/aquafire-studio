@@ -8,13 +8,16 @@
 //! The audio thread never touches the engine. It reads a [`render::RenderState`] snapshot (swapped
 //! atomically after each change) and the lock-free [`render::Transport`].
 
+pub mod bounce;
+pub mod record;
 pub mod render;
+pub mod tone;
 
 use arc_swap::ArcSwap;
 use render::{RenderState, RenderTrack, Transport};
 use serde::{Deserialize, Serialize};
 use starfire_analysis as an;
-use starfire_model::{Clip, Role, Section, Snap, Song, SyncMode, SyncReport, clip_edit, fmt_position, same_line};
+use starfire_model::{Clip, Role, Section, Snap, Song, Source, SyncMode, SyncReport, Take, Track, clip_edit, fmt_position, same_line};
 use starfire_project::{self as project, Audio};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -189,11 +192,15 @@ pub enum Command {
     NudgeBar1 { ms: f64 },
     /// Set a track's level in dB (0 is unity).
     SetGain { track: String, db: f32 },
+    /// Set a track's left/right position: −1 hard left, 0 centre, +1 hard right.
+    SetPan { track: String, pan: f32 },
     SetMute { track: String, on: bool },
     SetSolo { track: String, on: bool },
     /// Replace all sections. Bars are 1-based; `end_bar` is exclusive; sections must not overlap.
     SetSections { sections: Vec<Section> },
     RenameSection { from: String, to: String },
+    /// Change the song's title (its folder keeps its name).
+    RenameSong { name: String },
     /// Slice the section that holds `at_bar` in two there, moved to the nearest `snap` line
     /// (default: the nearest beat). The first part keeps its name; the second part is a new
     /// section called `name`.
@@ -265,6 +272,34 @@ pub enum Command {
     DeleteClip { track: String, at_bar: Pos },
     /// Undo all clip edits on a track: the whole file plays again. `track` may be "all".
     RestoreTrack { track: String },
+    /// Record: adds an empty track at the right and arms it. `kind` is guitar (default), bass
+    /// or vocal.
+    AddTrack { name: String, #[serde(default)] kind: Option<String> },
+    /// Rename a track.
+    RenameTrack { track: String, name: String },
+    /// Remove a track from the song (its files stay on disk, so undo brings it back).
+    DeleteTrack { track: String },
+    /// Merge tracks into one new track: their audio as it plays (clips, fades, level and pan,
+    /// heard even if muted) bounced to a file in the song's audio folder. The originals are
+    /// removed (or only muted with `keep_originals`). One undo step.
+    MergeTracks {
+        tracks: Vec<String>,
+        name: String,
+        #[serde(default)]
+        keep_originals: bool,
+    },
+    /// Record: arms a track (one at a time) so Record records onto it; null disarms.
+    Arm { track: Option<String> },
+    /// Record: starts recording on the armed track, after the count-in. With a loop it starts at
+    /// the loop and every pass is a new take; without one it records from the playhead until
+    /// stop. Sent while recording, it stops.
+    Record,
+    /// Record: the take (by its number) plays where it was recorded, replacing what was there.
+    PickTake { track: String, take: u32 },
+    /// Record: removes a take from the song (its files stay on disk, so undo brings it back).
+    DeleteTake { track: String, take: u32 },
+    /// Record: plays one take on its own, once, from where it starts.
+    ListenTake { track: String, take: u32 },
     /// Practice: bars of click (0–4) before playback starts; `each_pass` also counts in before
     /// every pass of the loop. Practice settings apply only in Practice mode and are not undone.
     SetCountIn { bars: u32, #[serde(default)] each_pass: Option<bool> },
@@ -276,12 +311,57 @@ pub enum Command {
     SetSpeed { percent: f64 },
     /// Practice A/B: `on` plays the part at its mix level to compare; `off` dims it again.
     ComparePart { on: bool },
+    /// Tone: change one setting of the current guitar tone. `path` names it: `input_db`,
+    /// `output_db`, `gate.on|threshold_db|hold_ms|release_ms`, `compressor.on|threshold_db|ratio|attack_ms|release_ms|level_db|blend`,
+    /// `boost.on|level_db|tight_hz|mid_db`, `phaser.on|rate_hz|depth|feedback|mix`,
+    /// `pedal.on|input_db|output_db|level`, `amp.on|input_db|output_db|level` (level is
+    /// `raw`, `normalized` or `calibrated`), `eq.on|low_cut_hz|bass_db|mid_db|mid_hz|treble_db|high_cut_hz`,
+    /// `cab.on|blend` (0 = IR A, 1 = IR B), `delay.on|beats|feedback|mix|high_cut_hz` (beats:
+    /// 0.75 is a dotted eighth), `reverb.on|size|damping|mix`, `favourite`, `notes`. Tone
+    /// changes are saved at once and are not undo steps.
+    SetTone { path: String, value: serde_json::Value },
+    /// Tone: load a NAM capture (`.nam`) into the `amp` or `pedal` slot; "none" empties it.
+    /// A bare file name is looked for in the album's amps folder.
+    LoadCapture { slot: String, path: String },
+    /// Tone: load a cab impulse response (`.wav`) into slot `a` or `b`; "none" empties it.
+    /// Two IRs are blended by `cab.blend`, time-aligned and level-matched.
+    LoadCab { slot: String, path: String },
+    /// Tone: switch to a saved tone by name.
+    OpenTone { name: String },
+    /// Tone: start a new tone; `copy` starts it from the current one instead of defaults.
+    NewTone { name: String, #[serde(default)] copy: bool },
+    RenameTone { name: String },
+    /// Hear the guitar through the tone (`on`), at `db` (0 is unity).
+    SetMonitor { #[serde(default)] on: Option<bool>, #[serde(default)] db: Option<f32> },
+    /// The interface's level at 0 dBFS in dBu (the Scarlett's instrument input at minimum gain
+    /// is about +12). With it, calibrated captures hear the guitar as hard as the real amp
+    /// did. null clears it.
+    SetInterfaceLevel { dbu: Option<f32> },
+    /// Bounce the song to an audio file in the folder chosen in Mix mode. Anything not given
+    /// uses the saved bounce settings.
+    Bounce {
+        #[serde(default)]
+        range: Option<bounce::Range>,
+        #[serde(default)]
+        stems: Option<bool>,
+        #[serde(default)]
+        format: Option<bounce::Format>,
+        #[serde(default)]
+        rate: Option<u32>,
+        /// Peak level to normalise to (dBFS); a number above 0 leaves the level as mixed.
+        #[serde(default)]
+        normalize_db: Option<f32>,
+    },
 }
 
 impl Command {
     /// Transport and loop commands are not song edits: no undo entry.
     fn is_edit(&self) -> bool {
-        !matches!(self, Command::Locate { .. } | Command::Play | Command::Stop | Command::SetLoop { .. } | Command::LoopSection { .. } | Command::ClearLoop | Command::OpenSong { .. } | Command::ComparePart { .. }) && !self.is_setting()
+        !matches!(self, Command::Locate { .. } | Command::Play | Command::Stop | Command::Arm { .. } | Command::Record | Command::ListenTake { .. } | Command::SetLoop { .. } | Command::LoopSection { .. } | Command::ClearLoop | Command::OpenSong { .. } | Command::ComparePart { .. } | Command::Bounce { .. }) && !self.is_setting() && !self.is_tone()
+    }
+    /// Guitar tone and rig commands: they need no song and are saved to the tone, not undone.
+    pub fn is_tone(&self) -> bool {
+        matches!(self, Command::SetTone { .. } | Command::LoadCapture { .. } | Command::LoadCab { .. } | Command::OpenTone { .. } | Command::NewTone { .. } | Command::RenameTone { .. } | Command::SetMonitor { .. } | Command::SetInterfaceLevel { .. })
     }
     /// Practice settings: saved with the song but not undo steps.
     fn is_setting(&self) -> bool {
@@ -358,6 +438,9 @@ pub struct Engine {
     song: Option<Arc<Song>>,
     audio: HashMap<u32, Arc<Audio>>,
     history: Vec<Change>,
+    /// The last level change (track name, when, history length after it): a fader drag sends
+    /// many, and those close together on one track become one undo step.
+    last_gain: Option<(String, std::time::Instant, usize)>,
     /// Observations for the "STAR/FIRE noticed" card.
     pub notes: Vec<String>,
     activity: Option<an::Activity>,
@@ -368,27 +451,215 @@ pub struct Engine {
     autosave: bool,
     /// Practice mode is showing: the practice settings apply.
     practicing: bool,
+    /// The guitar tone and its gear.
+    pub tone: tone::ToneRig,
     /// Practice A/B: the part plays at its mix level for now.
     comparing: bool,
+    /// Recorded audio by (track, take id).
+    takes: HashMap<(u32, u32), Arc<Audio>>,
+    /// The track Record records onto.
+    armed: Option<u32>,
+    recorder: Option<record::Recorder>,
+    rec: Option<Recording>,
+    /// Record mode is showing: the count-in applies there too.
+    record_mode: bool,
+    audition: Option<Audition>,
+}
+
+/// A recording run in progress.
+#[derive(Debug, Clone, Copy)]
+struct Recording {
+    track: u32,
+    /// When the transport was first seen stopped (the tail is still coming in).
+    stopped_at: Option<std::time::Instant>,
+}
+
+/// Listen: one take alone, until it ends.
+#[derive(Debug, Clone, Copy)]
+struct Audition {
+    track: u32,
+    take: u32,
+    end_frame: u64,
+}
+
+/// What Record shows and the assistant reads.
+#[derive(Debug, Clone, Serialize)]
+pub struct RecordSummary {
+    pub armed: Option<String>,
+    pub recording: bool,
+    /// "Rhythm L take 2: bars 9–17, 16.0 s (plays)".
+    pub takes: Vec<String>,
 }
 
 impl Engine {
     pub fn new(album_dir: PathBuf) -> Engine {
         Engine {
-            album_dir,
+            album_dir: album_dir.clone(),
             song_dir: None,
             song: None,
             audio: HashMap::new(),
             history: Vec::new(),
+            last_gain: None,
             notes: Vec::new(),
             activity: None,
             loop_bars: None,
             render: Arc::new(ArcSwap::from_pointee(RenderState::default())),
             transport: Arc::new(Transport::default()),
             autosave: true,
+            tone: tone::ToneRig::new(album_dir.clone(), true),
             practicing: false,
             comparing: false,
+            takes: HashMap::new(),
+            armed: None,
+            recorder: None,
+            rec: None,
+            record_mode: false,
+            audition: None,
         }
+    }
+
+    /// Connects the recorder (its capture side goes to the audio thread).
+    pub fn attach_recorder(&mut self, r: record::Recorder) {
+        self.recorder = Some(r);
+    }
+    /// Record mode shown or left: the count-in applies there as in Practice.
+    pub fn set_record_mode(&mut self, on: bool) {
+        if self.record_mode != on {
+            self.record_mode = on;
+            self.publish();
+        }
+    }
+    pub fn armed(&self) -> Option<u32> {
+        self.armed
+    }
+    /// The track being recorded onto now (from Record until the tail is in).
+    pub fn recording(&self) -> Option<u32> {
+        self.rec.map(|r| r.track)
+    }
+    /// The number of the take being written right now.
+    pub fn live_take(&self) -> Option<u32> {
+        self.recorder.as_ref().and_then(|r| r.live_take())
+    }
+    pub fn take_audio(&self, track: u32, take: u32) -> Option<&Arc<Audio>> {
+        self.takes.get(&(track, take))
+    }
+    /// The take playing alone (Listen), as (track, take id).
+    pub fn auditioning(&self) -> Option<(u32, u32)> {
+        self.audition.map(|a| (a.track, a.take))
+    }
+
+    /// Call often (every UI frame): files finished takes into the song, ends a recording once its
+    /// tail is in and a Listen once its take is over. Returns messages for the status line.
+    pub fn poll(&mut self) -> Vec<String> {
+        let mut out = Vec::new();
+        let events = self.recorder.as_ref().map(|r| r.poll()).unwrap_or_default();
+        for e in events {
+            match e {
+                record::Event::Take(t) => match self.add_take(t) {
+                    Ok(m) => out.push(m),
+                    Err(e) => out.push(format!("Recording: {e}")),
+                },
+                record::Event::Error(e) => out.push(format!("Recording: {e}")),
+            }
+        }
+        if let Some(r) = &mut self.rec {
+            if self.transport.playing() {
+                r.stopped_at = None;
+            } else {
+                let t0 = *r.stopped_at.get_or_insert_with(std::time::Instant::now);
+                // A round trip plus the writer's poll: well under this.
+                if t0.elapsed() > std::time::Duration::from_millis(250) {
+                    self.transport.set_recording(false);
+                    if let Some(rc) = &self.recorder {
+                        rc.stop();
+                    }
+                    self.rec = None;
+                    self.publish();
+                }
+            }
+        }
+        if let Some(a) = self.audition
+            && (!self.transport.playing() || self.transport.position() >= a.end_frame)
+        {
+            self.transport.set_playing(false);
+            self.audition = None;
+            self.publish();
+        }
+        out
+    }
+
+    /// Files a finished take: added to its track and, unless it is a short last pass, played.
+    fn add_take(&mut self, d: record::TakeDone) -> Result<String, Error> {
+        let s = self.song.clone().ok_or(Error::NoSong)?;
+        let t = s.track(d.track).ok_or_else(|| Error::NoTrack(d.track.to_string()))?;
+        let sr = s.sample_rate as f64;
+        let id = t.takes.iter().map(|k| k.id).max().unwrap_or(0) + 1;
+        let take = Take {
+            id,
+            number: d.number,
+            group: d.group,
+            file: d.file,
+            di: Some(d.di),
+            start_s: d.start_frame as f64 / sr,
+            len_s: d.frames as f64 / sr,
+            tone: self.tone.rig.tone.clone().unwrap_or_default(),
+            peak_db: d.peak_db,
+        };
+        let longest = t.group(d.group).map(|k| k.len_s).fold(take.len_s, f64::max);
+        let pick = take.len_s >= longest * 0.9;
+        let (a, b) = (self.bar_of(take.start_s), self.bar_of(take.end_s()));
+        let mut label = format!("{}: take {} recorded (bars {a}–{b})", t.name, take.number);
+        if !pick {
+            label.push_str(", a short last pass: the full one before it still plays");
+        }
+        self.takes.insert((d.track, id), d.audio);
+        let before = s.clone();
+        let track = d.track;
+        self.edit(|song| {
+            let t = song.track_mut(track).unwrap();
+            if pick {
+                clip_edit::place(t.clips.get_or_insert_with(Vec::new), Clip::of_take(&take));
+            }
+            t.takes.push(take);
+            Ok(())
+        })?;
+        self.commit(Who::You, &label, before)?;
+        Ok(label)
+    }
+
+    /// Saves an edit made outside [`Engine::execute`] and gives it an undo entry.
+    fn commit(&mut self, who: Who, label: &str, before: Arc<Song>) -> Result<(), Error> {
+        if let (Some(s), Some(dir), true) = (&self.song, &self.song_dir, self.autosave) {
+            s.save(dir)?;
+        }
+        self.history.push(Change { who, label: label.to_string(), before });
+        self.publish();
+        Ok(())
+    }
+
+    /// A take on a track by its number.
+    fn take_by_number(&self, track: &str, number: u32) -> Result<(u32, Take), Error> {
+        let s = self.song.as_ref().ok_or(Error::NoSong)?;
+        let id = Self::find_track(s, track)?;
+        let t = s.track(id).unwrap();
+        let k = t.takes.iter().find(|k| k.number == number).ok_or_else(|| Error::Invalid(format!("{} has no take {number}", t.name)))?;
+        Ok((id, k.clone()))
+    }
+
+    /// Takes as the assistant and the Record cards see them.
+    pub fn record_summary(&self) -> RecordSummary {
+        let Some(s) = &self.song else { return RecordSummary { armed: None, recording: false, takes: Vec::new() } };
+        let takes = s
+            .tracks
+            .iter()
+            .flat_map(|t| {
+                t.takes.iter().map(move |k| {
+                    let plays = if t.picked(k.id) { " (plays)" } else { "" };
+                    format!("{} take {}: bars {}–{}, {:.1} s{plays}", t.name, k.number, fmt_bar(s.s_to_bar(k.start_s)), fmt_bar(s.s_to_bar(k.end_s())), k.len_s)
+                })
+            })
+            .collect();
+        RecordSummary { armed: self.armed.and_then(|id| s.track(id)).map(|t| t.name.clone()), recording: self.rec.is_some(), takes }
     }
 
     /// Practice mode shown or left: the count-in, part level and speed apply only while it is.
@@ -408,6 +679,7 @@ impl Engine {
     /// Stops edits from being written to disk (for test and diagnostic runs).
     pub fn set_autosave(&mut self, on: bool) {
         self.autosave = on;
+        self.tone.autosave = on;
     }
 
     pub fn album_dir(&self) -> &Path {
@@ -452,6 +724,9 @@ impl Engine {
 
     /// Runs one command. Edits are saved to disk and get an undo entry labelled for Recent changes.
     pub fn execute(&mut self, cmd: Command, who: Who) -> Result<String, Error> {
+        if cmd.is_tone() {
+            return self.apply_tone(&cmd);
+        }
         let before = self.song.clone();
         let label = self.apply(&cmd)?;
         if cmd.is_setting() || matches!(cmd, Command::ComparePart { .. }) {
@@ -470,7 +745,17 @@ impl Engine {
                     // Loading a song is not undoable (its audio changed too); edits are.
                     let loads_song = matches!(cmd, Command::ImportZip { .. } | Command::OpenSong { .. });
                     if let (Some(b), false) = (before, loads_song) {
-                        self.history.push(Change { who, label: label.clone(), before: b });
+                        let gain_of = match &cmd {
+                            Command::SetGain { track, .. } => Some(format!("gain:{}", track.to_lowercase())),
+                            Command::SetPan { track, .. } => Some(format!("pan:{}", track.to_lowercase())),
+                            _ => None,
+                        };
+                        let merge = matches!((&gain_of, &self.last_gain), (Some(g), Some((lg, at, n))) if g == lg && at.elapsed().as_secs_f32() < 1.5 && *n == self.history.len());
+                        match self.history.last_mut() {
+                            Some(last) if merge => last.label = label.clone(),
+                            _ => self.history.push(Change { who, label: label.clone(), before: b }),
+                        }
+                        self.last_gain = gain_of.map(|g| (g, std::time::Instant::now(), self.history.len()));
                     }
                 }
             }
@@ -569,6 +854,21 @@ impl Engine {
         clip_edit::at(t.clips(), at, s.beat_s()).map(|i| (id, i)).ok_or_else(|| Error::Invalid(format!("{} has no clip at bar {}", t.name, self.bar_of(at))))
     }
 
+    fn apply_tone(&mut self, cmd: &Command) -> Result<String, Error> {
+        let t = &mut self.tone;
+        match cmd {
+            Command::SetTone { path, value } => t.set(path, value),
+            Command::LoadCapture { slot, path } => t.load_capture(slot, path),
+            Command::LoadCab { slot, path } => t.load_cab(slot, path),
+            Command::OpenTone { name } => t.open(name),
+            Command::NewTone { name, copy } => t.new_tone(name, *copy),
+            Command::RenameTone { name } => t.rename(name),
+            Command::SetMonitor { on, db } => t.set_monitor(*on, *db),
+            Command::SetInterfaceLevel { dbu } => t.set_interface_level(*dbu),
+            _ => unreachable!("not a tone command"),
+        }
+    }
+
     fn apply(&mut self, cmd: &Command) -> Result<String, Error> {
         Ok(match cmd {
             Command::ImportZip { path } => {
@@ -618,6 +918,15 @@ impl Engine {
                 })?;
                 format!("{name} {db:+.1} dB")
             }
+            Command::SetPan { track, pan } => {
+                let (name, p) = self.edit(|s| {
+                    let id = Self::find_track(s, track)?;
+                    let t = s.track_mut(id).unwrap();
+                    t.pan = if pan.is_finite() { pan.clamp(-1.0, 1.0) } else { 0.0 };
+                    Ok((t.name.clone(), t.pan))
+                })?;
+                format!("{name} panned {}", starfire_model::pan_label(p))
+            }
             Command::SetMute { track, on } => {
                 let name = self.edit(|s| {
                     let id = Self::find_track(s, track)?;
@@ -661,6 +970,18 @@ impl Engine {
                     Ok(())
                 })?;
                 format!("Renamed “{from}” to “{to}”")
+            }
+            Command::RenameSong { name } => {
+                let name = name.trim().to_string();
+                if name.is_empty() {
+                    return Err(Error::Invalid("a song needs a name".into()));
+                }
+                let was = self.song.as_ref().ok_or(Error::NoSong)?.name.clone();
+                self.edit(|s| {
+                    s.name = name.clone();
+                    Ok(())
+                })?;
+                format!("Song “{was}” renamed “{name}”")
             }
             Command::SplitSection { at_bar, name, snap } => {
                 let name = name.trim().to_string();
@@ -849,6 +1170,21 @@ impl Engine {
                 self.transport.set_playing(false);
                 "Stop".into()
             }
+            Command::Bounce { range, stems, format, rate, normalize_db } => {
+                let mut o = bounce::Options::load(&self.album_dir);
+                if o.folder.is_none() {
+                    return Err(Error::Invalid("no bounce folder has been chosen yet: ask the user to pick one in Mix mode".into()));
+                }
+                o.range = range.unwrap_or(o.range);
+                o.stems = stems.unwrap_or(o.stems);
+                o.format = format.unwrap_or(o.format);
+                o.rate = rate.unwrap_or(o.rate);
+                if let Some(db) = normalize_db {
+                    o.normalize_db = (*db <= 0.0).then_some(*db);
+                }
+                let job = self.bounce_job(&o)?;
+                bounce::run(&job, &o, &std::sync::atomic::AtomicU32::new(0)).map_err(Error::Invalid)?.summary()
+            }
             Command::SetCountIn { bars, each_pass } => {
                 let bars = (*bars).min(4);
                 let each = self.edit(|s| {
@@ -905,6 +1241,7 @@ impl Engine {
                 let name = self.track_name(id);
                 if *on { format!("Hearing the {name} part (A/B)") } else { format!("{name} part dimmed again") }
             }
+            Command::SetTone { .. } | Command::LoadCapture { .. } | Command::LoadCab { .. } | Command::OpenTone { .. } | Command::NewTone { .. } | Command::RenameTone { .. } | Command::SetMonitor { .. } | Command::SetInterfaceLevel { .. } => unreachable!("tone commands go through apply_tone"),
             Command::SplitClip { track, bar } => {
                 let t = self.pos_s(bar)?;
                 let at = self.bar_of(t);
@@ -930,7 +1267,7 @@ impl Engine {
                 let (id, i) = self.clip_at(track, at_bar)?;
                 let start = start_bar.as_ref().map(|p| self.pos_s(p)).transpose()?;
                 let end = end_bar.as_ref().map(|p| self.pos_s(p)).transpose()?;
-                let file_len = self.file_len(id);
+                let file_len = self.song.as_ref().and_then(|s| s.track(id)).and_then(|t| t.clips().get(i)?.take.and_then(|k| t.take(k))).map(|k| k.len_s).unwrap_or_else(|| self.file_len(id));
                 let (a, b) = self.edit(|song| {
                     let clips = song.track_mut(id).unwrap().clips.get_or_insert_with(Vec::new);
                     Ok(clip_edit::trim(clips, i, start, end, file_len))
@@ -995,9 +1332,166 @@ impl Engine {
                 })?;
                 format!("{}: clip deleted", self.track_name(id))
             }
+            Command::AddTrack { name, kind } => {
+                let name = name.trim();
+                if name.is_empty() {
+                    return Err(Error::Invalid("give the track a name".into()));
+                }
+                let s = self.song.as_ref().ok_or(Error::NoSong)?;
+                if s.tracks.iter().any(|t| t.name.eq_ignore_ascii_case(name)) {
+                    return Err(Error::Invalid(format!("there is already a track called {name}")));
+                }
+                let role = match kind.as_deref().map(|k| k.trim().to_lowercase()).as_deref() {
+                    None | Some("") | Some("guitar") => Role::Guitar,
+                    Some("bass") => Role::Bass,
+                    Some("vocal") | Some("vocals") | Some("voice") => Role::LeadVocal,
+                    Some(k) => return Err(Error::Invalid(format!("kind is guitar, bass or vocal, not {k}"))),
+                };
+                let id = s.tracks.iter().map(|t| t.id).max().map_or(0, |m| m + 1);
+                let track = Track { id, name: name.to_string(), role, source: Source::Recorded, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(Vec::new()), takes: Vec::new() };
+                self.edit(|song| {
+                    song.tracks.push(track);
+                    Ok(())
+                })?;
+                self.armed = Some(id);
+                format!("Added {name} ({}), armed", match role {
+                    Role::Bass => "bass",
+                    Role::LeadVocal => "vocal",
+                    _ => "guitar",
+                })
+            }
+            Command::RenameTrack { track, name } => {
+                let name = name.trim();
+                let s = self.song.as_ref().ok_or(Error::NoSong)?;
+                let id = Self::find_track(s, track)?;
+                if name.is_empty() {
+                    return Err(Error::Invalid("give the track a name".into()));
+                }
+                if s.tracks.iter().any(|t| t.id != id && t.name.eq_ignore_ascii_case(name)) {
+                    return Err(Error::Invalid(format!("there is already a track called {name}")));
+                }
+                let old = self.track_name(id);
+                self.edit(|song| {
+                    song.track_mut(id).unwrap().name = name.to_string();
+                    Ok(())
+                })?;
+                format!("Renamed {old} to {name}")
+            }
+            Command::DeleteTrack { track } => {
+                let s = self.song.as_ref().ok_or(Error::NoSong)?;
+                let id = Self::find_track(s, track)?;
+                if self.rec.is_some_and(|r| r.track == id) {
+                    return Err(Error::Invalid("stop recording first".into()));
+                }
+                let old = self.track_name(id);
+                self.edit(|song| {
+                    song.tracks.retain(|t| t.id != id);
+                    if song.practice.part == Some(id) {
+                        song.practice.part = None;
+                    }
+                    Ok(())
+                })?;
+                if self.armed == Some(id) {
+                    self.armed = None;
+                }
+                format!("Deleted {old}")
+            }
+            Command::MergeTracks { tracks, name, keep_originals } => self.merge_tracks(tracks, name, *keep_originals)?,
+            Command::Arm { track } => match track.as_deref().map(str::trim).filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("none")) {
+                None => {
+                    if self.rec.is_some() {
+                        return Err(Error::Invalid("stop recording first".into()));
+                    }
+                    self.armed = None;
+                    "Nothing armed".into()
+                }
+                Some(name) => {
+                    let s = self.song.as_ref().ok_or(Error::NoSong)?;
+                    let id = Self::find_track(s, name)?;
+                    if self.rec.is_some_and(|r| r.track != id) {
+                        return Err(Error::Invalid("stop recording first".into()));
+                    }
+                    self.armed = Some(id);
+                    format!("{} armed", self.track_name(id))
+                }
+            },
+            Command::Record => {
+                if self.rec.is_some() {
+                    self.transport.set_playing(false);
+                    return Ok("Recording stopped".into());
+                }
+                let s = self.song.clone().ok_or(Error::NoSong)?;
+                let dir = self.song_dir.clone().ok_or(Error::NoSong)?;
+                let id = self.armed.ok_or_else(|| Error::Invalid("arm a track first (R on its column), or add one with + Track".into()))?;
+                let rc = self.recorder.as_ref().ok_or_else(|| Error::Invalid("no guitar input: recording needs the interface's input 1".into()))?;
+                let t = s.track(id).ok_or_else(|| Error::NoTrack(id.to_string()))?;
+                let group = t.takes.iter().map(|k| k.group).max().unwrap_or(0) + 1;
+                let next_number = t.takes.iter().map(|k| k.number).max().unwrap_or(0) + 1;
+                let folder: String = t.name.chars().map(|c| if c == '/' || c == '\\' || c.is_control() { '-' } else { c }).collect();
+                rc.start(record::Session { track: id, song_dir: dir, rel_dir: PathBuf::from(starfire_model::AUDIO_DIR).join(folder.trim()), next_number, group, sample_rate: s.sample_rate });
+                self.audition = None;
+                if let Some((a, _)) = self.loop_bars
+                    && !self.transport.playing()
+                {
+                    self.transport.locate((s.bar_to_s(a).max(0.0) * s.sample_rate as f64) as u64);
+                }
+                self.transport.set_recording(true);
+                self.rec = Some(Recording { track: id, stopped_at: None });
+                self.transport.set_playing(true);
+                self.publish();
+                let how = if self.loop_bars.is_some() { "every loop pass is a take" } else { "Space stops" };
+                format!("Recording {} take {next_number}: {how}", t.name)
+            }
+            Command::PickTake { track, take } => {
+                let (id, k) = self.take_by_number(track, *take)?;
+                self.edit(|song| {
+                    clip_edit::place(song.track_mut(id).unwrap().clips.get_or_insert_with(Vec::new), Clip::of_take(&k));
+                    Ok(())
+                })?;
+                format!("{}: take {} plays (bars {}–{})", self.track_name(id), k.number, self.bar_of(k.start_s), self.bar_of(k.end_s()))
+            }
+            Command::DeleteTake { track, take } => {
+                let (id, k) = self.take_by_number(track, *take)?;
+                let mut instead = None;
+                self.edit(|song| {
+                    let t = song.track_mut(id).unwrap();
+                    let was_playing = t.picked(k.id);
+                    t.takes.retain(|x| x.id != k.id);
+                    let clips = t.clips.get_or_insert_with(Vec::new);
+                    clips.retain(|c| c.take != Some(k.id));
+                    if was_playing && let Some(n) = t.takes.iter().rev().find(|x| x.group == k.group).cloned() {
+                        clip_edit::place(t.clips.get_or_insert_with(Vec::new), Clip::of_take(&n));
+                        instead = Some(n.number);
+                    }
+                    Ok(())
+                })?;
+                if self.audition.is_some_and(|a| a.track == id && a.take == k.id) {
+                    self.audition = None;
+                    self.transport.set_playing(false);
+                }
+                let then = instead.map(|n| format!("; take {n} plays")).unwrap_or_default();
+                format!("{}: take {} deleted{then}", self.track_name(id), k.number)
+            }
+            Command::ListenTake { track, take } => {
+                if self.rec.is_some() {
+                    return Err(Error::Invalid("stop recording first".into()));
+                }
+                let (id, k) = self.take_by_number(track, *take)?;
+                let sr = self.song.as_ref().map(|s| s.sample_rate as f64).unwrap_or(48_000.0);
+                let start = (k.start_s * sr) as u64;
+                self.audition = Some(Audition { track: id, take: k.id, end_frame: (k.end_s() * sr) as u64 });
+                self.transport.set_playing(false);
+                self.transport.locate(start);
+                self.publish();
+                self.transport.set_playing(true);
+                format!("Listening to {} take {}", self.track_name(id), k.number)
+            }
             Command::RestoreTrack { track } => {
                 let s = self.song.as_ref().ok_or(Error::NoSong)?;
-                let ids = Self::find_tracks(s, track)?;
+                let ids: Vec<u32> = Self::find_tracks(s, track)?.into_iter().filter(|id| self.audio.contains_key(id)).collect();
+                if ids.is_empty() {
+                    return Err(Error::Invalid("a recorded track has no file to restore; pick a take instead".into()));
+                }
                 let who = Self::who_label(s, &ids);
                 let lens: Vec<f64> = ids.iter().map(|id| self.file_len(*id)).collect();
                 self.edit(|song| {
@@ -1049,10 +1543,15 @@ impl Engine {
 
     fn open_loaded(&mut self, dir: PathBuf, song: Song) -> Result<(), Error> {
         let tracks = project::load_tracks(&dir, &song)?;
+        self.takes = project::load_takes(&dir, &song).into_iter().collect();
+        self.armed = None;
+        self.audition = None;
         let mut song = song;
         // Songs from before clips: each track plays its whole file from the top.
         for t in &mut song.tracks {
-            if t.clips.is_none() {
+            if t.clips.is_none() && t.file.as_os_str().is_empty() {
+                t.clips = Some(Vec::new());
+            } else if t.clips.is_none() {
                 let len = tracks.iter().find(|(id, _)| *id == t.id).map(|(_, a)| a.seconds()).unwrap_or(song.length_s);
                 t.clips = Some(vec![Clip::whole(len)]);
             }
@@ -1169,29 +1668,201 @@ impl Engine {
         self.activity = Some(an::Activity::from_levels(roles, &levels));
     }
 
+    /// The song's tracks as the audio thread plays them: one render track per source (the file,
+    /// and each take that has clips), with mute, solo, level and pan applied. `silent` is a track
+    /// that plays nothing (the one being recorded: you hear yourself live).
+    fn mix_tracks(&self, s: &Song, silent: Option<u32>) -> Vec<RenderTrack> {
+        let any_solo = s.tracks.iter().any(|t| t.solo);
+        let sr_f = s.sample_rate as f64;
+        let mut tracks = Vec::new();
+        for (owner, t) in s.tracks.iter().enumerate() {
+            let audible = !t.mute && (!any_solo || t.solo) && silent != Some(t.id);
+            let gain = if audible { db_to_gain(t.gain_db) } else { 0.0 };
+            let mut sources: Vec<Option<u32>> = Vec::new();
+            for c in t.clips() {
+                if !sources.contains(&c.take) {
+                    sources.push(c.take);
+                }
+            }
+            for src in sources {
+                let audio = match src {
+                    None => self.audio.get(&t.id),
+                    Some(k) => self.takes.get(&(t.id, k)),
+                };
+                let Some(audio) = audio else { continue };
+                let mine: Vec<Clip> = t.clips().iter().filter(|c| c.take == src).cloned().collect();
+                let clips = render_clips(&mine, audio.frames() as u64, sr_f);
+                tracks.push(RenderTrack { pan: render::pan_gains(t.pan, audio.channels.len() == 1), audio: audio.clone(), gain, clips, owner });
+            }
+        }
+        tracks
+    }
+
+    /// [`Command::MergeTracks`]: bounces the tracks to `audio/<name>.wav` (32-bit float, no
+    /// limiter, no master) and puts a track playing it where the first of them was.
+    fn merge_tracks(&mut self, names: &[String], name: &str, keep: bool) -> Result<String, Error> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(Error::Invalid("give the merged track a name".into()));
+        }
+        if self.rec.is_some() {
+            return Err(Error::Invalid("stop recording first".into()));
+        }
+        let s = self.song.clone().ok_or(Error::NoSong)?;
+        let dir = self.song_dir.clone().ok_or(Error::NoSong)?;
+        let mut ids: Vec<u32> = Vec::new();
+        for n in names {
+            let id = Self::find_track(&s, n)?;
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        if ids.len() < 2 {
+            return Err(Error::Invalid("name at least two different tracks to merge".into()));
+        }
+        let taken = |n: &str| s.tracks.iter().any(|t| t.name.eq_ignore_ascii_case(n) && (keep || !ids.contains(&t.id)));
+        if taken(name) {
+            return Err(Error::Invalid(format!("there is already a track called {name}")));
+        }
+        // Every merged track heard at its own level and pan, whatever mute and solo say.
+        let mut heard = (*s).clone();
+        for t in &mut heard.tracks {
+            t.mute = !ids.contains(&t.id);
+            t.solo = false;
+        }
+        let sr = s.sample_rate as f64;
+        let length = (s.length_s * sr) as u64;
+        let state = RenderState { sample_rate: s.sample_rate, length_frames: length, master_gain: 1.0, tracks: self.mix_tracks(&heard, None).into_iter().filter(|t| t.gain > 0.0).collect(), click: None, part: None, speed: 1.0, count_in: None };
+        if state.tracks.is_empty() {
+            return Err(Error::Invalid("those tracks have no audio to merge".into()));
+        }
+        let (l, r, _) = render::render_offline(&state, 0, length, false, &mut |_| {});
+        let audio = Arc::new(project::Audio { sample_rate: s.sample_rate, channels: vec![l, r] });
+        let safe: String = name.chars().map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' || c == '_' { c } else { '_' }).collect();
+        let rel = (1..)
+            .map(|n: u32| PathBuf::from("audio").join(if n == 1 { format!("{safe} (merged).wav") } else { format!("{safe} (merged {n}).wav") }))
+            .find(|p| !dir.join(p).exists())
+            .unwrap_or_default();
+        std::fs::create_dir_all(dir.join("audio")).map_err(|e| Error::Invalid(format!("{}: {e}", dir.display())))?;
+        project::write_wav(&dir.join(&rel), &audio)?;
+
+        let first = s.tracks.iter().position(|t| ids.contains(&t.id)).unwrap_or(s.tracks.len());
+        let roles: Vec<Role> = s.tracks.iter().filter(|t| ids.contains(&t.id)).map(|t| t.role).collect();
+        // The new track takes the first one's place, so it keeps its role (and colour).
+        let role = roles[0];
+        let id = s.tracks.iter().map(|t| t.id).max().map_or(0, |m| m + 1);
+        let track = Track { id, name: name.to_string(), role, source: Source::Stem, file: rel.clone(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::whole(audio.seconds())]), takes: Vec::new() };
+        self.audio.insert(id, audio);
+        let merged: Vec<String> = s.tracks.iter().filter(|t| ids.contains(&t.id)).map(|t| t.name.clone()).collect();
+        self.edit(|song| {
+            if keep {
+                for t in song.tracks.iter_mut().filter(|t| ids.contains(&t.id)) {
+                    t.mute = true;
+                }
+            } else {
+                song.tracks.retain(|t| !ids.contains(&t.id));
+                if song.practice.part.is_some_and(|p| ids.contains(&p)) {
+                    song.practice.part = Some(id);
+                }
+            }
+            song.tracks.insert(first.min(song.tracks.len()), track);
+            Ok(())
+        })?;
+        if self.armed.is_some_and(|a| ids.contains(&a)) && !keep {
+            self.armed = None;
+        }
+        Ok(format!("Merged {} into {name}{}", merged.join(" + "), if keep { " (originals muted)" } else { "" }))
+    }
+
+    /// What a bounce renders: the song as it sounds now (mute, solo, levels, pan; never the
+    /// click, practice changes, a take being auditioned or a recording in progress), over the
+    /// whole song or the loop, as one mix or one part per audible track. Cheap: the audio is
+    /// shared, not copied, so the render itself can run on a worker without the engine.
+    pub fn bounce_job(&self, o: &bounce::Options) -> Result<bounce::Job, Error> {
+        self.bounce_job_for(o, None)
+    }
+
+    /// [`Engine::bounce_job`] for one track on its own (heard even if it is muted), named
+    /// "Song - Track".
+    pub fn bounce_track_job(&self, o: &bounce::Options, track: u32) -> Result<bounce::Job, Error> {
+        self.bounce_job_for(o, Some(track))
+    }
+
+    fn bounce_job_for(&self, o: &bounce::Options, only: Option<u32>) -> Result<bounce::Job, Error> {
+        let mut s = self.song.clone().ok_or(Error::NoSong)?;
+        if let Some(id) = only {
+            let m = Arc::make_mut(&mut s);
+            if m.track(id).is_none() {
+                return Err(Error::NoTrack(id.to_string()));
+            }
+            for t in &mut m.tracks {
+                t.mute = t.id != id;
+                t.solo = false;
+            }
+        }
+        let s = &s;
+        let sr = s.sample_rate as f64;
+        let length = (s.length_s * sr) as u64;
+        let (start, end, range) = match o.range {
+            bounce::Range::Song => (0, length, None),
+            bounce::Range::Loop => {
+                let (a, b) = self.loop_bars.ok_or_else(|| Error::Invalid("there is no loop to bounce: set one first, or bounce the whole song".into()))?;
+                let f = |bar: f64| (s.bar_to_s(bar).max(0.0) * sr) as u64;
+                (f(a), f(b).min(length), Some(format!("bars {}–{}", fmt_bar((a * 100.0).round() / 100.0), fmt_bar((b * 100.0).round() / 100.0))))
+            }
+        };
+        if end <= start {
+            return Err(Error::Invalid("nothing to bounce: the range is empty".into()));
+        }
+        let tracks = self.mix_tracks(s, None);
+        let state = |tracks: Vec<RenderTrack>| RenderState { sample_rate: s.sample_rate, length_frames: length, master_gain: db_to_gain(s.master_db), tracks, click: None, part: None, speed: 1.0, count_in: None };
+        let stems = o.stems && only.is_none();
+        let parts = if stems {
+            s.tracks
+                .iter()
+                .enumerate()
+                .filter_map(|(owner, t)| {
+                    let mine: Vec<RenderTrack> = tracks.iter().filter(|r| r.owner == owner && r.gain > 0.0 && !r.clips.is_empty()).cloned().collect();
+                    (!mine.is_empty()).then(|| (t.name.clone(), state(mine)))
+                })
+                .collect::<Vec<_>>()
+        } else {
+            vec![(s.name.clone(), state(tracks))]
+        };
+        if parts.is_empty() || parts.iter().all(|(_, p)| p.tracks.iter().all(|t| t.gain == 0.0)) {
+            return Err(Error::Invalid("nothing to bounce: every track is muted".into()));
+        }
+        let title = match only.and_then(|id| s.track(id)) {
+            Some(t) => format!("{} - {}", s.name, t.name),
+            None => s.name.clone(),
+        };
+        Ok(bounce::Job { title, album: s.album.clone(), sample_rate: s.sample_rate, start, end, range, stems, parts })
+    }
+
     /// Builds the audio thread's view of the song.
     fn publish(&mut self) {
+        if let Some(bpm) = self.song.as_ref().map(|s| s.bpm) {
+            self.tone.set_bpm(bpm);
+        }
         let Some(s) = &self.song else {
             self.render.store(Arc::new(RenderState::default()));
             return;
         };
-        let any_solo = s.tracks.iter().any(|t| t.solo);
-        let mut part = None;
-        let tracks: Vec<RenderTrack> = s
-            .tracks
-            .iter()
-            .filter(|t| self.audio.contains_key(&t.id))
-            .enumerate()
-            .map(|(i, t)| {
-                let audio = self.audio[&t.id].clone();
-                let audible = !t.mute && (!any_solo || t.solo);
-                let clips = render_clips(t.clips(), audio.frames() as u64, s.sample_rate as f64);
-                if s.practice.part == Some(t.id) {
-                    part = Some(i);
-                }
-                RenderTrack { audio, gain: if audible { db_to_gain(t.gain_db) } else { 0.0 }, clips }
-            })
-            .collect();
+        let part = s.tracks.iter().position(|t| s.practice.part == Some(t.id));
+        let sr_f = s.sample_rate as f64;
+        let mut tracks: Vec<RenderTrack> = Vec::new();
+        if let Some(a) = self.audition {
+            // Listen: that take alone.
+            if let (Some(t), Some(audio)) = (s.track(a.track), self.takes.get(&(a.track, a.take)))
+                && let Some(k) = t.take(a.take)
+            {
+                let owner = s.tracks.iter().position(|x| x.id == t.id).unwrap_or(0);
+                let clips = render_clips(&[Clip::of_take(k)], audio.frames() as u64, sr_f);
+                tracks.push(RenderTrack { pan: render::pan_gains(t.pan, audio.channels.len() == 1), audio: audio.clone(), gain: db_to_gain(t.gain_db), clips, owner });
+            }
+        } else {
+            tracks = self.mix_tracks(s, self.rec.map(|r| r.track));
+        }
         let sr = s.sample_rate as f64;
         let grid = render::ClickParams { bar1_frame: s.bar1_offset_s * sr, beat_frames: s.beat_s() * sr, beats_per_bar: s.beats_per_bar, gain: db_to_gain(s.click.gain_db) };
         let p = &s.practice;
@@ -1205,7 +1876,7 @@ impl Engine {
             click: s.click.enabled.then_some(grid),
             part: part.filter(|_| on).map(|i| (i, part_gain)),
             speed: if on { p.speed } else { 1.0 },
-            count_in: (on && p.count_in_bars > 0).then(|| render::CountIn { frames: p.count_in_bars as f64 * s.bar_s() * sr, each_pass: p.count_in_each_pass, grid }),
+            count_in: ((on || self.record_mode) && self.audition.is_none() && p.count_in_bars > 0).then(|| render::CountIn { frames: p.count_in_bars as f64 * s.bar_s() * sr, each_pass: p.count_in_each_pass, grid }),
         }));
     }
 
@@ -1318,7 +1989,7 @@ const DECLICK_FRAMES: u64 = 96;
 /// and not at the very start or end of the file).
 fn render_clips(clips: &[Clip], file_frames: u64, sr: f64) -> Vec<render::RenderClip> {
     let fr = |s: f64| (s * sr).round().max(0.0) as u64;
-    let touches = |a: &Clip, b: &Clip| !a.mute && !b.mute && (a.end_s() - b.start_s).abs() < 1e-6 && (a.src_s + a.len_s - b.src_s).abs() < 1e-6 && (a.gain_db - b.gain_db).abs() < 1e-3;
+    let touches = |a: &Clip, b: &Clip| !a.mute && !b.mute && a.take == b.take && (a.end_s() - b.start_s).abs() < 1e-6 && (a.src_s + a.len_s - b.src_s).abs() < 1e-6 && (a.gain_db - b.gain_db).abs() < 1e-3;
     clips
         .iter()
         .enumerate()
@@ -1383,6 +2054,152 @@ pub fn db_to_gain(db: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn take_done(track: u32, number: u32, group: u32, start_s: f64, len_s: f64) -> record::TakeDone {
+        let frames = (len_s * 48_000.0) as u64;
+        record::TakeDone {
+            track,
+            number,
+            group,
+            file: format!("audio/Gtr/take-{number}.wav").into(),
+            di: format!("audio/Gtr/take-{number}-di.wav").into(),
+            start_frame: (start_s * 48_000.0) as u64,
+            frames,
+            peak_db: -6.0,
+            audio: Arc::new(Audio { sample_rate: 48_000, channels: vec![vec![0.1; frames as usize]; 2] }),
+        }
+    }
+
+    fn empty_song() -> Song {
+        Song {
+            name: "T".into(),
+            album: "A".into(),
+            sample_rate: 48_000,
+            length_s: 60.0,
+            bpm: 120.0,
+            beats_per_bar: 4,
+            bar1_offset_s: 0.0,
+            sync_mode: SyncMode::FixedTempo,
+            sync: None,
+            tracks: vec![],
+            sections: vec![],
+            imported_from: None,
+            click: Default::default(),
+            notes: vec![],
+            master_db: -6.0,
+            practice: Default::default(),
+        }
+    }
+
+    #[test]
+    fn a_fader_drag_is_one_undo_step() {
+        let mut e = Engine::new(std::env::temp_dir().join("starfire-no-album"));
+        e.set_autosave(false);
+        e.song = Some(Arc::new(empty_song()));
+        e.song_dir = Some(std::env::temp_dir());
+        e.execute(Command::AddTrack { name: "Gtr".into(), kind: None }, Who::You).unwrap();
+        e.execute(Command::AddTrack { name: "Bass".into(), kind: None }, Who::You).unwrap();
+        let n = e.history().len();
+        for db in [-1.0, -2.5, -4.0] {
+            e.execute(Command::SetGain { track: "Gtr".into(), db }, Who::You).unwrap();
+        }
+        assert_eq!(e.history().len(), n + 1, "one drag, one step");
+        assert_eq!(e.history().last().unwrap().label, "Gtr -4.0 dB");
+        e.execute(Command::SetGain { track: "Bass".into(), db: -3.0 }, Who::You).unwrap();
+        assert_eq!(e.history().len(), n + 2, "another track is its own step");
+        e.undo();
+        e.undo();
+        assert_eq!(e.song().unwrap().tracks.iter().map(|t| t.gain_db).collect::<Vec<_>>(), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn merging_tracks_bounces_them_into_one_and_undoes() {
+        let dir = std::env::temp_dir().join(format!("starfire-merge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut e = Engine::new(dir.clone());
+        e.set_autosave(false);
+        let mut song = empty_song();
+        song.length_s = 1.0;
+        let stem = |id: u32, name: &str, pan: f32, mute: bool| Track { id, name: name.into(), role: Role::Guitar, source: Source::Stem, file: PathBuf::new(), gain_db: -6.0, pan, mute, solo: false, clips: Some(vec![Clip::whole(1.0)]), takes: vec![] };
+        song.tracks = vec![stem(0, "Drums", 0.0, false), stem(1, "Gtr L", -1.0, false), stem(2, "Gtr R", 1.0, true)];
+        song.tracks[0].role = Role::Drums;
+        e.song = Some(Arc::new(song));
+        e.song_dir = Some(dir.clone());
+        for id in 0..3 {
+            e.audio.insert(id, Arc::new(project::Audio { sample_rate: 48_000, channels: vec![vec![0.5; 48_000]] }));
+        }
+        let label = e.execute(Command::MergeTracks { tracks: vec!["gtr l".into(), "Gtr R".into()], name: "Guitars".into(), keep_originals: false }, Who::Ai).unwrap();
+        assert_eq!(label, "Merged Gtr L + Gtr R into Guitars");
+        let s = e.song().unwrap().clone();
+        assert_eq!(s.tracks.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Drums", "Guitars"]);
+        let g = &s.tracks[1];
+        assert_eq!((g.role, g.gain_db, g.mute), (Role::Guitar, 0.0, false));
+        let a = project::read_wav(&dir.join(&g.file)).unwrap();
+        // Hard left and hard right at −6 dB, heard although Gtr R was muted.
+        let half = 0.5 * 10f32.powf(-6.0 / 20.0) * std::f32::consts::SQRT_2;
+        assert!((a.channels[0][100] - half).abs() < 1e-3 && (a.channels[1][100] - half).abs() < 1e-3, "{} {}", a.channels[0][100], a.channels[1][100]);
+        e.undo();
+        assert_eq!(e.song().unwrap().tracks.len(), 3, "undo brings the originals back");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn takes_play_where_they_were_recorded_and_can_be_picked_deleted_and_undone() {
+        let mut e = Engine::new(std::env::temp_dir().join("starfire-no-album"));
+        e.set_autosave(false);
+        e.song = Some(Arc::new(Song {
+            name: "T".into(),
+            album: "A".into(),
+            sample_rate: 48_000,
+            length_s: 60.0,
+            bpm: 120.0,
+            beats_per_bar: 4,
+            bar1_offset_s: 0.0,
+            sync_mode: SyncMode::FixedTempo,
+            sync: None,
+            tracks: vec![],
+            sections: vec![],
+            imported_from: None,
+            click: Default::default(),
+            notes: vec![],
+            master_db: -6.0,
+            practice: Default::default(),
+        }));
+        e.song_dir = Some(std::env::temp_dir());
+        e.execute(Command::AddTrack { name: "Gtr".into(), kind: None }, Who::You).unwrap();
+        let id = e.armed().unwrap();
+        // Three passes over bars 5–9 (8 s at 120 BPM from 8 s); the last is cut short.
+        e.add_take(take_done(id, 1, 1, 8.0, 8.0)).unwrap();
+        e.add_take(take_done(id, 2, 1, 8.0, 8.0)).unwrap();
+        let m = e.add_take(take_done(id, 3, 1, 8.0, 2.0)).unwrap();
+        assert!(m.contains("short"), "{m}");
+        let t = e.song().unwrap().track(id).unwrap().clone();
+        assert_eq!(t.takes.len(), 3);
+        assert_eq!(t.clips().len(), 1);
+        assert_eq!(t.take_at(9.0), Some(2), "the last full pass plays");
+        // It reaches the audio thread from the take's audio.
+        assert_eq!(e.render.load().tracks.len(), 1);
+        assert_eq!(e.render.load().tracks[0].clips[0].start, 8 * 48_000);
+
+        e.execute(Command::PickTake { track: "Gtr".into(), take: 1 }, Who::You).unwrap();
+        assert_eq!(e.song().unwrap().track(id).unwrap().take_at(9.0), Some(1));
+        let m = e.execute(Command::DeleteTake { track: "Gtr".into(), take: 1 }, Who::You).unwrap();
+        assert!(m.contains("take 3 plays"), "{m}");
+        let t = e.song().unwrap().track(id).unwrap();
+        assert_eq!(t.takes.len(), 2);
+        assert_eq!(t.take_at(8.5), Some(3));
+        assert_eq!(t.take_at(11.0), None, "take 3 is short: the rest of the loop is empty");
+        e.undo();
+        assert_eq!(e.song().unwrap().track(id).unwrap().take_at(9.0), Some(1), "undo brings take 1 back");
+
+        // A second run elsewhere leaves the first one alone.
+        e.add_take(take_done(id, 4, 2, 20.0, 4.0)).unwrap();
+        let t = e.song().unwrap().track(id).unwrap();
+        assert_eq!((t.take_at(9.0), t.take_at(21.0)), (Some(1), Some(4)));
+        assert_eq!(e.render.load().tracks.len(), 2, "one render track per take that plays");
+        assert!(e.execute(Command::AddTrack { name: "gtr".into(), kind: None }, Who::You).is_err(), "names are unique");
+    }
 
     #[test]
     fn a_split_plays_seamlessly_but_a_cut_gets_a_declick() {

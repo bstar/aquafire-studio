@@ -12,7 +12,9 @@
 pub mod diag;
 
 use arc_swap::ArcSwap;
-use starfire_engine::render::{RenderState, Transport, render_block};
+use starfire_devices::ToneProcessor;
+use starfire_engine::record::Capture;
+use starfire_engine::render::{RenderState, Transport, render_block_at, safety};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
@@ -196,7 +198,36 @@ impl jack::ProcessHandler for Process {
         let state = self.render.load();
         let l = self.out_l.as_mut_slice(ps);
         let r = self.out_r.as_mut_slice(ps);
-        render_block(&state, &self.transport, l, r);
+        let recording = self.capture.is_some() && self.guitar.is_some() && self.transport.recording() && l.len() <= self.positions.len();
+        let n_out = l.len();
+        render_block_at(&state, &self.transport, l, r, if recording { Some(&mut self.positions[..n_out]) } else { None });
+        if !recording && let Some(c) = self.capture.as_mut() {
+            c.idle();
+        }
+        if let (Some(tone), Some(port)) = (self.tone.as_mut(), self.guitar.as_ref()) {
+            // Flush denormals: a gate tail or a decaying reverb would otherwise crawl.
+            #[cfg(target_arch = "x86_64")]
+            #[allow(deprecated)]
+            // SAFETY: only sets the flush-to-zero and denormals-are-zero bits of this thread's MXCSR.
+            unsafe {
+                use std::arch::x86_64::{_mm_getcsr, _mm_setcsr};
+                _mm_setcsr(_mm_getcsr() | 0x8040);
+            }
+            let input = port.as_slice(ps);
+            let n = input.len().min(self.tone_l.len());
+            let (tl, tr) = (&mut self.tone_l[..n], &mut self.tone_r[..n]);
+            tone.process(&input[..n], tl, tr);
+            if recording && let Some(c) = self.capture.as_mut() {
+                let lat = Latency::for_buffer(n as u32).round_trip_frames as usize;
+                c.push_block(&self.positions[..n], &input[..n], tl, tr, lat);
+            }
+            // The guitar is heard at the listening volume, after the mix's own limiter.
+            let vol = self.transport.volume_gain();
+            for i in 0..n {
+                l[i] = safety(l[i] + tl[i] * vol);
+                r[i] = safety(r[i] + tr[i] * vol);
+            }
+        }
         let ns = started.elapsed().as_nanos() as u64;
         let sh = &self.shared;
         sh.cycles.fetch_add(1, Ordering::Relaxed);
@@ -219,6 +250,13 @@ impl jack::ProcessHandler for Process {
 struct Process {
     out_l: jack::Port<jack::AudioOut>,
     out_r: jack::Port<jack::AudioOut>,
+    guitar: Option<jack::Port<jack::AudioIn>>,
+    tone: Option<ToneProcessor>,
+    tone_l: Vec<f32>,
+    tone_r: Vec<f32>,
+    /// Recording: the song frame each output sample played, and where the input goes.
+    positions: Vec<u64>,
+    capture: Option<Capture>,
     render: Arc<ArcSwap<RenderState>>,
     transport: Arc<Transport>,
     shared: Arc<Shared>,
@@ -231,24 +269,36 @@ pub struct Audio {
     device: String,
     sample_rate: u32,
     error: Option<String>,
+    /// The capture port the guitar input is connected to, if any.
+    guitar_port: Option<String>,
+}
+
+/// The guitar side of [`Audio::start`]: the tone chain and which capture port to listen to (a
+/// regex over JACK port names).
+pub struct Guitar {
+    pub tone: ToneProcessor,
+    pub port: String,
+    /// Where recordings go (see [`starfire_engine::record`]).
+    pub capture: Option<Capture>,
 }
 
 impl Audio {
     /// Starts the JACK client and connects it to the interface (Scarlett Pro Audio outputs when
     /// present, otherwise the first physical playback ports). Never fails: without audio the app
     /// still runs and the status says why.
-    pub fn start(render: Arc<ArcSwap<RenderState>>, transport: Arc<Transport>, frames: u32) -> Audio {
+    pub fn start(render: Arc<ArcSwap<RenderState>>, transport: Arc<Transport>, frames: u32, guitar: Option<Guitar>) -> Audio {
         let shared = Arc::new(Shared { xruns: AtomicUsize::new(0), buffer: AtomicU32::new(0), max_ns: AtomicU64::new(0), late: AtomicUsize::new(0), cycles: AtomicU64::new(0), rate: AtomicU32::new(48_000) });
-        match Self::try_start(render, transport, frames, shared.clone()) {
-            Ok((client, device, rate)) => Audio { client: Some(client), shared, device, sample_rate: rate, error: None },
+        match Self::try_start(render, transport, frames, shared.clone(), guitar) {
+            Ok((client, device, rate, guitar_port)) => Audio { client: Some(client), shared, device, sample_rate: rate, error: None, guitar_port },
             Err(e) => {
                 log::error!("audio: {e}");
-                Audio { client: None, shared, device: String::new(), sample_rate: 0, error: Some(e.to_string()) }
+                Audio { client: None, shared, device: String::new(), sample_rate: 0, error: Some(e.to_string()), guitar_port: None }
             }
         }
     }
 
-    fn try_start(render: Arc<ArcSwap<RenderState>>, transport: Arc<Transport>, frames: u32, shared: Arc<Shared>) -> Result<(jack::AsyncClient<Notes, Process>, String, u32), Error> {
+    #[allow(clippy::type_complexity)]
+    fn try_start(render: Arc<ArcSwap<RenderState>>, transport: Arc<Transport>, frames: u32, shared: Arc<Shared>, guitar: Option<Guitar>) -> Result<(jack::AsyncClient<Notes, Process>, String, u32, Option<String>), Error> {
         // PipeWire's JACK takes the period from here when the client connects.
         // SAFETY: called once at startup before audio or other threads read the environment.
         unsafe { std::env::set_var("PIPEWIRE_QUANTUM", format!("{frames}/48000")) };
@@ -257,7 +307,12 @@ impl Audio {
         let out_l = client.register_port("out_L", jack::AudioOut::default())?;
         let out_r = client.register_port("out_R", jack::AudioOut::default())?;
         shared.buffer.store(client.buffer_size(), Ordering::Relaxed);
-        let process = Process { out_l, out_r, render, transport, shared: shared.clone() };
+        let (guitar_in, tone, pattern, capture) = match guitar {
+            Some(g) => (Some(client.register_port("guitar_in", jack::AudioIn::default())?), Some(g.tone), Some(g.port), g.capture),
+            None => (None, None, None, None),
+        };
+        // Room for the largest period PipeWire will hand us; longer ones are cut (never seen).
+        let process = Process { out_l, out_r, guitar: guitar_in, tone, tone_l: vec![0.0; 8192], tone_r: vec![0.0; 8192], positions: vec![0; 8192], capture, render, transport, shared: shared.clone() };
         let active = client.activate_async(Notes(shared), process)?;
         let c = active.as_client();
         let me = c.name().to_string();
@@ -276,13 +331,29 @@ impl Audio {
                 log::warn!("connect {src} → {dst}: {e}");
             }
         }
+        let mut guitar_port = None;
+        if let Some(pattern) = pattern {
+            let mut sources = c.ports(Some(&pattern), None, jack::PortFlags::IS_OUTPUT);
+            if sources.is_empty() {
+                sources = c.ports(None, Some("32 bit float mono audio"), jack::PortFlags::IS_OUTPUT | jack::PortFlags::IS_PHYSICAL);
+            }
+            sources.sort();
+            if let Some(src) = sources.first() {
+                match c.connect_ports_by_name(src, &format!("{me}:guitar_in")) {
+                    Ok(()) => guitar_port = Some(src.clone()),
+                    Err(e) => log::warn!("connect {src} → guitar_in: {e}"),
+                }
+            } else {
+                log::warn!("no capture port for the guitar ({pattern})");
+            }
+        }
         // Give the realtime module a moment, then check it left a usable budget.
         std::thread::sleep(Duration::from_millis(300));
         if let Some(0) = rt_time_limit_us() {
             log::error!("the realtime time limit (RLIMIT_RTTIME) is 0: the kernel will kill STAR/FIRE; run it from `nix develop` (its PipeWire config fixes this)");
             return Err(Error::RtLimit);
         }
-        Ok((active, device, rate))
+        Ok((active, device, rate, guitar_port))
     }
 
     pub fn status(&self) -> Status {
@@ -299,12 +370,17 @@ impl Audio {
         }
     }
 
+    /// The capture port the guitar comes in on.
+    pub fn guitar_port(&self) -> Option<&str> {
+        self.guitar_port.as_deref()
+    }
+
     /// Asks PipeWire for a different period (frames per callback).
     pub fn set_buffer(&self, frames: u32) {
-        if let Some(c) = &self.client {
-            if let Err(e) = c.as_client().set_buffer_size(frames) {
-                log::warn!("buffer size {frames}: {e}");
-            }
+        if let Some(c) = &self.client
+            && let Err(e) = c.as_client().set_buffer_size(frames)
+        {
+            log::warn!("buffer size {frames}: {e}");
         }
     }
 

@@ -11,8 +11,13 @@ publish.workspace = true
 starfire-model.workspace = true
 starfire-analysis.workspace = true
 starfire-project.workspace = true
+starfire-devices.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 log.workspace = true
 arc-swap.workspace = true
+rtrb.workspace = true
+hound.workspace = true
+libc.workspace = true
+

@@ -112,7 +112,7 @@ fn main() {
                     let _ = e.execute(Command::SetClickGain { db: -60.0 }, Who::You);
                 }
                 let _profile = starfire_audio::ProfileGuard::engage(starfire_audio::SCARLETT_CARD);
-                let audio = starfire_audio::Audio::start(e.render_state(), e.transport(), frames);
+                let audio = starfire_audio::Audio::start(e.render_state(), e.transport(), frames, None);
                 std::thread::sleep(std::time::Duration::from_millis(800));
                 audio.reset_counters();
                 let _ = e.execute(Command::Locate { bar: from_bar.into() }, Who::You);
@@ -141,28 +141,34 @@ fn main() {
             })
         }
         Some("bounce") => {
-            // Renders the song offline through the realtime renderer, block by block, to a WAV.
-            let (Some(dir), Some(out)) = (pos.get(1), pos.get(2)) else { return usage() };
-            let frames = args.iter().position(|a| a == "--frames").and_then(|i| args.get(i + 1)).and_then(|v| v.parse::<usize>().ok()).unwrap_or(64);
+            // Renders the song like Mix mode's Bounce card: bounce SONG_DIR FOLDER [--format F]
+            // [--rate HZ] [--stems] [--normalize DB]. F: wav16 wav24 wav32f flac16 flac24 mp3_320 mp3_v0.
+            let (Some(dir), Some(folder)) = (pos.get(1), pos.get(2)) else { return usage() };
+            let flag = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
+            let mut o = starfire_engine::bounce::Options { folder: Some(PathBuf::from(folder)), ..Default::default() };
+            if let Some(f) = flag("--format") {
+                match serde_json::from_value(serde_json::Value::String(f.clone())) {
+                    Ok(f) => o.format = f,
+                    Err(_) => {
+                        eprintln!("unknown format {f}");
+                        return usage();
+                    }
+                }
+            }
+            o.rate = flag("--rate").and_then(|r| r.parse().ok()).unwrap_or(0);
+            o.stems = args.iter().any(|a| a == "--stems");
+            o.normalize_db = flag("--normalize").and_then(|v| v.parse().ok());
             let mut e = Engine::new(album);
-            e.execute(Command::OpenSong { path: PathBuf::from(dir) }, Who::You).map(|_| {
-                let state = e.render_state().load_full();
-                let t = e.transport();
-                t.locate(0);
-                t.set_playing(true);
-                let (mut l, mut r) = (vec![0.0f32; frames], vec![0.0f32; frames]);
-                let mut out_l = Vec::new();
-                let mut out_r = Vec::new();
-                while t.playing() {
-                    starfire_engine::render::render_block(&state, &t, &mut l, &mut r);
-                    out_l.extend_from_slice(&l);
-                    out_r.extend_from_slice(&r);
+            e.set_autosave(false);
+            e.execute(Command::OpenSong { path: PathBuf::from(dir) }, Who::You).and_then(|_| {
+                let t0 = std::time::Instant::now();
+                let job = e.bounce_job(&o)?;
+                let r = starfire_engine::bounce::run(&job, &o, &std::sync::atomic::AtomicU32::new(0)).map_err(starfire_engine::Error::Invalid)?;
+                println!("{} ({:.1} s)", r.summary(), t0.elapsed().as_secs_f64());
+                for f in &r.files {
+                    println!("  {}", f.display());
                 }
-                let audio = project::Audio { sample_rate: state.sample_rate, channels: vec![out_l, out_r] };
-                match project::write_wav(std::path::Path::new(out.as_str()), &audio) {
-                    Ok(()) => println!("wrote {out}: {:.1} s, limiter caught {} frames", audio.seconds(), t.overs()),
-                    Err(err) => eprintln!("{err}"),
-                }
+                Ok(())
             })
         }
         Some("glitch-test") => {
@@ -301,6 +307,6 @@ fn self_exe() -> PathBuf {
 }
 
 fn usage() {
-    eprintln!("usage:\n  starfire-cli zips [STEMS_DIR]\n  starfire-cli import ZIP [--album DIR]\n  starfire-cli show SONG_DIR\n  starfire-cli run SONG_DIR 'JSON COMMAND'\n  starfire-cli ask SONG_DIR 'REQUEST'\n  starfire-cli chat SONG_DIR 'REQUEST'...\n  starfire-cli mcp [--socket PATH]");
+    eprintln!("usage:\n  starfire-cli zips [STEMS_DIR]\n  starfire-cli import ZIP [--album DIR]\n  starfire-cli show SONG_DIR\n  starfire-cli bounce SONG_DIR FOLDER [--format wav24|flac24|mp3_320|…] [--rate HZ] [--stems] [--normalize DB]\n  starfire-cli run SONG_DIR 'JSON COMMAND'\n  starfire-cli ask SONG_DIR 'REQUEST'\n  starfire-cli chat SONG_DIR 'REQUEST'...\n  starfire-cli mcp [--socket PATH]");
     std::process::exit(2);
 }

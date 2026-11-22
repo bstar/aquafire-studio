@@ -99,9 +99,14 @@ pub struct Track {
     pub name: String,
     pub role: Role,
     pub source: Source,
-    /// Audio file relative to the song folder (`audio/Drums.wav`).
+    /// Audio file relative to the song folder (`audio/Drums.wav`). Empty for a track made in
+    /// STAR/FIRE: its audio is all takes.
+    #[serde(default)]
     pub file: PathBuf,
     pub gain_db: f32,
+    /// Left/right position: −1 is hard left, 0 centre, +1 hard right.
+    #[serde(default)]
+    pub pan: f32,
     pub mute: bool,
     pub solo: bool,
     /// The parts of the file that play, in time order and never overlapping. `None` (a song
@@ -109,11 +114,57 @@ pub struct Track {
     /// the song opens. An empty list is a track with everything cut out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clips: Option<Vec<Clip>>,
+    /// Everything recorded on this track, oldest first. Clips play from a take by its id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub takes: Vec<Take>,
 }
 
 impl Track {
     pub fn clips(&self) -> &[Clip] {
         self.clips.as_deref().unwrap_or(&[])
+    }
+    pub fn take(&self, id: u32) -> Option<&Take> {
+        self.takes.iter().find(|t| t.id == id)
+    }
+    /// The takes of one recording run (every pass of a loop), oldest first.
+    pub fn group(&self, group: u32) -> impl Iterator<Item = &Take> {
+        self.takes.iter().filter(move |t| t.group == group)
+    }
+    /// The take that plays at song time `t`, if a take clip is there.
+    pub fn take_at(&self, t: f64) -> Option<u32> {
+        self.clips().iter().find(|c| c.contains(t)).and_then(|c| c.take)
+    }
+    /// The takes that are heard (some clip plays from them).
+    pub fn picked(&self, take: u32) -> bool {
+        self.clips().iter().any(|c| c.take == Some(take) && !c.mute)
+    }
+}
+
+/// One recorded pass. `file` holds what was heard (the tone); `di` the clean guitar, for
+/// re-amping. Both start at `start_s` in the song.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Take {
+    pub id: u32,
+    /// 1, 2, 3… on this track, as shown on the strip tags.
+    pub number: u32,
+    /// Takes recorded in one run (every pass over a loop) share a group.
+    pub group: u32,
+    pub file: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub di: Option<PathBuf>,
+    pub start_s: f64,
+    pub len_s: f64,
+    /// The tone it was recorded with.
+    #[serde(default)]
+    pub tone: String,
+    /// Loudest sample, dBFS.
+    #[serde(default)]
+    pub peak_db: f32,
+}
+
+impl Take {
+    pub fn end_s(&self) -> f64 {
+        self.start_s + self.len_s
     }
 }
 
@@ -134,12 +185,19 @@ pub struct Clip {
     /// A muted clip stays on the lane (dimmed) but is silent.
     #[serde(default)]
     pub mute: bool,
+    /// Plays from this take instead of the track's file (`src_s` is then a time in the take).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub take: Option<u32>,
 }
 
 impl Clip {
     /// The whole file from the top of the song.
     pub fn whole(len_s: f64) -> Clip {
-        Clip { start_s: 0.0, src_s: 0.0, len_s, fade_in_s: 0.0, fade_out_s: 0.0, gain_db: 0.0, mute: false }
+        Clip { start_s: 0.0, src_s: 0.0, len_s, fade_in_s: 0.0, fade_out_s: 0.0, gain_db: 0.0, mute: false, take: None }
+    }
+    /// All of a take, where it was recorded.
+    pub fn of_take(t: &Take) -> Clip {
+        Clip { start_s: t.start_s, src_s: 0.0, len_s: t.len_s, take: Some(t.id), ..Clip::whole(0.0) }
     }
     pub fn end_s(&self) -> f64 {
         self.start_s + self.len_s
@@ -156,6 +214,8 @@ impl Clip {
 
 /// Edits on a track's clip list. Each keeps the list sorted and free of overlaps, and returns
 /// how many clips it changed (0 means nothing was there to edit).
+pub mod tone;
+
 pub mod clip_edit {
     use super::Clip;
 
@@ -190,6 +250,14 @@ pub mod clip_edit {
         let before = clips.len();
         clips.retain(|c| !(c.start_s >= a - EPS && c.end_s() <= b + EPS));
         before - clips.len()
+    }
+
+    /// Puts `c` on the lane, replacing whatever played in its time.
+    pub fn place(clips: &mut Vec<Clip>, c: Clip) {
+        cut(clips, c.start_s, c.end_s());
+        clips.retain(|x| !(x.start_s >= c.start_s - EPS && x.end_s() <= c.end_s() + EPS));
+        let at = clips.iter().position(|x| x.start_s > c.start_s).unwrap_or(clips.len());
+        clips.insert(at, c);
     }
 
     /// Takes the time `a..b` out of the song: the audio there goes, and everything after it
@@ -787,5 +855,48 @@ mod tests {
         // Old song files stored whole bars as integers.
         let old: Section = serde_json::from_str(r#"{"name":"V","start_bar":17,"end_bar":33}"#).unwrap();
         assert_eq!(old.end_bar, 33.0);
+    }
+}
+
+/// A pan position as a desk shows it: "C", "L30", "R100" (−1…+1 → L100…R100).
+pub fn pan_label(pan: f32) -> String {
+    let n = (pan.clamp(-1.0, 1.0) * 100.0).round() as i32;
+    match n {
+        0 => "C".into(),
+        n if n < 0 => format!("L{}", -n),
+        n => format!("R{n}"),
+    }
+}
+
+/// A typed pan position: "C", "L30", "r 15", "-30", "+20", "30" (no side = right). None if unreadable.
+pub fn parse_pan(s: &str) -> Option<f32> {
+    let s = s.trim().to_lowercase().replace('−', "-");
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s == "c" || s == "center" || s == "centre" || s == "0" {
+        return Some(0.0);
+    }
+    let (sign, num) = if let Some(r) = s.strip_prefix('l') { (-1.0, r) } else if let Some(r) = s.strip_prefix('r') { (1.0, r) } else { (1.0, s) };
+    let v: f32 = num.trim().trim_end_matches('%').trim().parse().ok()?;
+    v.is_finite().then(|| (sign * v / 100.0).clamp(-1.0, 1.0))
+}
+
+#[cfg(test)]
+mod pan_tests {
+    use super::*;
+
+    #[test]
+    fn pan_text() {
+        assert_eq!(pan_label(0.0), "C");
+        assert_eq!(pan_label(-0.3), "L30");
+        assert_eq!(pan_label(1.0), "R100");
+        assert_eq!(parse_pan("L30"), Some(-0.3));
+        assert_eq!(parse_pan("r 15"), Some(0.15));
+        assert_eq!(parse_pan("-50"), Some(-0.5));
+        assert_eq!(parse_pan("c"), Some(0.0));
+        assert_eq!(parse_pan("L200"), Some(-1.0));
+        assert_eq!(parse_pan("left"), None);
     }
 }

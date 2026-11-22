@@ -17,6 +17,7 @@ starfire-analysis = { path = "crates/analysis" }
 starfire-project = { path = "crates/project" }
 starfire-engine = { path = "crates/engine" }
 starfire-audio = { path = "crates/audio" }
+starfire-devices = { path = "crates/devices" }
 starfire-control = { path = "crates/control" }
 starfire-ai = { path = "crates/ai" }
 starfire-ui = { path = "crates/ui" }
@@ -35,6 +36,8 @@ rustfft = "6"
 hound = "3.5"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 arc-swap = "1"
+rtrb = "0.3"
+libc = "0.2"
 jack = "0.14"
 ctrlc = { version = "3", features = ["termination"] }
 eframe = { version = "0.37", default-features = false, features = ["wgpu", "wayland", "x11", "default_fonts", "clipboard"] }

@@ -65,6 +65,8 @@
           alsa-lib pipewire pipewire.jack libjack2 lilv suil lv2 serd sord sratom rubberband
           # GUI
           vulkan-headers
+          # Bounce encoders (FLAC and MP3)
+          flac lame
           # Analysis sidecars (beat tracking, drum transcription)
           uv python3
           # Handy audio tools

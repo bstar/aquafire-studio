@@ -11,6 +11,9 @@
 //! Import copies the stems out of a stem zip into `audio/`. The zips themselves are never
 //! modified. When a song has two zips, the one with the BPM in its name is used.
 
+pub mod stars;
+pub mod tone3000;
+
 use starfire_model::{Click, Role, Song, Source, SyncMode, Track, AUDIO_DIR, bpm_from_name};
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -210,7 +213,9 @@ pub fn import_zip(zip_path: &Path, album_dir: &Path) -> Result<(PathBuf, Song), 
             gain_db: 0.0,
             mute: false,
             solo: false,
+            pan: 0.0,
             clips: None,
+            takes: Vec::new(),
         });
     }
     tracks.sort_by_key(|t| (t.role.order(), t.name.clone()));
@@ -241,8 +246,24 @@ pub fn import_zip(zip_path: &Path, album_dir: &Path) -> Result<(PathBuf, Song), 
 }
 
 /// Decodes every track of a song, in track order.
+/// A track made in STAR/FIRE has no file (its audio is all takes) and is left out.
 pub fn load_tracks(song_dir: &Path, song: &Song) -> Result<Vec<(u32, Arc<Audio>)>, Error> {
-    song.tracks.iter().map(|t| Ok((t.id, Arc::new(read_wav(&song_dir.join(&t.file))?)))).collect()
+    song.tracks.iter().filter(|t| !t.file.as_os_str().is_empty()).map(|t| Ok((t.id, Arc::new(read_wav(&song_dir.join(&t.file))?)))).collect()
+}
+
+/// Decodes every take (what was heard; the DI stays on disk), by (track, take id). A missing
+/// or broken take file is logged and left out, so the song still opens.
+pub fn load_takes(song_dir: &Path, song: &Song) -> Vec<((u32, u32), Arc<Audio>)> {
+    let mut out = Vec::new();
+    for t in &song.tracks {
+        for k in &t.takes {
+            match read_wav(&song_dir.join(&k.file)) {
+                Ok(a) => out.push(((t.id, k.id), Arc::new(a))),
+                Err(e) => log::warn!("{} take {}: {e}", t.name, k.number),
+            }
+        }
+    }
+    out
 }
 
 /// Every song folder in an album (folders that hold a `song.starfire.json`), by name.

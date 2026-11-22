@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 starfire-model.workspace = true
+starfire-devices.workspace = true
 starfire-project.workspace = true
 starfire-engine.workspace = true
 starfire-audio.workspace = true

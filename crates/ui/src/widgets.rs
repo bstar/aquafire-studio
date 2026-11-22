@@ -493,7 +493,6 @@ pub fn icon_button(
 }
 
 #[derive(Clone, Copy)]
-#[allow(dead_code)] // Record arrives with the Record mode (M3).
 pub enum Glyph {
     Play,
     Stop,

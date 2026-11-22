@@ -1,0 +1,411 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>STAR/FIRE · Tone</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&amp;family=Inter:wght@400;500;600&amp;family=JetBrains+Mono:wght@500;700&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0}
+button{font-family:inherit}
+</style>
+</helmet>
+<div style="width: 1707px; height: 1920px; box-sizing: border-box; background: {{t.bg}}; color: {{t.text}}; font-family: Inter, system-ui, sans-serif; font-size: 14px; display: flex; flex-direction: column; overflow: hidden">
+
+<header style="height: 76px; flex-shrink: 0; display: flex; align-items: center; gap: 18px; padding: 0 24px; border-bottom: 1px solid {{t.line}}">
+<span style="font-family: Space Grotesk, sans-serif; font-weight: 700; font-size: 18px; letter-spacing: 0.32em; color: {{t.bright}}; white-space: nowrap">STAR/FIRE</span>
+<nav aria-label="Modes" style="display: flex; gap: 4px; padding: 4px; border-radius: 10px; background: {{t.panel}}">
+<sc-for list="{{modes}}" as="m" hint-placeholder-count="5">
+<button style="{{m.style}}">{{m.name}}</button>
+</sc-for>
+</nav>
+<div style="display: flex; align-items: center; gap: 6px">
+<button aria-label="To the beginning" style="{{tBtn}}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 5v14M19 5l-9 7 9 7z"></path></svg></button>
+<button aria-label="Play" style="{{playBtn}}"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 4l13 8-13 8z"></path></svg></button>
+<span style="font-family: JetBrains Mono, monospace; font-size: 24px; font-weight: 700; color: {{t.bright}}; margin-left: 8px">1.1</span>
+<span style="font-family: JetBrains Mono, monospace; font-size: 14px; color: {{t.dim}}">0:00.0</span>
+</div>
+<div style="flex-grow: 1"></div>
+<span style="color: {{t.dim}}">Aquafire ›</span>
+<button style="{{songBtn}}">The Fellowship</button>
+<span style="font-family: JetBrains Mono, monospace; color: {{t.dim}}">121 BPM · 4/4</span>
+<button style="{{pill}}">Kanagawa</button>
+</header>
+
+<div style="display: flex; flex-grow: 1; min-height: 0">
+
+<!-- Tone workbench: takes the song area's 1028 px -->
+<div style="width: 1028px; flex-shrink: 0; box-sizing: border-box; padding: 18px; display: flex; flex-direction: column; gap: 14px; border-right: 1px solid {{t.line}}">
+
+<section aria-label="Tone" style="{{card}}">
+<div style="display: flex; align-items: center; gap: 12px">
+<button style="{{toneName}}">Mark lead
+<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg>
+</button>
+<svg width="20" height="20" viewBox="0 0 24 24" fill="{{t.accent}}" stroke="{{t.accent}}" stroke-width="2" stroke-linejoin="round" aria-label="Favourite"><path d="M12 3l2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1L3.2 9.5l6.1-.9z"></path></svg>
+<span style="color: {{t.dim}}; font-size: 12px">saved · album tone</span>
+<div style="flex-grow: 1"></div>
+<button style="{{pill}}">New</button>
+<button style="{{pill}}">Duplicate</button>
+<button style="{{pill}}">Rename</button>
+<button style="{{pill}}">Undo</button>
+</div>
+<div style="display: flex; align-items: center; gap: 12px">
+<span style="{{label}}">COMPARE</span>
+<div style="display: flex; gap: 4px; padding: 4px; border-radius: 10px; background: {{t.bg}}">
+<button style="{{abOn}}"><b>A</b>&nbsp; Mark lead</button>
+<button style="{{abOff}}"><b>B</b>&nbsp; Plexi brown</button>
+</div>
+<span style="font-family: JetBrains Mono, monospace; font-size: 12px; color: {{t.ok}}">level-matched · B +1.8 dB</span>
+<button style="{{pillSmall}}">Blind</button>
+<div style="flex-grow: 1"></div>
+<span style="{{label}}">SNAPSHOT</span>
+<div style="display: flex; gap: 4px; padding: 4px; border-radius: 10px; background: {{t.bg}}">
+<sc-for list="{{snaps}}" as="s" hint-placeholder-count="4">
+<button style="{{s.style}}">{{s.name}}</button>
+</sc-for>
+</div>
+</div>
+</section>
+
+<section aria-label="Signal chain" style="{{card}}">
+<div style="display: flex; align-items: baseline; gap: 10px">
+<h2 style="{{h2}}">Signal chain</h2>
+<span style="color: {{t.dim}}; font-size: 12px">top to bottom, left to right: the way your guitar goes through it</span>
+<div style="flex-grow: 1"></div>
+<span style="color: {{t.dim}}; font-size: 12px">click to edit · 1–8 select · B switches it</span>
+</div>
+<div style="position: relative; width: 100%; height: {{chainH}}px">
+<sc-for list="{{rows}}" as="r" hint-placeholder-count="4">
+<div style="position: absolute; left: 0; top: {{r.y}}px; width: 96px; height: {{RH}}px; display: flex; flex-direction: column; justify-content: center; gap: 3px">
+<span style="font-size: 12px; font-weight: 700; letter-spacing: 0.12em; color: {{r.col}}">{{r.label}}</span>
+<span style="font-size: 11px; color: {{t.dim}}">{{r.note}}</span>
+</div>
+<div style="position: absolute; left: {{SPINE}}px; top: {{r.cy}}px; width: {{r.lineW}}px; height: 3px; margin-top: -1px; background: {{t.dim}}; opacity: 0.5"></div>
+</sc-for>
+<div style="position: absolute; left: {{SPINE}}px; top: {{spineTop}}px; width: 3px; height: {{spineH}}px; background: {{t.dim}}; opacity: 0.5"></div>
+<sc-for list="{{arrows}}" as="a" hint-placeholder-count="3">
+<div style="position: absolute; left: {{a.x}}px; top: {{a.y}}px; width: 0; height: 0; border-left: 7px solid transparent; border-right: 7px solid transparent; border-top: 9px solid {{t.dim}}"></div>
+</sc-for>
+<sc-for list="{{caps}}" as="c" hint-placeholder-count="2">
+<div style="position: absolute; left: {{c.x}}px; top: {{c.y}}px; width: 34px; height: 34px; border-radius: 50%; box-sizing: border-box; border: 2px solid {{t.dim}}; background: {{t.panel}}; display: flex; align-items: center; justify-content: center; font-size: 10px; font-weight: 700; color: {{t.bright}}">{{c.name}}</div>
+</sc-for>
+<sc-for list="{{chain}}" as="c" hint-placeholder-count="8">
+<button style="{{c.style}}">
+<div style="width: 5px; align-self: stretch; border-radius: 3px; background: {{c.col}}; opacity: {{c.barOp}}"></div>
+<div style="flex-grow: 1; min-width: 0; display: flex; flex-direction: column; gap: 5px">
+<div style="display: flex; align-items: center; gap: 10px">
+<span style="font-family: JetBrains Mono, monospace; font-size: 11px; color: {{t.dim}}">{{c.key}}</span>
+<span style="font-family: Space Grotesk, sans-serif; font-size: 17px; font-weight: 700; color: {{c.nameCol}}; white-space: nowrap">{{c.name}}</span>
+<div style="flex-grow: 1"></div>
+<div style="{{c.sw}}"><div style="{{c.knobSw}}"></div></div>
+</div>
+<span style="font-family: JetBrains Mono, monospace; font-size: 12px; color: {{c.subCol}}; white-space: nowrap; padding-left: 21px">{{c.sub}}</span>
+</div>
+</button>
+</sc-for>
+</div>
+</section>
+
+<section aria-label="Amp" style="{{cardAccent}}">
+<div style="display: flex; align-items: center; gap: 12px">
+<span style="{{label}}; color: {{t.accent}}">AMP · NAM CAPTURE</span>
+<div style="flex-grow: 1"></div>
+<div style="display: flex; gap: 4px; padding: 4px; border-radius: 10px; background: {{t.bg}}">
+<button style="{{lvlOff}}">Raw</button>
+<button style="{{lvlOn}}">Normalized</button>
+<button style="{{lvlOff}}">Calibrated</button>
+</div>
+<button style="{{pill}}">Bypass (B)</button>
+</div>
+<div style="display: flex; align-items: center; gap: 24px">
+<div style="display: flex; flex-direction: column; gap: 6px; flex-grow: 1; min-width: 0">
+<span style="font-family: Space Grotesk, sans-serif; font-size: 30px; font-weight: 700; color: {{t.bright}}">Mark IIC+ · Lead ch · Gain 7</span>
+<span style="color: {{t.dim}}; font-size: 13px">Mesa/Boogie Mark IIC+ · high gain · amp only · modeled by the capture's author</span>
+<div style="display: flex; gap: 8px; flex-wrap: wrap">
+<sc-for list="{{facts}}" as="f" hint-placeholder-count="5">
+<span style="{{f.style}}">{{f.text}}</span>
+</sc-for>
+</div>
+<div style="display: flex; align-items: center; gap: 10px; margin-top: 6px">
+<span style="{{label}}">GAIN SWEEP</span>
+<div style="display: flex; gap: 4px; padding: 4px; border-radius: 10px; background: {{t.bg}}">
+<sc-for list="{{sweep}}" as="s" hint-placeholder-count="5">
+<button style="{{s.style}}">{{s.name}}</button>
+</sc-for>
+</div>
+<span style="color: {{t.dim}}; font-size: 12px">5 captures of this amp in the folder</span>
+</div>
+</div>
+<div style="display: flex; gap: 18px">
+<sc-for list="{{ampKnobs}}" as="k" hint-placeholder-count="2">
+<div style="display: flex; flex-direction: column; align-items: center; gap: 4px">
+<svg width="92" height="92" viewBox="0 0 96 96" aria-hidden="true">
+<path d="{{k.track}}" fill="none" stroke="{{t.line}}" stroke-width="7" stroke-linecap="round"></path>
+<path d="{{k.arc}}" fill="none" stroke="{{t.accent}}" stroke-width="7" stroke-linecap="round"></path>
+<circle cx="48" cy="48" r="24" fill="{{t.raised}}"></circle>
+<line x1="48" y1="48" x2="{{k.x2}}" y2="{{k.y2}}" stroke="{{t.bright}}" stroke-width="3" stroke-linecap="round"></line>
+</svg>
+<span style="font-size: 12px; color: {{t.dim}}">{{k.label}}</span>
+<span style="font-family: JetBrains Mono, monospace; font-size: 13px; color: {{t.bright}}">{{k.text}}</span>
+</div>
+</sc-for>
+</div>
+</div>
+</section>
+
+<section aria-label="Library" style="{{cardGrow}}">
+<div style="display: flex; align-items: center; gap: 12px">
+<h2 style="{{h2}}">Library</h2>
+<div style="display: flex; gap: 4px; padding: 4px; border-radius: 10px; background: {{t.bg}}">
+<sc-for list="{{libTabs}}" as="s" hint-placeholder-count="3">
+<button style="{{s.style}}">{{s.name}}</button>
+</sc-for>
+</div>
+<input placeholder="Search name, gear, who captured it…" style="flex-grow: 1; height: 40px; box-sizing: border-box; padding: 0 14px; border-radius: 10px; border: 1px solid {{t.line}}; background: {{t.bg}}; color: {{t.text}}; font-family: inherit; font-size: 14px">
+<button style="{{pill}}">Open folder</button>
+</div>
+<div style="display: flex; gap: 6px; flex-wrap: wrap">
+<sc-for list="{{chips}}" as="c" hint-placeholder-count="7">
+<button style="{{c.style}}">{{c.name}}</button>
+</sc-for>
+</div>
+<div style="display: grid; grid-template-columns: 30px minmax(0, 1fr) 170px 96px 70px 70px 80px; align-items: center; gap: 0 12px; padding: 0 12px; font-size: 11px; font-weight: 700; letter-spacing: 0.08em; color: {{t.dim}}">
+<span></span><span>CAPTURE</span><span>GEAR</span><span>TYPE</span><span>SIZE</span><span>LOUD</span><span></span>
+</div>
+<div style="display: flex; flex-direction: column; gap: 4px">
+<sc-for list="{{lib}}" as="r" hint-placeholder-count="11">
+<div style="display: grid; grid-template-columns: 30px minmax(0, 1fr) 170px 96px 70px 70px 80px; align-items: center; gap: 0 12px; height: 44px; padding: 0 12px; border-radius: 10px; background: {{r.bg}}; border: 1px solid {{r.bd}}">
+<svg width="16" height="16" viewBox="0 0 24 24" fill="{{r.star}}" stroke="{{r.starLine}}" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1L3.2 9.5l6.1-.9z"></path></svg>
+<span style="display: flex; flex-direction: column; min-width: 0"><span style="font-weight: 600; color: {{r.ink}}; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">{{r.name}}</span><span style="font-size: 11px; color: {{t.dim}}; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">{{r.file}}</span></span>
+<span style="font-size: 12px; color: {{t.text}}; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">{{r.gear}}</span>
+<span style="font-size: 12px; color: {{r.typeCol}}">{{r.type}}</span>
+<span style="font-family: JetBrains Mono, monospace; font-size: 11px; color: {{t.dim}}">{{r.arch}}</span>
+<span style="font-family: JetBrains Mono, monospace; font-size: 11px; color: {{t.dim}}">{{r.loud}}</span>
+<button style="{{r.btn}}">{{r.btnText}}</button>
+</div>
+</sc-for>
+</div>
+<span style="color: {{t.dim}}; font-size: 12px">Drop .nam files in Aquafire/amps and .wav IRs in Aquafire/cabs. Audition swaps it in until you move on; Load keeps it in the selected block. Rows come from each file's own metadata.</span>
+</section>
+</div>
+
+<!-- Inspector column, 679 px -->
+<div style="flex-grow: 1; min-width: 0; box-sizing: border-box; padding: 18px; display: flex; flex-direction: column; gap: 14px">
+
+<section aria-label="Input" style="{{card}}">
+<div style="display: flex; align-items: center; gap: 10px">
+<h2 style="{{h2}}">Input</h2>
+<span style="color: {{t.dim}}; font-size: 12px">Scarlett 2i2 · Input 1 · INST on</span>
+<div style="flex-grow: 1"></div>
+<button style="{{monOn}}">Monitoring on (M)</button>
+</div>
+<div style="display: flex; flex-direction: column; gap: 8px">
+<sc-for list="{{meters}}" as="m" hint-placeholder-count="2">
+<div style="display: flex; align-items: center; gap: 12px">
+<span style="width: 34px; font-size: 11px; font-weight: 700; letter-spacing: 0.08em; color: {{t.dim}}">{{m.name}}</span>
+<div style="position: relative; flex-grow: 1; height: 14px; border-radius: 5px; background: {{t.raised}}">
+<div style="position: absolute; left: 0; top: 0; height: 14px; border-radius: 5px; width: {{m.pct}}; background: {{m.col}}"></div>
+<div style="position: absolute; left: {{m.zone}}; top: -3px; width: 2px; height: 20px; background: {{t.bright}}; opacity: 0.5"></div>
+</div>
+<span style="width: 68px; text-align: right; font-family: JetBrains Mono, monospace; font-size: 12px; color: {{t.bright}}">{{m.db}}</span>
+</div>
+</sc-for>
+</div>
+<span style="font-size: 13px; color: {{t.ok}}">Good level: peaks around −12 dBFS. Raise the Scarlett's gain knob if the bar stays short.</span>
+<div style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px">
+<sc-for list="{{rig}}" as="r" hint-placeholder-count="3">
+<div style="display: flex; flex-direction: column; gap: 4px; padding: 10px 12px; border-radius: 10px; background: {{t.bg}}; border: 1px solid {{t.line}}">
+<span style="font-size: 11px; color: {{t.dim}}">{{r.k}}</span>
+<span style="font-family: JetBrains Mono, monospace; font-size: 14px; color: {{t.bright}}">{{r.v}}</span>
+</div>
+</sc-for>
+</div>
+</section>
+
+<section aria-label="Tuner" style="{{card}}">
+<div style="display: flex; align-items: center; gap: 10px">
+<h2 style="{{h2}}">Tuner</h2>
+<span style="color: {{t.dim}}; font-size: 12px">A = 440 Hz · mutes the output while open</span>
+<div style="flex-grow: 1"></div>
+<button style="{{pill}}">Mute + tune (U)</button>
+</div>
+<div style="display: flex; align-items: center; gap: 22px">
+<span style="font-family: Space Grotesk, sans-serif; font-size: 64px; font-weight: 700; line-height: 1; color: {{t.ok}}; width: 72px; text-align: center">A</span>
+<div style="flex-grow: 1; display: flex; flex-direction: column; gap: 6px">
+<svg width="100%" height="34" viewBox="0 0 520 34" preserveAspectRatio="none" aria-label="3 cents flat">
+<sc-for list="{{ticks}}" as="k" hint-placeholder-count="21">
+<rect x="{{k.x}}" y="{{k.y}}" width="3" height="{{k.h}}" rx="1.5" fill="{{k.col}}"></rect>
+</sc-for>
+</svg>
+<div style="display: flex; justify-content: space-between; font-family: JetBrains Mono, monospace; font-size: 11px; color: {{t.dim}}"><span>−50</span><span>−3 cents · 109.8 Hz</span><span>+50</span></div>
+</div>
+</div>
+</section>
+
+<section aria-label="Assistant" style="{{cardGrow}}">
+<div style="display: flex; align-items: center; gap: 10px">
+<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="{{t.accent}}" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M12 2l2.6 6.9L22 9.3l-5.8 4.6L18.2 21 12 17l-6.2 4 2-7.1L2 9.3l7.4-.4z"></path></svg>
+<span style="font-size: 12px; font-weight: 700; letter-spacing: 0.1em; color: {{t.accent}}">ASSISTANT</span>
+<span style="color: {{t.dim}}; font-size: 12px">Claude · Opus</span>
+<div style="flex-grow: 1"></div>
+<button style="{{pillSmall}}">Copy</button>
+<button style="{{pillSmall}}">New chat</button>
+</div>
+<div style="flex-grow: 1; display: flex; flex-direction: column; gap: 12px; justify-content: flex-end; min-height: 0; overflow: hidden">
+<div style="align-self: flex-end; max-width: 80%; padding: 10px 14px; border-radius: 12px; background: {{t.raised}}; color: {{t.bright}}">The lead is a bit fizzy and the low end flubs on palm mutes.</div>
+<div style="line-height: 1.55">Tightened it the Mark way: the boost is on with its low cut at 750 Hz (like a Tube Screamer in front), treble eased 2 dB, and the high cut down to 7.5 kHz to take the fizz off. Try a chug on the low E, then A/B against B if you want to hear the difference.</div>
+<div style="padding: 10px 12px; border-radius: 10px; background: {{t.bg}}; display: flex; flex-direction: column; gap: 4px; font-size: 12px">
+<span style="color: {{t.dim}}">Ran 4 commands: set tone</span>
+<span style="font-family: JetBrains Mono, monospace; color: {{t.ok}}">✓ boost.on = true · boost.tight_hz = 750</span>
+<span style="font-family: JetBrains Mono, monospace; color: {{t.ok}}">✓ eq.treble_db = −2 · eq.high_cut_hz = 7500</span>
+</div>
+<div style="display: flex; gap: 10px; font-size: 11px; color: {{t.dim}}"><span>14:21 · 6 s</span><span style="color: {{t.accent}}">Undo these changes</span></div>
+</div>
+<div style="height: 78px; flex-shrink: 0; box-sizing: border-box; padding: 12px 14px; border-radius: 10px; background: {{t.bg}}; border: 1px solid {{t.line}}; color: {{t.dim}}">Tell STAR/FIRE what you want…</div>
+</section>
+</div>
+</div>
+
+<footer style="height: 36px; flex-shrink: 0; display: flex; align-items: center; gap: 18px; padding: 0 24px; border-top: 1px solid {{t.line}}; background: {{t.panel}}; color: {{t.dim}}; font-size: 12px">
+<span>Scarlett 2i2 · 48 kHz · 64 frames · 3.4 ms round trip</span>
+<span>Tone DSP 9% of the period</span>
+<div style="flex-grow: 1"></div>
+<span>Assistant: Claude</span>
+</footer>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"theme":{"editor":"enum","options":["Gruvbox","Tokyo Night","Kanagawa","Catppuccin","Nord","Everforest"],"default":"Kanagawa"},"$preview":{"width":1707,"height":1920}}'>
+class Component extends DCLogic {
+  themes() {
+    return {
+      "Gruvbox": { bg: "#282828", panel: "#32302f", raised: "#3c3836", line: "#504945", text: "#d4be98", bright: "#ebdbb2", dim: "#a89984", accent: "#d8a657", rec: "#ea6962", ok: "#a9b665", blue: "#7daea3", mag: "#d3869b", cyan: "#89b482", orange: "#e78a4e" },
+      "Tokyo Night": { bg: "#1a1b26", panel: "#1f2335", raised: "#292e42", line: "#3b4261", text: "#a9b1d6", bright: "#c0caf5", dim: "#9aa5ce", accent: "#7aa2f7", rec: "#f7768e", ok: "#9ece6a", blue: "#7dcfff", mag: "#bb9af7", cyan: "#73daca", orange: "#ff9e64" },
+      "Kanagawa": { bg: "#1f1f28", panel: "#2a2a37", raised: "#363646", line: "#54546d", text: "#dcd7ba", bright: "#f2ecbc", dim: "#a6a69c", accent: "#e6c384", rec: "#e46876", ok: "#98bb6c", blue: "#7e9cd8", mag: "#957fb8", cyan: "#7aa89f", orange: "#ffa066" },
+      "Catppuccin": { bg: "#1e1e2e", panel: "#181825", raised: "#313244", line: "#45475a", text: "#cdd6f4", bright: "#f5e0dc", dim: "#a6adc8", accent: "#cba6f7", rec: "#f38ba8", ok: "#a6e3a1", blue: "#89b4fa", mag: "#f5c2e7", cyan: "#94e2d5", orange: "#fab387" },
+      "Nord": { bg: "#2e3440", panel: "#3b4252", raised: "#434c5e", line: "#4c566a", text: "#d8dee9", bright: "#eceff4", dim: "#aab3c2", accent: "#88c0d0", rec: "#bf616a", ok: "#a3be8c", blue: "#81a1c1", mag: "#b48ead", cyan: "#8fbcbb", orange: "#d08770" },
+      "Everforest": { bg: "#2d353b", panel: "#343f44", raised: "#3d484d", line: "#475258", text: "#d3c6aa", bright: "#e9dfc4", dim: "#9da9a0", accent: "#a7c080", rec: "#e67e80", ok: "#83c092", blue: "#7fbbb3", mag: "#d699b6", cyan: "#83c092", orange: "#e69875" }
+    };
+  }
+  knob(label, v, text) {
+    const cx = 48, cy = 48, r = 40, f = (n) => n.toFixed(2);
+    const p = (a) => [cx + r * Math.cos(a * Math.PI / 180), cy + r * Math.sin(a * Math.PI / 180)];
+    const s = p(135), e = p(404.9), av = 135 + 270 * v, pv = p(av);
+    const q = [cx + (r - 20) * Math.cos(av * Math.PI / 180), cy + (r - 20) * Math.sin(av * Math.PI / 180)];
+    return {
+      label, text,
+      track: "M" + f(s[0]) + " " + f(s[1]) + " A" + r + " " + r + " 0 1 1 " + f(e[0]) + " " + f(e[1]),
+      arc: v < 0.01 ? "" : "M" + f(s[0]) + " " + f(s[1]) + " A" + r + " " + r + " 0 " + (270 * v > 180 ? 1 : 0) + " 1 " + f(pv[0]) + " " + f(pv[1]),
+      x2: f(q[0]), y2: f(q[1])
+    };
+  }
+  renderVals() {
+    const all = this.themes();
+    const themeName = this.props.theme ?? "Kanagawa";
+    const t = all[themeName] || all["Kanagawa"];
+    const pillBase = "height: 34px; padding: 0 14px; border-radius: 8px; font-size: 13px; font-weight: 600; cursor: pointer; white-space: nowrap; ";
+    const pill = pillBase + "border: 1px solid " + t.line + "; background: " + t.raised + "; color: " + t.text;
+    const pillSmall = pillBase + "height: 28px; padding: 0 10px; font-size: 12px; border: 1px solid " + t.line + "; background: " + t.raised + "; color: " + t.text;
+    const seg = (on, h) => pillBase + "height: " + (h || 40) + "px; padding: 0 16px; font-size: 14px; border: none; background: " + (on ? t.accent : "transparent") + "; color: " + (on ? t.bg : t.dim);
+    const segS = (on) => seg(on, 30) + "; font-size: 13px; padding: 0 12px";
+    const modes = ["Arrange", "Practice", "Tone", "Record", "Mix"].map((name) => ({ name, style: seg(name === "Tone") }));
+    const tBtn = "width: 40px; height: 40px; border-radius: 10px; display: flex; align-items: center; justify-content: center; border: 1px solid " + t.line + "; background: " + t.raised + "; color: " + t.text;
+    const playBtn = "width: 56px; height: 40px; border-radius: 10px; display: flex; align-items: center; justify-content: center; border: none; background: " + t.accent + "; color: " + t.bg;
+    const songBtn = pillBase + "height: 40px; font-family: Space Grotesk, sans-serif; font-size: 16px; border: 1px solid " + t.line + "; background: " + t.panel + "; color: " + t.bright;
+    const card = "border-radius: 14px; padding: 18px 20px; display: flex; flex-direction: column; gap: 12px; background: " + t.panel + "; border: 1px solid " + t.line;
+    const cardAccent = card + "; border-color: " + t.accent;
+    const cardGrow = card + "; flex-grow: 1; min-height: 0; overflow: hidden";
+    const h2 = "margin: 0; font-family: Space Grotesk, sans-serif; font-size: 18px; color: " + t.bright;
+    const label = "font-size: 11px; font-weight: 700; letter-spacing: 0.12em; color: " + t.dim;
+    const toneName = pillBase + "height: 46px; display: flex; align-items: center; gap: 10px; padding: 0 16px; font-family: Space Grotesk, sans-serif; font-size: 24px; font-weight: 700; border: 1px solid " + t.line + "; background: " + t.bg + "; color: " + t.bright;
+    const abOn = segS(true), abOff = segS(false);
+    const snaps = ["Rhythm", "Lead", "Clean", "+"].map((name) => ({ name, style: segS(name === "Lead") }));
+    const lvlOn = segS(true), lvlOff = segS(false);
+
+    // Signal chain: one row per stage, stacked; a spine on the left carries the signal down.
+    const RH = 68, RG = 18, SPINE = 112, X0 = 136, GAP = 20;
+    const stages = [
+      ["front", "FRONT", "before the amp", t.dim],
+      ["amp", "AMP", "capture + EQ", t.accent],
+      ["cab", "CAB", "speaker IRs", t.orange],
+      ["fx", "EFFECTS", "after the cab", t.dim]
+    ];
+    const blocks = [
+      ["front", "Gate", "−62 dB · hold 40 ms", true, t.cyan, 250],
+      ["front", "Boost", "+6 dB · tight 750 Hz", true, t.ok, 250],
+      ["front", "Pedal", "empty · add a capture", false, t.mag, 250],
+      ["amp", "Mark IIC+ · Lead ch · Gain 7", "A2 · normalized · in +2 dB · out 0 dB", true, t.accent, 430],
+      ["amp", "EQ", "treble −2 · high cut 7.5 kHz", true, t.blue, 270],
+      ["cab", "V30 4x12  +  Greenback 4x12", "blend 70 / 30 · aligned · 0.4 ms", true, t.orange, 430],
+      ["fx", "Echo", "1/8 dotted · 30% · off", false, t.cyan, 250],
+      ["fx", "Room", "size 50 · 15% mix", true, t.mag, 250]
+    ];
+    const rowY = (i) => i * (RH + RG);
+    const ends = {};
+    const chain = blocks.map(([grp, name, sub, on, col, w], i) => {
+      const r = stages.findIndex((g) => g[0] === grp);
+      const before = blocks.slice(0, i).filter((b) => b[0] === grp).reduce((acc, b) => acc + b[5] + GAP, 0);
+      const bx = X0 + before; ends[grp] = bx + w;
+      const sel = grp === "amp" && i === 3, empty = name === "Pedal";
+      return {
+        name: empty ? "+ Pedal" : name, sub, key: String(i + 1), col,
+        barOp: on ? 1 : 0.3, nameCol: on ? t.bright : t.dim, subCol: on ? t.text : t.dim,
+        sw: "width: 32px; height: 18px; border-radius: 9px; box-sizing: border-box; padding: 3px; display: flex; flex-shrink: 0; justify-content: " + (on ? "flex-end" : "flex-start") + "; background: " + (on ? col : t.raised) + "; border: 1px solid " + (on ? col : t.line) + "; visibility: " + (empty ? "hidden" : "visible"),
+        knobSw: "width: 10px; height: 10px; border-radius: 50%; background: " + (on ? t.bg : t.dim),
+        style: "position: absolute; left: " + bx + "px; top: " + rowY(r) + "px; width: " + w + "px; height: " + RH + "px; box-sizing: border-box; padding: 10px 14px 10px 10px; border-radius: 12px; display: flex; gap: 12px; align-items: center; cursor: pointer; text-align: left; font-family: inherit; color: inherit; " +
+          "background: " + (sel ? t.raised : t.bg) + "; border: " + (sel ? "2px solid " + t.accent : "1px " + (on ? "solid " : "dashed ") + t.line)
+      };
+    });
+    const rows = stages.map(([g, label, note, col], i) => ({ label, note, col, y: rowY(i), cy: rowY(i) + RH / 2, lineW: ends[g] - SPINE + (g === "fx" ? GAP : 0) }));
+    const chainH = rowY(stages.length - 1) + RH;
+    const spineTop = RH / 2, spineH = rowY(stages.length - 1);
+    const arrows = [1, 2, 3].map((i) => ({ x: SPINE - 5.5, y: rowY(i) - RG / 2 - 4 }));
+    const caps = [{ name: "IN", x: SPINE - 15.5, y: RH / 2 - 17 }, { name: "OUT", x: ends.fx + GAP, y: rowY(3) + RH / 2 - 17 }];
+    const chipS = (on, col) => pillBase + "height: 28px; padding: 0 10px; font-size: 12px; border: 1px solid " + (on ? (col || t.accent) : t.line) + "; background: " + (on ? (col || t.accent) : t.bg) + "; color: " + (on ? t.bg : t.text);
+    const facts = [["A2 · standard", false], ["48 kHz", false], ["loudness −14.2 dB", false], ["input calibrated at +12.2 dBu", false], ["normalized to −18 dB", true]].map(([text, hi]) => ({ text, style: chipS(hi, t.ok) + "; cursor: default; display: inline-flex; align-items: center" }));
+    const sweep = ["4", "5", "6", "7", "8"].map((name) => ({ name, style: segS(name === "7") + "; width: 40px; padding: 0" }));
+    const K = (l, v, s) => this.knob(l, v, s);
+    const ampKnobs = [K("Into the amp", 0.55, "+2.0 dB"), K("Out of the amp", 0.5, "0.0 dB")];
+    const libTabs = [["Amps", true], ["Pedals", false], ["Cabs", false]].map(([name, on]) => ({ name, style: segS(on) }));
+    const chips = [["★ Favourites", false], ["Recent", false], ["High gain", true], ["Crunch", false], ["Clean", false], ["Amp only", true], ["Includes cab", false]].map(([name, on]) => ({ name, style: chipS(on) }));
+    const R = (fav, name, file, gear, type, arch, loud, state) => ({
+      name, file, gear, type, arch, loud,
+      star: fav ? t.accent : "none", starLine: fav ? t.accent : t.dim,
+      ink: state === "loaded" ? t.accent : t.bright, typeCol: type.indexOf("cab") >= 0 ? t.orange : t.text,
+      bg: state === "loaded" ? t.raised : state === "hover" ? t.bg : "transparent",
+      bd: state === "loaded" ? t.accent : state === "hover" ? t.line : "transparent",
+      btn: state === "loaded" ? pillSmall + "; color: " + t.accent + "; border-color: " + t.accent : state === "hover" ? pillBase + "height: 28px; padding: 0 10px; font-size: 12px; border: none; background: " + t.accent + "; color: " + t.bg : pillSmall + "; opacity: 0.6",
+      btnText: state === "loaded" ? "Loaded" : state === "hover" ? "Audition" : "Load"
+    });
+    const lib = [
+      R(true, "Mark IIC+ · Lead ch · Gain 7", "amps/Mark IIC+/Lead G7.nam", "Mesa/Boogie Mark IIC+", "high gain", "A2", "−14.2", "loaded"),
+      R(true, "Mark IIC+ · Lead ch · Gain 5", "amps/Mark IIC+/Lead G5.nam", "Mesa/Boogie Mark IIC+", "high gain", "A2", "−15.0"),
+      R(false, "Mark IIC+ · Lead ch · Gain 9", "amps/Mark IIC+/Lead G9.nam", "Mesa/Boogie Mark IIC+", "high gain", "A2", "−13.8"),
+      R(true, "Mark IV · Lead · Mid-boost", "amps/Mark IV/Lead mid.nam", "Mesa/Boogie Mark IV", "high gain", "standard", "−13.1", "hover"),
+      R(false, "Mark IV · Rhythm 2", "amps/Mark IV/R2.nam", "Mesa/Boogie Mark IV", "crunch", "standard", "−16.4"),
+      R(true, "Plexi · brown · jumped", "amps/Plexi/brown jumped.nam", "Marshall 1959 SLP (modded)", "high gain", "A2", "−12.9"),
+      R(false, "JCM800 · hot-rodded", "amps/JCM800/hotrod.nam", "Marshall 2203 (modded)", "high gain", "lite", "−13.5"),
+      R(false, "Mark IIC+ · full rig", "amps/Mark IIC+/full rig.nam", "Mesa/Boogie Mark IIC+", "high gain · cab", "standard", "−11.7")
+    ];
+    const monOn = pillBase + "border: none; background: " + t.ok + "; color: " + t.bg;
+    const meters = [["IN", 0.66, "−12.4", t.ok, "70%"], ["OUT", 0.72, "−9.8", t.accent, "70%"]].map(([name, v, db, col, zone]) => ({ name, pct: Math.round(v * 100) + "%", db: db + " dB", col, zone }));
+    const rig = [["Interface level", "+12.2 dBu"], ["Monitor level", "−6 dB"], ["Gate", "open"]].map(([k, v]) => ({ k, v }));
+    const ticks = [];
+    for (let i = 0; i <= 20; i++) {
+      const c = i === 10, near = Math.abs(i - 9.4) < 0.8;
+      ticks.push({ x: (i * 25.85).toFixed(1), y: c ? 0 : 7, h: c ? 34 : 20, col: near ? t.ok : c ? t.bright : t.line });
+    }
+    return {
+      t, pill, pillSmall, modes, tBtn, playBtn, songBtn, card, cardAccent, cardGrow, h2, label, toneName, abOn, abOff, snaps, lvlOn, lvlOff,
+      chain, rows, chainH, RH, SPINE, spineTop, spineH, arrows, caps, facts, sweep, ampKnobs, libTabs, chips, lib, monOn, meters, rig, ticks
+    };
+  }
+}
+</script>
+</body>
+</html>

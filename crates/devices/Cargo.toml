@@ -1,0 +1,21 @@
+[package]
+name = "starfire-devices"
+description = "STAR/FIRE built-in devices: the guitar tone chain (gate, boost, NAM captures, EQ, cab IR, delay, reverb)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+starfire-model.workspace = true
+nam-rs = "0.4"
+rustfft.workspace = true
+hound.workspace = true
+rtrb = "0.3"
+arc-swap.workspace = true
+log.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
