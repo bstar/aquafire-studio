@@ -7,6 +7,7 @@
 
 use crate::fonts;
 use crate::theme::{Theme, mix};
+use crate::profiles;
 use crate::widgets;
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, Margin, Pos2, Rect, RichText, Sense, Shape, Stroke,
@@ -34,10 +35,12 @@ pub enum Block {
     Cab,
     Echo,
     Room,
+    Spread,
 }
 
 /// The chain's blocks in signal order (hotkeys 1–9, then 0).
-pub const BLOCKS: [Block; 10] = [Block::Gate, Block::Comp, Block::Boost, Block::Phaser, Block::Pedal, Block::Amp, Block::Eq, Block::Cab, Block::Echo, Block::Room];
+/// Spread is last so the number keys of the others stay as they were; it has no key.
+pub const BLOCKS: [Block; 11] = [Block::Gate, Block::Comp, Block::Boost, Block::Phaser, Block::Pedal, Block::Amp, Block::Eq, Block::Cab, Block::Echo, Block::Room, Block::Spread];
 
 impl Block {
     /// The tone setting that switches this block on and off.
@@ -53,6 +56,7 @@ impl Block {
             Block::Cab => "cab.on",
             Block::Echo => "delay.on",
             Block::Room => "reverb.on",
+            Block::Spread => "spread.on",
             Block::Io => return None,
         })
     }
@@ -70,6 +74,44 @@ impl Block {
             Block::Cab => tone.cab.on && (tone.cab.ir.is_some() || tone.cab.ir_b.is_some()),
             Block::Echo => tone.delay.on,
             Block::Room => tone.reverb.on,
+            Block::Spread => tone.spread.on,
+        }
+    }
+}
+
+/// The Tone page's tabs: the whole chain, then each part of the stack with all its controls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Page {
+    #[default]
+    Chain,
+    Front,
+    Amp,
+    Cab,
+    Effects,
+    Library,
+}
+
+pub const PAGES: [(&str, Page); 6] = [("Chain", Page::Chain), ("Front", Page::Front), ("Amp", Page::Amp), ("Cab", Page::Cab), ("Effects", Page::Effects), ("Library", Page::Library)];
+
+impl Page {
+    /// The blocks this tab shows the editors of (the Chain tab shows the selected one).
+    pub fn blocks(self) -> &'static [Block] {
+        match self {
+            Page::Front => &[Block::Gate, Block::Comp, Block::Boost, Block::Phaser, Block::Pedal],
+            Page::Amp => &[Block::Amp, Block::Eq],
+            Page::Cab => &[Block::Cab],
+            Page::Effects => &[Block::Spread, Block::Echo, Block::Room],
+            Page::Chain | Page::Library => &[],
+        }
+    }
+
+    /// The library tab shown under this tab's editors, if any.
+    fn library(self) -> Option<LibTab> {
+        match self {
+            Page::Front => Some(LibTab::Pedals),
+            Page::Amp => Some(LibTab::Amps),
+            Page::Cab => Some(LibTab::Cabs),
+            _ => None,
         }
     }
 }
@@ -83,27 +125,32 @@ pub enum LibTab {
     Tone3000,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Naming {
-    New,
-    Duplicate,
-    Rename,
-}
 
 /// What the Tone mode remembers between frames.
 #[derive(Default)]
 pub struct State {
     pub sel: Block,
+    pub page: Page,
     pub tab: LibTab,
     pub search: String,
     /// Library filters: high gain, crunch, clean, amp only, includes cab.
     pub filters: [bool; 5],
     /// Which cab slot the library loads into: 0 = A, 1 = B.
     pub cab_slot: usize,
-    pub naming: Option<(Naming, String)>,
+    pub profiles: crate::profiles::State,
     pub t3k: crate::t3k::State,
     /// Library: show only starred captures / IRs.
     pub starred_only: bool,
+}
+
+impl State {
+    /// Selects a block; when the open tab doesn't show it, goes to the Chain tab.
+    pub fn pick(&mut self, b: Block) {
+        self.sel = b;
+        if self.page != Page::Chain && !self.page.blocks().contains(&b) {
+            self.page = Page::Chain;
+        }
+    }
 }
 
 pub enum Action {
@@ -130,9 +177,13 @@ pub struct View<'a> {
     pub busy: Option<&'a str>,
     /// The compressor's gain reduction now, dB (≥ 0).
     pub squash_db: f32,
+    /// Peaks in dBFS: the guitar, into the amp capture, out of it.
+    pub levels: [f32; 3],
     pub t3k: crate::t3k::View<'a>,
     /// Starred captures and IRs (album-relative paths).
     pub starred: &'a std::collections::BTreeSet<String>,
+    /// The track whose tone this is, and whether it has settings of its own yet.
+    pub owner: Option<(&'a str, bool)>,
 }
 
 /// The phaser's colour: between the pedal's magenta and the compressor's blue.
@@ -186,6 +237,9 @@ fn level_name(l: CaptureLevel) -> &'static str {
 
 /// A card like the inspector's (`panel`, radius 14) that doesn't join the inspector's layout.
 fn panel<R>(ui: &mut Ui, t: &Theme, border: Color32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    if crate::hw::on() {
+        return widgets::card(ui, t, add);
+    }
     egui::Frame::new()
         .fill(t.panel)
         .stroke(Stroke::new(1.0, border))
@@ -238,6 +292,15 @@ pub fn knob(ui: &mut Ui, t: &Theme, label: &str, v: f32, lo: f32, hi: f32, defau
             Pos2::new(c.x + r * a.cos(), c.y + r * a.sin())
         }).collect()
     };
+    if crate::hw::on() {
+        let zero = (lo < 0.0 && hi > 0.0).then(|| -lo / (hi - lo));
+        hw_knob(ui.painter(), t, c, r, frac, zero, resp.hovered() || resp.dragged());
+        let p = ui.painter();
+        let g = crate::hw::engrave_galley(p, t, label, 10.0);
+        crate::hw::engrave(p, t, Pos2::new(c.x - g.size().x / 2.0, rect.top() + S + 8.0), label, 10.0);
+        p.text(Pos2::new(c.x, rect.top() + S + 25.0), Align2::CENTER_CENTER, text, fonts::mono(12.0), t.bright);
+        return out;
+    }
     let p = ui.painter();
     p.add(Shape::line(arc(135.0, 405.0), Stroke::new(7.0, t.line)));
     if frac > 0.005 {
@@ -250,6 +313,89 @@ pub fn knob(ui: &mut Ui, t: &Theme, label: &str, v: f32, lo: f32, hi: f32, defau
     p.text(Pos2::new(c.x, rect.top() + S + 8.0), Align2::CENTER_CENTER, label, fonts::ui(12.0), t.dim);
     p.text(Pos2::new(c.x, rect.top() + S + 26.0), Align2::CENTER_CENTER, text, fonts::mono_medium(13.0), t.bright);
     out
+}
+
+/// The knob in the hardware look (BASELINE › Styling › Hardware look › Knobs): tick scale, lit
+/// LED arc, dark knurled body and a metal cap with a pointer.
+fn hw_knob(p: &egui::Painter, t: &Theme, c: Pos2, r: f32, frac: f32, zero: Option<f32>, hot: bool) {
+    // Drawn on the A2 board's 100-unit grid: ticks 44–48.5, arc 39, body 31, knurl 28.5, cap 20.
+    let u = (r + 6.0) / 50.0;
+    let dir = |deg: f32| Vec2::new(deg.to_radians().cos(), deg.to_radians().sin());
+    let led = crate::hw::led_color(t);
+    let tick = mix(t.dim, t.bg, 0.12);
+    for i in 0..=10 {
+        let d = dir(135.0 + 27.0 * i as f32);
+        let r1 = if i % 5 == 0 { 48.5 } else { 47.0 };
+        p.line_segment([c + d * 44.0 * u, c + d * r1 * u], Stroke::new(1.5 * u, tick));
+    }
+    // A knob whose range spans zero lights its arc from zero (the centre for ±24 dB).
+    let from = zero.unwrap_or(0.0);
+    if (frac - from).abs() > 0.005 {
+        let (a0, a1) = (135.0 + 270.0 * from, 135.0 + 270.0 * frac);
+        let arc: Vec<Pos2> = (0..=48).map(|i| c + dir(a0 + (a1 - a0) * i as f32 / 48.0) * 39.0 * u).collect();
+        p.add(Shape::line(arc.clone(), Stroke::new(7.0 * u, led.gamma_multiply(0.25))));
+        p.add(Shape::line(arc, Stroke::new(2.5 * u, led)));
+    }
+    // Shadow, then the body: a radial gradient lit from the upper left.
+    let rb = 31.0 * u;
+    p.circle_filled(c + Vec2::new(0.0, 2.0 * u), rb, Color32::from_black_alpha(115));
+    let focal = c + Vec2::new((0.38 - 0.5) * 2.0 * rb, (0.30 - 0.5) * 2.0 * rb);
+    let span = 0.75 * 2.0 * rb;
+    let lift = if hot { 0.03 } else { 0.0 };
+    let (s0, s1, s2) = (crate::hw::tone(t, 0.27 + lift), crate::hw::tone(t, 0.06 + lift), crate::hw::tone(t, -0.42));
+    let body = |q: Pos2| {
+        let f = ((q - focal).length() / span).clamp(0.0, 1.0);
+        if f < 0.55 { mix(s0, s1, f / 0.55) } else { mix(s1, s2, (f - 0.55) / 0.45) }
+    };
+    p.add(disc(c, rb, body));
+    p.circle_stroke(c, rb, Stroke::new(1.0, crate::hw::edge(t)));
+    // Knurling: a ring of short dark grooves.
+    for i in 0..72 {
+        let d = dir(i as f32 * 5.0);
+        p.line_segment([c + d * (28.5 - 1.75) * u, c + d * (28.5 + 1.75) * u], Stroke::new(0.9 * u, Color32::from_rgba_unmultiplied(13, 13, 17, 200)));
+    }
+    // The metal cap: a diagonal brushed gradient.
+    let rc = 20.0 * u;
+    let m = [(0.0, Color32::from_rgb(0xe9, 0xe6, 0xda)), (0.45, Color32::from_rgb(0x9c, 0x9a, 0x92)), (0.55, Color32::from_rgb(0x7d, 0x7b, 0x74)), (1.0, Color32::from_rgb(0xc9, 0xc6, 0xbb))];
+    let cap = |q: Pos2| {
+        let f = (((q.x - (c.x - rc)) + (q.y - (c.y - rc))) / (4.0 * rc)).clamp(0.0, 1.0);
+        let i = m.iter().rposition(|(k, _)| *k <= f).unwrap_or(0).min(m.len() - 2);
+        mix(m[i].1, m[i + 1].1, (f - m[i].0) / (m[i + 1].0 - m[i].0))
+    };
+    p.add(disc(c, rc, cap));
+    p.circle_stroke(c, rc, Stroke::new(0.8 * u, Color32::from_rgb(0x55, 0x54, 0x4e)));
+    let d = dir(135.0 + 270.0 * frac);
+    p.line_segment([c + d * 7.0 * u, c + d * 18.0 * u], Stroke::new(3.0 * u, Color32::from_rgb(0x1a, 0x1a, 0x20)));
+}
+
+/// A filled circle whose colour at each point is `col(point)`.
+pub(crate) fn disc(c: Pos2, r: f32, col: impl Fn(Pos2) -> Color32) -> Shape {
+    let mut m = egui::epaint::Mesh::default();
+    const RINGS: u32 = 10;
+    const SEG: u32 = 64;
+    m.colored_vertex(c, col(c));
+    for ring in 1..=RINGS {
+        let rr = r * ring as f32 / RINGS as f32;
+        for k in 0..SEG {
+            let a = k as f32 / SEG as f32 * std::f32::consts::TAU;
+            let q = c + Vec2::new(a.cos(), a.sin()) * rr;
+            m.colored_vertex(q, col(q));
+        }
+    }
+    for k in 0..SEG {
+        let k1 = (k + 1) % SEG;
+        m.add_triangle(0, 1 + k, 1 + k1);
+    }
+    for ring in 1..RINGS {
+        let a0 = 1 + (ring - 1) * SEG;
+        let b0 = 1 + ring * SEG;
+        for k in 0..SEG {
+            let k1 = (k + 1) % SEG;
+            m.add_triangle(a0 + k, b0 + k, b0 + k1);
+            m.add_triangle(a0 + k, b0 + k1, a0 + k1);
+        }
+    }
+    Shape::mesh(m)
 }
 
 /// One row of knobs, each `(label, value, lo, hi, default, text, path)`; changes become
@@ -266,18 +412,32 @@ fn knob_row(ui: &mut Ui, t: &Theme, color: Color32, knobs: &[(&str, f32, f32, f3
     });
 }
 
-/// The song area in Tone mode.
-pub fn workbench(ui: &mut Ui, rect: Rect, st: &mut State, v: &View) -> Vec<Action> {
+/// The Tone workbench, drawn inside the right-hand column's scroll area.
+pub fn workbench(ui: &mut Ui, st: &mut State, v: &View) -> Vec<Action> {
     let mut out = Vec::new();
-    ui.scope_builder(egui::UiBuilder::new().max_rect(rect.shrink2(Vec2::new(18.0, 0.0))), |ui| {
-        egui::ScrollArea::vertical().id_salt("tone_workbench").auto_shrink([false, false]).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 14.0;
-            header(ui, st, v, &mut out);
-            chain(ui, st, v, &mut out);
-            editor(ui, st, v, &mut out);
-            library(ui, st, v, &mut out);
-            ui.add_space(4.0);
-        });
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 14.0;
+        header(ui, st, v, &mut out);
+        let sel = PAGES.iter().position(|p| p.1 == st.page).unwrap_or(0);
+        if let Some(i) = widgets::segmented(ui, v.t, &PAGES.map(|p| p.0), sel, 32.0, true) {
+            st.page = PAGES[i].1;
+        }
+        match st.page {
+            Page::Chain => {
+                chain(ui, st, v, &mut out);
+                let b = st.sel;
+                editor(ui, st, v, &mut out, b);
+            }
+            Page::Library => library(ui, st, v, &mut out, None),
+            page => {
+                for b in page.blocks() {
+                    editor(ui, st, v, &mut out, *b);
+                }
+                if let Some(tab) = page.library() {
+                    library(ui, st, v, &mut out, Some(tab));
+                }
+            }
+        }
     });
     out
 }
@@ -285,76 +445,51 @@ pub fn workbench(ui: &mut Ui, rect: Rect, st: &mut State, v: &View) -> Vec<Actio
 fn header(ui: &mut Ui, st: &mut State, v: &View, out: &mut Vec<Action>) {
     let t = v.t;
     panel(ui, t, t.line, |ui| {
+        let tones: Vec<String> = v.library.map(|l| l.tones.clone()).unwrap_or_default();
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
-            let tones: Vec<String> = v.library.map(|l| l.tones.clone()).unwrap_or_default();
-            ui.menu_button(RichText::new(&v.tone.name).font(fonts::heading(24.0)).color(t.bright), |ui| {
-                ui.set_min_width(240.0);
-                if tones.is_empty() {
-                    ui.label(RichText::new("No saved tones yet").color(t.dim));
-                }
-                for name in &tones {
-                    if ui.selectable_label(name.eq_ignore_ascii_case(&v.tone.name), name).clicked() {
-                        out.push(Action::Load(Command::OpenTone { name: name.clone() }));
-                        ui.close();
-                    }
-                }
-            })
-            .response
-            .on_hover_text("Click to switch to another saved tone");
+            caps(ui, "TONE", t.dim);
             let fav = v.tone.favourite;
-            let (r, resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
-            star_shape(ui.painter(), r.center(), 11.0, if fav { t.accent } else { t.dim }, fav);
+            let (r, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+            star_shape(ui.painter(), r.center(), 9.0, if fav { t.accent } else { t.dim }, fav);
             if resp.on_hover_text(if fav { "Favourite (click to clear)" } else { "Mark as a favourite" }).clicked() {
                 out.push(set("favourite", json!(!fav)));
             }
-            dim(ui, t, "saved in the album's tones folder");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if widgets::pill(ui, t, "Rename").clicked() {
-                    st.naming = Some((Naming::Rename, v.tone.name.clone()));
+            match v.owner {
+                Some((name, true)) => {
+                    ui.label(RichText::new(format!("{name}'s own tone")).font(fonts::semi(12.0)).color(t.accent));
+                    dim(ui, t, "changes stay on this track · its takes play through it");
+                    if widgets::pill_small(ui, t, "Use shared tone").on_hover_text("Drop this track's own settings and play the shared tone again").clicked() {
+                        out.push(Action::Run(Command::ClearTrackTone { track: name.to_string() }));
+                    }
                 }
-                if widgets::pill(ui, t, "Duplicate").on_hover_text("A copy of this tone under a new name").clicked() {
-                    st.naming = Some((Naming::Duplicate, format!("{} 2", v.tone.name)));
+                Some((name, false)) => {
+                    ui.label(RichText::new(name).font(fonts::semi(12.0)).color(t.text));
+                    dim(ui, t, "shared tone · the first change here becomes this track's own");
                 }
-                if widgets::pill(ui, t, "New").on_hover_text("A fresh tone with default settings").clicked() {
-                    st.naming = Some((Naming::New, String::new()));
-                }
-            });
-        });
-        if let Some((kind, name)) = &mut st.naming {
-            let kind = *kind;
-            let mut done = None;
-            ui.horizontal(|ui| {
-                let what = match kind {
-                    Naming::New => "New tone",
-                    Naming::Duplicate => "Copy as",
-                    Naming::Rename => "Rename to",
-                };
-                dim(ui, t, what);
-                let f = ui.add(egui::TextEdit::singleline(name).hint_text("Tone name").desired_width(280.0));
-                if !f.has_focus() && !f.lost_focus() && name.is_empty() {
-                    f.request_focus();
-                }
-                let enter = f.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if widgets::pill_accent(ui, t, "Save").clicked() || enter {
-                    done = Some(true);
-                }
-                if widgets::pill(ui, t, "Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                    done = Some(false);
-                }
-            });
-            if let Some(ok) = done {
-                let name = name.trim().to_string();
-                if ok && !name.is_empty() {
-                    out.push(match kind {
-                        Naming::New => Action::Load(Command::NewTone { name, copy: false }),
-                        Naming::Duplicate => Action::Run(Command::NewTone { name, copy: true }),
-                        Naming::Rename => Action::Run(Command::RenameTone { name }),
-                    });
-                    out.push(Action::Rescan);
-                }
-                st.naming = None;
+                None => dim(ui, t, &format!("Shared tone · {} saved in the album's tones folder · changes save as you make them", tones.len())),
             }
+        });
+        let bar = profiles::Bar {
+            t,
+            what: "tone",
+            current: Some(&v.tone.name),
+            list: &tones,
+            changed: false,
+            autosaved: true,
+            can_new: true,
+            overwrites: false,
+            width: 260.0,
+        };
+        let act = profiles::bar(ui, &mut st.profiles, "tone", &bar).and_then(|a| match a {
+            profiles::Act::Pick(name) => Some(Action::Load(Command::OpenTone { name })),
+            profiles::Act::New(name) => Some(Action::Load(Command::NewTone { name, copy: false })),
+            profiles::Act::SaveAs(name) => Some(Action::Run(Command::NewTone { name, copy: true })),
+            profiles::Act::Rename(name) => Some(Action::Run(Command::RenameTone { name })),
+            profiles::Act::Save => None,
+        });
+        if let Some(a) = act {
+            out.push(a);
+            out.push(Action::Rescan);
         }
         for p in v.problems {
             ui.label(RichText::new(p).font(fonts::ui(13.0)).color(t.rec));
@@ -431,6 +566,7 @@ fn describe(b: Block, v: &View) -> (String, String, Color32, bool) {
             }
         }
         Block::Echo => ("Echo".into(), format!("{} · {} repeats · {} mix", echo_name(tn.delay.beats), pct(tn.delay.feedback), pct(tn.delay.mix)), t.cyan, false),
+        Block::Spread => ("Spread".into(), format!("width {:.0} · {:.0} ms · drift {:.0}", tn.spread.width * 100.0, tn.spread.time_ms, tn.spread.drift * 100.0), t.blue, false),
         Block::Room => ("Room".into(), format!("size {:.0} · {} mix", tn.reverb.size * 100.0, pct(tn.reverb.mix)), t.mag, false),
     }
 }
@@ -443,10 +579,13 @@ fn chain(ui: &mut Ui, st: &mut State, v: &View, out: &mut Vec<Action>) {
     let t = v.t;
     panel(ui, t, t.line, |ui| {
         ui.horizontal(|ui| {
-            widgets::card_title(ui, t, "Signal chain");
+            crate::widgets::card_fold(ui, t, "Signal chain", true);
             dim(ui, t, "top to bottom, left to right: the way your guitar goes through it");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| dim(ui, t, "click to edit · 1–9, 0 select · B switches it"));
         });
+        if crate::widgets::folded(ui) {
+            return;
+        }
         const RH: f32 = 68.0;
         const RG: f32 = 18.0;
         const LABEL_W: f32 = 96.0;
@@ -455,31 +594,49 @@ fn chain(ui: &mut Ui, st: &mut State, v: &View, out: &mut Vec<Action>) {
             ("FRONT", "before the amp", t.dim, &[(Block::Gate, 196.0), (Block::Comp, 214.0), (Block::Boost, 196.0), (Block::Phaser, 226.0), (Block::Pedal, 230.0)]),
             ("AMP", "capture + EQ", t.accent, &[(Block::Amp, 430.0), (Block::Eq, 270.0)]),
             ("CAB", "speaker IRs", t.orange, &[(Block::Cab, 430.0)]),
-            ("EFFECTS", "after the cab", t.dim, &[(Block::Echo, 250.0), (Block::Room, 250.0)]),
+            ("EFFECTS", "after the cab", t.dim, &[(Block::Spread, 250.0), (Block::Echo, 250.0), (Block::Room, 250.0)]),
         ];
         let w = ui.available_width();
-        let spine_x = LABEL_W + 16.0;
+        // The hardware look puts each row's label above it, so the blocks get the width.
+        let hw = crate::hw::on();
+        let (rg, top, spine_x) = if hw { (34.0, 22.0, 18.0) } else { (RG, 0.0, LABEL_W + 16.0) };
         let x0 = spine_x + 24.0;
         let natural = stages.iter().map(|s| s.3.iter().map(|b| b.1).sum::<f32>() + GAP * (s.3.len() as f32 - 1.0)).fold(0.0, f32::max) + 54.0;
         let k = ((w - x0) / natural).min(1.0);
-        let h = 4.0 * RH + 3.0 * RG;
+        let h = top + 4.0 * RH + 3.0 * rg;
         let (area, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
         let p = ui.painter().clone();
-        let line = mix(t.dim, t.panel, 0.45);
+        let line = if hw { mix(t.panel, Color32::BLACK, 0.30) } else { mix(t.dim, t.panel, 0.45) };
+        let cable = Stroke::new(3.0, line);
         let cap = |c: Pos2, name: &str| {
+            if hw {
+                // A metal jack, lit in the LED colour.
+                p.circle_filled(c + Vec2::new(0.0, 2.0), 17.0, Color32::from_black_alpha(110));
+                p.circle_filled(c, 17.0, Color32::from_rgb(0x9c, 0x9a, 0x92));
+                p.circle_filled(c + Vec2::new(-1.0, -1.5), 15.0, Color32::from_rgb(0xc9, 0xc6, 0xbb));
+                p.circle_filled(c, 13.5, crate::hw::tone(t, -0.72));
+                p.circle_stroke(c, 17.0, Stroke::new(1.0, crate::hw::edge(t)));
+                p.text(c, Align2::CENTER_CENTER, name, fonts::semi(10.0), crate::hw::led_color(t));
+                return;
+            }
             p.circle_filled(c, 17.0, t.panel);
             p.circle_stroke(c, 17.0, Stroke::new(2.0, t.dim));
             p.text(c, Align2::CENTER_CENTER, name, fonts::semi(10.0), t.bright);
         };
         let spine = area.left() + spine_x;
-        let row_y = |i: usize| area.top() + i as f32 * (RH + RG);
-        p.line_segment([Pos2::new(spine, row_y(0) + RH / 2.0), Pos2::new(spine, row_y(3) + RH / 2.0)], Stroke::new(3.0, line));
+        let row_y = |i: usize| area.top() + top + i as f32 * (RH + rg);
+        p.line_segment([Pos2::new(spine, row_y(0) + RH / 2.0), Pos2::new(spine, row_y(3) + RH / 2.0)], cable);
         let mut out_at = Pos2::ZERO;
         for (i, (label, note, col, blocks)) in stages.iter().enumerate() {
             let y = row_y(i);
             let cy = y + RH / 2.0;
-            p.text(Pos2::new(area.left(), cy - 8.0), Align2::LEFT_CENTER, *label, fonts::semi(12.0), *col);
-            p.text(Pos2::new(area.left(), cy + 10.0), Align2::LEFT_CENTER, *note, fonts::ui(11.0), t.dim);
+            if hw {
+                let lr = crate::hw::engrave(&p, t, Pos2::new(area.left() + x0, y - 13.0), label, 10.0);
+                p.text(Pos2::new(lr.right() + 10.0, y - 13.0), Align2::LEFT_CENTER, *note, fonts::ui(11.0), t.dim);
+            } else {
+                p.text(Pos2::new(area.left(), cy - 8.0), Align2::LEFT_CENTER, *label, fonts::semi(12.0), *col);
+                p.text(Pos2::new(area.left(), cy + 10.0), Align2::LEFT_CENTER, *note, fonts::ui(11.0), t.dim);
+            }
             let mut x = area.left() + x0;
             let mut end = x;
             for (b, bw) in blocks.iter() {
@@ -490,13 +647,13 @@ fn chain(ui: &mut Ui, st: &mut State, v: &View, out: &mut Vec<Action>) {
                 x += bw + GAP * k;
             }
             let last = i == 3;
-            p.line_segment([Pos2::new(spine, cy), Pos2::new(area.left() + x0, cy)], Stroke::new(3.0, line));
+            p.line_segment([Pos2::new(spine, cy), Pos2::new(area.left() + x0, cy)], cable);
             if last {
                 out_at = Pos2::new(end + GAP + 17.0, cy);
-                p.line_segment([Pos2::new(end, cy), Pos2::new(out_at.x - 17.0, cy)], Stroke::new(3.0, line));
+                p.line_segment([Pos2::new(end, cy), Pos2::new(out_at.x - 17.0, cy)], cable);
             }
             if i > 0 {
-                let ay = y - RG / 2.0;
+                let ay = y - rg / 2.0;
                 p.add(Shape::convex_polygon(vec![Pos2::new(spine - 7.0, ay - 4.0), Pos2::new(spine + 7.0, ay - 4.0), Pos2::new(spine, ay + 5.0)], line, Stroke::NONE));
             }
             // The gaps between blocks show the cable.
@@ -504,7 +661,7 @@ fn chain(ui: &mut Ui, st: &mut State, v: &View, out: &mut Vec<Action>) {
             for (j, (_, bw)) in blocks.iter().enumerate() {
                 gx += bw * k;
                 if j + 1 < blocks.len() {
-                    p.line_segment([Pos2::new(gx, cy), Pos2::new(gx + GAP * k, cy)], Stroke::new(3.0, line));
+                    p.line_segment([Pos2::new(gx, cy), Pos2::new(gx + GAP * k, cy)], cable);
                 }
                 gx += GAP * k;
             }
@@ -541,6 +698,10 @@ fn block(ui: &mut Ui, p: &egui::Painter, r: Rect, b: Block, st: &mut State, v: &
             st.tab = LibTab::Cabs;
         }
     }
+    if crate::hw::on() {
+        hw_block(ui, p, r, b, (&name, &sub, col, empty), on, sel, resp.hovered(), v, out);
+        return;
+    }
     let fill = if sel { t.raised } else if resp.hovered() { mix(t.bg, t.bright, 0.04) } else { t.bg };
     p.rect_filled(r, CornerRadius::same(12), fill);
     let stroke = if sel { Stroke::new(2.0, t.accent) } else { Stroke::new(1.0, t.line) };
@@ -551,10 +712,10 @@ fn block(ui: &mut Ui, p: &egui::Painter, r: Rect, b: Block, st: &mut State, v: &
     }
     let bar = Rect::from_min_size(Pos2::new(r.left() + 10.0, r.top() + 10.0), Vec2::new(5.0, r.height() - 20.0));
     p.rect_filled(bar, CornerRadius::same(3), if on { col } else { mix(col, t.bg, 0.7) });
-    let key = BLOCKS.iter().position(|x| *x == b).map(|i| (i + 1) % 10).unwrap_or(0);
+    let key = BLOCKS.iter().position(|x| *x == b).filter(|i| *i < 10).map(|i| ((i + 1) % 10).to_string()).unwrap_or_default();
     let clip = p.with_clip_rect(r.shrink(2.0));
     let tx = r.left() + 27.0;
-    clip.text(Pos2::new(tx, r.top() + 23.0), Align2::LEFT_CENTER, key.to_string(), fonts::mono(11.0), t.dim);
+    clip.text(Pos2::new(tx, r.top() + 23.0), Align2::LEFT_CENTER, &key, fonts::mono(11.0), t.dim);
     clip.text(Pos2::new(tx + 16.0, r.top() + 23.0), Align2::LEFT_CENTER, &name, fonts::heading(17.0), if on { t.bright } else { t.dim });
     clip.text(Pos2::new(tx + 16.0, r.top() + 48.0), Align2::LEFT_CENTER, &sub, fonts::mono(12.0), if on { t.text } else { t.dim });
     // The on/off switch (hidden on an empty slot).
@@ -566,6 +727,46 @@ fn block(ui: &mut Ui, p: &egui::Painter, r: Rect, b: Block, st: &mut State, v: &
         let kx = if on { sw.right() - 9.0 } else { sw.left() + 9.0 };
         p.circle_filled(Pos2::new(kx, sw.center().y), 5.0, if on { t.bg } else { t.dim });
         if sr.clicked() {
+            out.push(set(path, json!(!on)));
+        }
+    }
+}
+
+/// A chain block in the hardware look: a raised face (pressed in when off), a lit strip in the
+/// block's colour, and an LED that switches it (BASELINE › Changes › Tone workbench as hardware).
+#[allow(clippy::too_many_arguments)]
+fn hw_block(ui: &mut Ui, p: &egui::Painter, r: Rect, b: Block, (name, sub, col, empty): (&str, &str, Color32, bool), on: bool, sel: bool, hot: bool, v: &View, out: &mut Vec<Action>) {
+    let t = v.t;
+    if empty {
+        p.extend(crate::hw::glass_face(t, r));
+        p.extend(crate::hw::glass_rim(t, r));
+        dashed_rect(p, r.shrink(4.0), Stroke::new(1.0, mix(t.dim, t.bg, 0.45)));
+    } else {
+        crate::hw::button(p, t, r, !on, hot, None);
+    }
+    if sel {
+        p.rect_stroke(r.expand(2.5), CornerRadius::same(8), Stroke::new(2.0, t.accent), StrokeKind::Outside);
+    }
+    let strip = Rect::from_min_size(Pos2::new(r.left() + 10.0, r.top() + 12.0), Vec2::new(4.0, r.height() - 24.0));
+    if on {
+        p.rect_filled(strip.expand(2.0), CornerRadius::same(3), col.gamma_multiply(0.22));
+        p.rect_filled(strip, CornerRadius::same(2), col);
+    } else {
+        p.rect_filled(strip, CornerRadius::same(2), mix(col, t.bg, 0.78));
+    }
+    let key = BLOCKS.iter().position(|x| *x == b).filter(|i| *i < 10).map(|i| ((i + 1) % 10).to_string()).unwrap_or_default();
+    p.text(Pos2::new(r.right() - 19.0, r.bottom() - 17.0), Align2::CENTER_CENTER, &key, fonts::mono(11.0), t.dim);
+    let clip = p.with_clip_rect(Rect::from_min_max(r.min + Vec2::splat(2.0), Pos2::new(r.right() - 32.0, r.bottom() - 2.0)));
+    let ink = if on { crate::hw::button_ink(t) } else { t.dim };
+    let tx = r.left() + 24.0;
+    let name = if name == "Compressor" { "Comp" } else { name };
+    clip.text(Pos2::new(tx, r.top() + 23.0), Align2::LEFT_CENTER, name, fonts::heading(16.0), ink);
+    clip.text(Pos2::new(tx, r.top() + 47.0), Align2::LEFT_CENTER, sub, fonts::mono(11.0), if on { t.text } else { t.dim });
+    if !empty && let Some(path) = b.on_path() {
+        let c = Pos2::new(r.right() - 19.0, r.top() + 22.0);
+        let lr = ui.interact(Rect::from_center_size(c, Vec2::splat(30.0)), ui.make_persistent_id(("tone_led", b as u8)), Sense::click()).on_hover_text(if on { "On (click to bypass)" } else { "Bypassed (click to switch on)" });
+        crate::hw::led(p, c, if lr.hovered() { 5.0 } else { 4.5 }, crate::hw::led_color(t), on);
+        if lr.clicked() {
             out.push(set(path, json!(!on)));
         }
     }
@@ -585,8 +786,7 @@ fn chip(ui: &mut Ui, t: &Theme, text: &str, color: Color32) {
 }
 
 pub(crate) fn toggle_chip(ui: &mut Ui, t: &Theme, text: &str, on: bool) -> bool {
-    let (fill, fg, line) = if on { (t.accent, t.bg, t.accent) } else { (t.bg, t.text, t.line) };
-    ui.add(egui::Button::new(RichText::new(text).font(fonts::semi(12.0)).color(fg)).fill(fill).stroke(Stroke::new(1.0, line)).corner_radius(CornerRadius::same(8)).min_size(Vec2::new(0.0, 28.0))).clicked()
+    crate::widgets::hw_toggle(ui, t, text, on, 30.0)
 }
 
 /// How much the compressor is turning the guitar down: a bar growing right from 0 to −24 dB.
@@ -605,10 +805,9 @@ fn squash_meter(ui: &mut Ui, t: &Theme, col: Color32, db: f32) {
 }
 
 /// The selected block's editor.
-fn editor(ui: &mut Ui, st: &mut State, v: &View, out: &mut Vec<Action>) {
+fn editor(ui: &mut Ui, st: &mut State, v: &View, out: &mut Vec<Action>, b: Block) {
     let t = v.t;
     let tn = v.tone;
-    let b = st.sel;
     let (_, _, col, _) = describe(b, v);
     panel(ui, t, col, |ui| {
         let title = match b {
@@ -618,24 +817,36 @@ fn editor(ui: &mut Ui, st: &mut State, v: &View, out: &mut Vec<Action>) {
             Block::Boost => "BOOST · TIGHT",
             Block::Phaser => "PHASER",
             Block::Pedal => "PEDAL · NAM CAPTURE",
-            Block::Amp => "AMP · NAM CAPTURE",
+            Block::Amp => "AMP",
             Block::Eq => "EQ · AFTER THE AMP",
             Block::Cab => "CAB · SPEAKER IRS",
             Block::Echo => "ECHO · IN TIME WITH THE SONG",
             Block::Room => "ROOM",
+            Block::Spread => "SPREAD · ONE GUITAR ACROSS BOTH SPEAKERS",
         };
         ui.horizontal(|ui| {
-            caps(ui, title, col);
+            if crate::hw::on() {
+                crate::widgets::card_fold(ui, t, title, true);
+            } else {
+                caps(ui, title, col);
+            }
             if let Some(path) = b.on_path() {
                 let on = b.is_on(tn);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let label = if on { "Bypass (B)" } else { "Switch on (B)" };
-                    if widgets::pill(ui, t, label).clicked() {
+                    let clicked = if crate::hw::on() {
+                        widgets::hw_button(ui, t, "Bypass (B)", Some(on), !on, 30.0, true).on_hover_text(if on { "On: click to bypass" } else { "Bypassed: click to switch on" }).clicked()
+                    } else {
+                        widgets::pill(ui, t, if on { "Bypass (B)" } else { "Switch on (B)" }).clicked()
+                    };
+                    if clicked {
                         out.push(set(path, json!(!on)));
                     }
                 });
             }
         });
+        if crate::hw::on() && crate::widgets::folded(ui) {
+            return;
+        }
         match b {
             Block::Io => {
                 dim(ui, t, "Input trims the guitar before anything else; output sets the whole tone's level.");
@@ -683,6 +894,7 @@ fn editor(ui: &mut Ui, st: &mut State, v: &View, out: &mut Vec<Action>) {
                     ("Mid push", tn.boost.mid_db, 0.0, 12.0, 3.0, db(tn.boost.mid_db), "boost.mid_db"),
                 ], out);
             }
+            Block::Pedal | Block::Amp if crate::hw::on() => amp_unit(ui, b, v, out),
             Block::Pedal | Block::Amp => capture_editor(ui, b, col, v, out),
             Block::Eq => {
                 let e = &tn.eq;
@@ -736,6 +948,17 @@ fn editor(ui: &mut Ui, st: &mut State, v: &View, out: &mut Vec<Action>) {
                     ("Mix", d.mix, 0.0, 1.0, 0.2, pct(d.mix), "delay.mix"),
                     ("Darker", d.high_cut_hz, 1000.0, 12000.0, 4000.0, hz(d.high_cut_hz), "delay.high_cut_hz"),
                 ], out);
+            }
+            Block::Spread => {
+                let s = &tn.spread;
+                knob_row(ui, t, col, &[
+                    ("Width", s.width, 0.0, 1.0, 0.6, format!("{:.0}", s.width * 100.0), "spread.width"),
+                    ("Time", s.time_ms, 5.0, 40.0, 14.0, format!("{:.0} ms", s.time_ms), "spread.time_ms"),
+                    ("Drift", s.drift, 0.0, 1.0, 0.5, format!("{:.0}", s.drift * 100.0), "spread.drift"),
+                    ("Tone", s.tone_hz, 1500.0, 12000.0, 6000.0, hz(s.tone_hz), "spread.tone_hz"),
+                ], out);
+                ui.add_space(6.0);
+                ui.label(RichText::new("Makes the left and right speakers differ, so the guitar fills the space between and beyond them. In mono it is the plain guitar.").font(fonts::ui(12.0)).color(t.dim));
             }
             Block::Room => {
                 let r = &tn.reverb;
@@ -833,6 +1056,270 @@ fn capture_editor(ui: &mut Ui, b: Block, col: Color32, v: &View, out: &mut Vec<A
     });
 }
 
+/// Text with extra letter spacing (`em` of the font size), placed by `anchor`.
+fn spaced(p: &egui::Painter, pos: Pos2, anchor: Align2, text: &str, font: egui::FontId, color: Color32, em: f32) -> Rect {
+    let mut job = egui::text::LayoutJob::default();
+    let size = font.size;
+    job.append(text, 0.0, egui::TextFormat { font_id: font, color, extra_letter_spacing: size * em, ..Default::default() });
+    let g = p.layout_job(job);
+    let r = anchor.anchor_size(pos, g.size());
+    p.galley(r.min, g, color);
+    r
+}
+
+/// Names with the words they all start with taken off ("Mesa Mark IIC+ Rock" → "Rock").
+fn trim_shared(names: &[&str]) -> Vec<String> {
+    let words: Vec<Vec<&str>> = names.iter().map(|n| n.split_whitespace().collect()).collect();
+    let mut k = 0;
+    while names.len() > 1 && words.iter().all(|w| w.len() > k + 1 && w[k] == words[0][k]) {
+        k += 1;
+    }
+    words.iter().map(|w| w[k..].join(" ")).collect()
+}
+
+/// An engraved label at the start of a row, `w` wide.
+fn row_label(ui: &mut Ui, t: &Theme, text: &str, w: f32) {
+    let (r, _) = ui.allocate_exact_size(Vec2::new(w, 32.0), Sense::hover());
+    crate::hw::engrave(ui.painter(), t, Pos2::new(r.left(), r.center().y), text, 10.0);
+}
+
+/// One LED ladder: 32 segments over −60…0 dB, yellow from −12, red from −3.
+/// A cut slider, drawn as the app's sliders are: the cut-away side filled, a light thumb. Log scale between `lo` and
+/// `hi`; drag, double-click resets. `low` lights the left side (a low cut).
+#[allow(clippy::too_many_arguments)]
+fn cut_slider(ui: &mut Ui, t: &Theme, label: &str, v: f32, lo: f32, hi: f32, default: f32, low: bool, w: f32) -> Option<f32> {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 42.0), Sense::click_and_drag());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::ResizeHorizontal).on_hover_text("Drag left or right · double-click resets");
+    let track = Rect::from_min_max(Pos2::new(rect.left(), rect.top() + 27.0), Pos2::new(rect.right(), rect.top() + 33.0));
+    let to_f = |x: f32| ((x / lo).ln() / (hi / lo).ln()).clamp(0.0, 1.0);
+    let from_f = |f: f32| lo * (hi / lo).powf(f.clamp(0.0, 1.0));
+    let mut out = None;
+    if (resp.dragged() || resp.drag_started())
+        && let Some(pp) = resp.interact_pointer_pos()
+    {
+        let nv = from_f((pp.x - track.left()) / track.width());
+        if (nv - v).abs() > 0.01 {
+            out = Some(nv);
+        }
+    }
+    if resp.double_clicked() {
+        out = Some(default);
+    }
+    let shown = out.unwrap_or(v);
+    let p = ui.painter();
+    let g = crate::fl::caps(p, label, 10.0, t.dim);
+    p.galley(Pos2::new(rect.left(), rect.top() + 9.0 - g.size().y / 2.0), g, t.dim);
+    p.text(Pos2::new(rect.right(), rect.top() + 9.0), Align2::RIGHT_CENTER, hz(shown), fonts::mono(12.0), t.text);
+    // The app's slider: the cut-away side filled, a light thumb.
+    let hot = resp.hovered() || resp.dragged();
+    let led = crate::hw::led_color(t);
+    let fill = if hot { mix(led, Color32::WHITE, 0.15) } else { led };
+    crate::fl::slider(p, t, track, if low { 0.0 } else { 1.0 }, to_f(shown), fill, 5.0, Vec2::new(7.0, 15.0));
+    out
+}
+
+/// The Amp (or Pedal) editor as one rack unit (BASELINE › Changes › "Tone workbench as
+/// hardware"; design board "Amp · B Rack preamp (A2)").
+fn amp_unit(ui: &mut Ui, b: Block, v: &View, out: &mut Vec<Action>) {
+    let t = v.t;
+    let tn = v.tone;
+    let amp = b == Block::Amp;
+    let (c, info, key) = if amp { (&tn.amp, v.amp, "amp") } else { (&tn.pedal, v.pedal, "pedal") };
+    let Some(i) = info else {
+        let msg = match &c.model {
+            Some(m) => format!("{} couldn't be loaded. Pick another capture in the library below.", m.display()),
+            None => format!("No {key} capture yet. Pick one in the library below: .nam files go in the album's amps folder."),
+        };
+        ui.label(RichText::new(msg).font(fonts::ui(13.0)).color(t.dim));
+        return;
+    };
+    let model = c.model.as_deref();
+    // The other captures in the loaded one's folder, by name.
+    let mut sibs: Vec<(&Path, &CaptureInfo)> = Vec::new();
+    let mut here: Option<String> = None;
+    if let (Some(lib), Some(m)) = (v.library, model)
+        && let Some(me) = lib.captures.iter().find(|x| same_file(m, &x.rel, v.album))
+    {
+        here = Some(me.rel.display().to_string());
+        let dir = me.rel.parent();
+        sibs = lib.captures.iter().filter(|x| x.rel.parent() == dir).filter_map(|x| x.info.as_ref().ok().map(|i| (x.rel.as_path(), i))).collect();
+        sibs.sort_by_key(|s| s.1.name.to_lowercase());
+    }
+    let pos = sibs.iter().position(|(p, _)| model.is_some_and(|m| same_file(m, p, v.album)));
+    let folder = model.and_then(|m| m.parent()).and_then(|d| d.file_name()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let plays = starfire_devices::level_db(v.rig, c.level, Some(i));
+
+    // The display.
+    let w = ui.available_width();
+    let (r, _) = ui.allocate_exact_size(Vec2::new(w, 174.0), Sense::hover());
+    let p = ui.painter();
+    // A readout like the toolbar's: the flat CRT face, cream text, grey captions.
+    crate::fl::lcd_at(p, t, r, true);
+    let led = t.lt;
+    let soft = mix(t.lt, t.lcd, 0.35);
+    let label_ink = t.dim;
+    let x = r.left() + 16.0;
+    let mut where_ = format!("{} › {}", if amp { "AMPS" } else { "PEDALS" }, folder.to_uppercase());
+    if let (Some(k), n) = (pos, sibs.len())
+        && n > 1
+    {
+        where_ += &format!(" · {} OF {n}", k + 1);
+    }
+    let big = if plays.abs() < 0.05 { "0.0".to_string() } else { format!("{plays:+.1}").replace('-', "−") };
+    let br = p.text(Pos2::new(r.right() - 16.0, r.top() + 48.0), Align2::RIGHT_CENTER, &big, fonts::mono(44.0), led);
+    spaced(p, Pos2::new(r.right() - 16.0, r.top() + 18.0), Align2::RIGHT_CENTER, "PLAYS AT · DB", fonts::bold(10.0), label_ink, 0.08);
+    let left = p.with_clip_rect(Rect::from_min_max(r.min, Pos2::new(br.left() - 14.0, r.bottom())));
+    spaced(&left, Pos2::new(x, r.top() + 18.0), Align2::LEFT_CENTER, &where_, fonts::bold(10.0), label_ink, 0.08);
+    left.text(Pos2::new(x, r.top() + 48.0), Align2::LEFT_CENTER, &i.name, fonts::heading(30.0), led);
+    let mut facts = Vec::new();
+    if let Some(tt) = &i.tone_type {
+        facts.push(tt.replace('_', " "));
+    }
+    match i.includes_cab {
+        Some(true) => facts.push("includes a cab".into()),
+        Some(false) => facts.push(if amp { "amp only".into() } else { "pedal".into() }),
+        None => {}
+    }
+    facts.push(i.architecture.clone());
+    facts.push(format!("{:.0}k", i.sample_rate / 1000.0));
+    left.text(Pos2::new(x, r.top() + 78.0), Align2::LEFT_CENTER, facts.join(" · ").to_uppercase(), fonts::mono(11.0), soft);
+    let mut who = Vec::new();
+    if let Some(m) = &i.modeled_by {
+        who.push(format!("by {m}"));
+    } else if let Some(g) = &i.gear {
+        who.push(g.clone());
+    }
+    if let Some(l) = i.loudness {
+        who.push(format!("loudness {}", db(l)));
+    }
+    if let Some(d) = i.input_dbu {
+        who.push(format!("calibrated {d:+.1} dBu"));
+    }
+    left.text(Pos2::new(x, r.top() + 94.0), Align2::LEFT_CENTER, who.join(" · ").to_uppercase(), fonts::mono(11.0), soft);
+    let on = b.is_on(tn);
+    let meters = [("GUITAR", v.levels[0]), ("INTO", if on && amp { v.levels[1] } else { -120.0 }), ("OUT", if on && amp { v.levels[2] } else { -120.0 })];
+    let meters = if amp { &meters[..] } else { &meters[..1] };
+    for (k, (name, lv)) in meters.iter().enumerate() {
+        let y = r.top() + 120.0 + k as f32 * 17.0;
+        spaced(p, Pos2::new(x, y), Align2::LEFT_CENTER, name, fonts::bold(10.0), label_ink, 0.08);
+        let bar = Rect::from_min_max(Pos2::new(x + 58.0, y - 3.5), Pos2::new(r.right() - 76.0, y + 3.5));
+        let n = ((bar.width() + 1.0) / 8.0).floor().max(8.0) as usize;
+        // The app's meter, with unlit segments light enough to show on the dark face.
+        let (level, sw) = (((*lv + 60.0) / 60.0).clamp(0.0, 1.0), (bar.width() - (n as f32 - 1.0)) / n as f32);
+        for k in 0..n {
+            let lit = level * n as f32 >= k as f32 + 0.5;
+            let col = if !lit { mix(t.lcd, t.lt, 0.10) } else if k + n / 8 >= n { t.accent } else { t.ok };
+            let sx = bar.left() + k as f32 * (sw + 1.0);
+            p.rect_filled(Rect::from_min_max(Pos2::new(sx, bar.top()), Pos2::new(sx + sw, bar.bottom())), CornerRadius::ZERO, col);
+        }
+        let txt = if *lv <= -90.0 { "−∞ dB".to_string() } else { format!("{lv:.0} dB").replace('-', "−") };
+        p.text(Pos2::new(r.right() - 16.0, y), Align2::RIGHT_CENTER, txt, fonts::mono(11.0), led);
+    }
+
+    // The knobs, spread across.
+    let e = &tn.eq;
+    let mut ks: Vec<(&str, f32, f32, f32, String, String)> = vec![("Gain", c.input_db, -24.0, 24.0, db(c.input_db), format!("{key}.input_db"))];
+    if amp {
+        ks.push(("Bass", e.bass_db, -12.0, 12.0, db(e.bass_db), "eq.bass_db".into()));
+        ks.push(("Middle", e.mid_db, -12.0, 12.0, db(e.mid_db), "eq.mid_db".into()));
+        ks.push(("Treble", e.treble_db, -12.0, 12.0, db(e.treble_db), "eq.treble_db".into()));
+    }
+    ks.push(("Master", c.output_db, -24.0, 24.0, db(c.output_db), format!("{key}.output_db")));
+    let n = ks.len() as f32;
+    let gap = if amp { ((w - 84.0 * n) / (n - 1.0)).max(8.0) } else { 40.0 };
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        for (label, val, lo, hi, text, path) in &ks {
+            if let Some(nv) = knob(ui, t, label, *val, *lo, *hi, 0.0, text, t.accent) {
+                if path.starts_with("eq.") && !e.on {
+                    out.push(set("eq.on", json!(true)));
+                }
+                out.push(set(path, num(nv)));
+            }
+        }
+    });
+
+    // The cuts.
+    if amp {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 28.0;
+            let sw = (w - 28.0) / 2.0;
+            for (label, val, lo, hi, def, low, path) in [("Low cut", e.low_cut_hz, 20.0, 300.0, 80.0, true, "eq.low_cut_hz"), ("High cut", e.high_cut_hz, 2000.0, 16000.0, 9000.0, false, "eq.high_cut_hz")] {
+                if let Some(nv) = cut_slider(ui, t, label, val, lo, hi, def, low, sw) {
+                    if !e.on {
+                        out.push(set("eq.on", json!(true)));
+                    }
+                    out.push(set(path, num(nv)));
+                }
+            }
+        });
+    }
+
+    // Level.
+    let sel = match c.level {
+        CaptureLevel::Raw => 0,
+        CaptureLevel::Normalized => 1,
+        CaptureLevel::Calibrated => 2,
+    };
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        row_label(ui, t, "Level", 64.0);
+        for (k, name) in ["Raw", "Normalized", "Calibrated"].iter().enumerate() {
+            if widgets::hw_button(ui, t, name, Some(sel == k), sel == k, 32.0, true).clicked() && sel != k {
+                out.push(set(&format!("{key}.level"), json!(["raw", "normalized", "calibrated"][k])));
+            }
+        }
+    });
+    let hint = match c.level {
+        CaptureLevel::Normalized if i.loudness.is_none() => "This file has no loudness in it, so it plays raw.",
+        CaptureLevel::Calibrated if v.rig.interface_dbu.is_none() => "Calibrated needs the interface level (Input card, right).",
+        CaptureLevel::Calibrated if !i.calibrated() => "This capture wasn't calibrated when it was made, so it plays normalized.",
+        CaptureLevel::Normalized => "Every capture plays at the same loudness, so swapping amps compares tone, not volume.",
+        CaptureLevel::Calibrated => "As loud as the real amp was for your guitar's level.",
+        CaptureLevel::Raw => "As loud as the file plays.",
+    };
+    dim(ui, t, hint);
+
+    // The folder's other captures, star and Remove.
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        row_label(ui, t, "Folder", 64.0);
+        let names: Vec<&str> = sibs.iter().map(|s| s.1.name.as_str()).collect();
+        let short = trim_shared(&names);
+        // As many as fit, starting just before the loaded one; the rest are in the library.
+        let mut shown = 0;
+        let first = pos.unwrap_or(0).saturating_sub(1);
+        for (k, ((rel, _), name)) in sibs.iter().zip(&short).enumerate().skip(first) {
+            let bw = ui.painter().layout_no_wrap(name.clone(), fonts::semi(12.0), t.text).size().x + 52.0;
+            if ui.available_width() - bw < 190.0 {
+                break;
+            }
+            let this = pos == Some(k);
+            if widgets::hw_button(ui, t, name, Some(this), this, 32.0, true).on_hover_text(names[k]).clicked() && !this {
+                out.push(Action::Load(Command::LoadCapture { slot: key.into(), path: rel.display().to_string() }));
+            }
+            shown += 1;
+        }
+        if sibs.len() > shown {
+            ui.label(RichText::new(format!("+{}", sibs.len() - shown)).font(fonts::ui(12.0)).color(t.dim)).on_hover_text("The rest of this folder is in the library below");
+        }
+        if sibs.len() < 2 {
+            dim(ui, t, "the only capture in its folder");
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if widgets::hw_button(ui, t, "Remove", None, false, 32.0, true).clicked() {
+                out.push(Action::Load(Command::LoadCapture { slot: key.into(), path: "none".into() }));
+            }
+            if let Some(k) = &here {
+                let starred = v.starred.contains(k);
+                if widgets::hw_button(ui, t, "★", Some(starred), starred, 32.0, true).on_hover_text(if starred { "Starred (S): click to unstar" } else { "Star this capture (S)" }).clicked() {
+                    out.push(Action::Star(k.clone()));
+                }
+            }
+        });
+    });
+}
+
 const TONE_TYPES: [(&str, &[&str]); 3] = [("High gain", &["hi_gain", "high_gain", "fuzz"]), ("Crunch", &["crunch", "overdrive"]), ("Clean", &["clean"])];
 
 fn is_pedal(i: &CaptureInfo) -> bool {
@@ -844,13 +1331,27 @@ fn same_file(a: &Path, b: &Path, album: &Path) -> bool {
     abs(a) == abs(b)
 }
 
-fn library(ui: &mut Ui, st: &mut State, v: &View, out: &mut Vec<Action>) {
+/// The library card. `fixed` shows one tab without the tab switch (under a part's editors).
+fn library(ui: &mut Ui, st: &mut State, v: &View, out: &mut Vec<Action>, fixed: Option<LibTab>) {
+    match fixed {
+        Some(tab) => {
+            let keep = std::mem::replace(&mut st.tab, tab);
+            library_card(ui, st, v, out, false);
+            if st.tab == tab {
+                st.tab = keep;
+            }
+        }
+        None => library_card(ui, st, v, out, true),
+    }
+}
+
+fn library_card(ui: &mut Ui, st: &mut State, v: &View, out: &mut Vec<Action>, tabs: bool) {
     let t = v.t;
     panel(ui, t, t.line, |ui| {
         ui.horizontal(|ui| {
-            widgets::card_title(ui, t, "Library");
+            crate::widgets::card_fold(ui, t, if tabs { "Library" } else { ["Amps", "Pedals", "Cabs", "TONE3000"][st.tab as usize] }, true);
             let tab = st.tab as usize;
-            if let Some(i) = widgets::segmented(ui, t, &["Amps", "Pedals", "Cabs", "TONE3000"], tab, 30.0, false) {
+            if tabs && let Some(i) = widgets::segmented(ui, t, &["Amps", "Pedals", "Cabs", "TONE3000"], tab, 30.0, false) {
                 st.tab = [LibTab::Amps, LibTab::Pedals, LibTab::Cabs, LibTab::Tone3000][i];
             }
             if st.tab == LibTab::Tone3000 {
@@ -866,6 +1367,9 @@ fn library(ui: &mut Ui, st: &mut State, v: &View, out: &mut Vec<Action>) {
                 out.push(Action::Rescan);
             }
         });
+        if crate::widgets::folded(ui) {
+            return;
+        }
         if st.tab == LibTab::Tone3000 {
             out.extend(crate::t3k::body(ui, t, &mut st.t3k, &v.t3k).into_iter().map(Action::T3k));
             return;
@@ -1078,12 +1582,12 @@ fn meter(ui: &mut Ui, t: &Theme, name: &str, dbfs: f32, color: Color32) {
         let w = (ui.available_width() - 80.0).max(60.0);
         let (r, _) = ui.allocate_exact_size(Vec2::new(w, 14.0), Sense::hover());
         let p = ui.painter();
-        p.rect_filled(r, CornerRadius::same(5), t.raised);
+        p.rect_filled(r, CornerRadius::same(3), t.inp);
         let x = |d: f32| r.left() + r.width() * ((d + 60.0) / 60.0).clamp(0.0, 1.0);
         let fill = Rect::from_min_max(r.min, Pos2::new(x(dbfs), r.bottom()));
         let col = if dbfs > -1.0 { t.rec } else { color };
         if dbfs > -60.0 {
-            p.rect_filled(fill, CornerRadius::same(5), col);
+            p.rect_filled(fill, CornerRadius::same(3), col);
         }
         let mark = x(-12.0);
         p.line_segment([Pos2::new(mark, r.top() - 3.0), Pos2::new(mark, r.bottom() + 3.0)], Stroke::new(2.0, mix(t.bright, t.panel, 0.5)));
@@ -1102,21 +1606,20 @@ pub fn input_card(ui: &mut Ui, v: &InputView) -> Vec<InputAction> {
     let mut out = Vec::new();
     widgets::card(ui, t, |ui| {
         ui.horizontal(|ui| {
-            widgets::card_title(ui, t, "Input");
+            crate::widgets::card_fold(ui, t, "Input", true);
             let port = v.port.map(|p| p.rsplit(':').next().unwrap_or(p).to_string()).unwrap_or_else(|| "not connected".into());
             dim(ui, t, &port);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let on = v.rig.monitor;
-                let r = if on {
-                    ui.add(egui::Button::new(RichText::new("Monitoring on (M)").font(fonts::semi(13.0)).color(t.bg)).fill(t.ok).corner_radius(CornerRadius::same(8)).min_size(Vec2::new(0.0, 34.0)))
-                } else {
-                    widgets::pill(ui, t, "Monitoring off (M)")
-                };
+                let r = widgets::fl_button(ui, t, if on { "Monitoring on (M)" } else { "Monitoring off (M)" }, Some(on), crate::fl::Face::Up, 26.0);
                 if r.on_hover_text("Hear your guitar through the tone").clicked() {
                     out.push(InputAction::Run(Command::SetMonitor { on: Some(!on), db: None }));
                 }
             });
         });
+        if crate::widgets::folded(ui) {
+            return;
+        }
         if !v.running {
             ui.label(RichText::new("The guitar input isn't running (no audio, or the tone didn't start). See starfire.log.").font(fonts::ui(13.0)).color(t.rec));
         }

@@ -34,9 +34,29 @@ pub struct Settings {
     pub timeout: Duration,
 }
 
+/// The models the assistant can run on: (id passed to the CLI, name shown, what it is for).
+/// The first is the default.
+pub const MODELS: &[(&str, &str, &str)] = &[
+    ("claude-fable-5-2", "Fable 5.2", "The most capable: best for long jobs with many steps, such as turning a drum stem into a drum part"),
+    ("claude-opus-5-5", "Opus 5.5", "Very capable; a little quicker than Fable"),
+    ("claude-sonnet-5-5", "Sonnet 5.5", "Quick: fine for simple edits"),
+    ("claude-haiku-5-5", "Haiku 5.5", "The quickest: one-line requests"),
+];
+
+/// The id of a model from what was said: its id, its name, or a word of either ("opus").
+pub fn model_id(said: &str) -> Option<&'static str> {
+    let s = said.trim().to_lowercase();
+    MODELS.iter().find(|m| m.0 == s || m.1.to_lowercase() == s).or_else(|| MODELS.iter().find(|m| !s.is_empty() && m.0.contains(&s))).map(|m| m.0)
+}
+
+/// The name shown for a model id.
+pub fn model_name(id: &str) -> &str {
+    MODELS.iter().find(|m| m.0 == id).map(|m| m.1).unwrap_or(id)
+}
+
 impl Default for Settings {
     fn default() -> Self {
-        Settings { backend: Backend::Claude, model: Some("claude-sonnet-5-5".into()), timeout: Duration::from_secs(120) }
+        Settings { backend: Backend::Claude, model: Some(MODELS[0].0.into()), timeout: Duration::from_secs(120) }
     }
 }
 
@@ -73,7 +93,7 @@ pub struct Reply {
     pub elapsed: Duration,
 }
 
-const ONE_SHOT: &str = r#"You are the assistant inside STAR/FIRE, a small Linux DAW one musician uses to record the Aquafire albums. Songs start as generated stems (drums, bass, guitar, keys, synth, vocals) that the musician replaces part by part.
+const ONE_SHOT: &str = r#"You are the assistant inside STAR/FIRE, a small Linux DAW one musician uses to record albums. Songs start as generated stems (drums, bass, guitar, keys, synth, vocals) that the musician replaces part by part.
 
 You change the song ONLY by returning commands; the app runs them exactly as if the musician pressed the buttons, and every one can be undone. Keep "say" to one or two plain sentences: what you did, or what you need. If the request is unclear or impossible, return no commands and say why.
 

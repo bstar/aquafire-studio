@@ -1,4 +1,4 @@
-//! STAR/FIRE: a personal Linux DAW for recording the Aquafire albums.
+//! STAR/FIRE: a personal Linux DAW for recording albums one part at a time.
 
 use std::path::PathBuf;
 
@@ -36,6 +36,14 @@ fn main() {
             std::process::exit(1);
         }
         return;
+    }
+    // Plugin windows (DrumGizmo's) are X11, through XWayland. When the launcher's environment
+    // has no DISPLAY, use the first X server. Done first, before any other thread starts.
+    if std::env::var_os("DISPLAY").is_none_or(|d| d.is_empty())
+        && let Some(d) = first_x_display()
+    {
+        // SAFETY: no other thread runs yet.
+        unsafe { std::env::set_var("DISPLAY", d) };
     }
     let dir = state_dir();
     let _ = std::fs::create_dir_all(&dir);
@@ -114,4 +122,9 @@ fn fix_runtime_dir() {
             }
         }
     }
+}
+
+/// `:N` for the lowest-numbered X server socket in `/tmp/.X11-unix`.
+fn first_x_display() -> Option<String> {
+    std::fs::read_dir("/tmp/.X11-unix").ok()?.flatten().filter_map(|e| e.file_name().to_str()?.strip_prefix('X')?.parse::<u32>().ok()).min().map(|n| format!(":{n}"))
 }

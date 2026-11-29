@@ -9,9 +9,13 @@
 //! claude ──stdio/JSON-RPC──▶ starfire mcp ──socket/JSON lines──▶ STAR/FIRE (engine)
 //! ```
 //!
-//! Tools: `song_state`, `run_commands`, `resolve_positions`, `undo` (see [`tools`]).
+//! Tools: `song_state`, `run_commands`, `resolve_positions`, `undo` (see [`tools`]), and the
+//! app's own `app_state`, `app_command`, `app_help` (see [`ui`]); `starfire-cli ctl` sends the
+//! same calls, so everything the app does can be done from the command line.
 //! Socket protocol: one JSON object per line each way, `{"tool":…,"args":{…}}` →
 //! `{"ok":bool,"text":"…"}`.
+
+pub mod ui;
 
 use serde_json::{Value, json};
 use starfire_engine::{Command, Engine, Pos, Who, fmt_bar, resolve_pos};
@@ -23,14 +27,18 @@ use std::sync::Arc;
 /// The command reference: what every command does and how to say positions. Shown to the
 /// assistant in its system prompt and in the `run_commands` tool description.
 pub const REFERENCE: &str = r#"Commands (JSON objects with a "cmd" field; bars are 1-based, end_bar is exclusive):
-- {"cmd":"import_zip","path":P}            import one of the listed stem zips (use the exact path)
-- {"cmd":"open_song","path":P}             open a song folder from the album
+- {"cmd":"import_zip","path":P,"album":NAME}   import one of the listed stem zips (use the exact path) as a new song and open it; it joins album NAME (left out: the open song's album). A song already in the library is refused: open it instead
+- {"cmd":"open_song","path":P}             open a song: its folder, or just its name ("Second Song"; part of the name will do when only one song has it)
+- {"cmd":"next_song"}  {"cmd":"previous_song"}   open the song after / before the open one on its album
+- {"cmd":"new_album","name":NAME}  {"cmd":"rename_album","album":NAME,"name":S}  {"cmd":"delete_album","album":NAME}   albums group the songs and put them in order (the state's "albums"); only an empty album can be deleted, songs never are
+- {"cmd":"move_song","song":NAME,"album":NAME,"position":N}   put a song on an album (left out: its own) at place N (1 is first; left out: the end). Nothing moves on disk
 - {"cmd":"analyze_sync"}                   re-run the drum analysis (tempo grid, bar 1, sections)
 - {"cmd":"set_tempo","bpm":N}
 - {"cmd":"set_bar1","seconds":N}           where bar 1 starts in the audio
 - {"cmd":"nudge_bar1","ms":N}              negative is earlier
 - {"cmd":"set_gain","track":NAME,"db":N}   0 is unity, -12 is a lot quieter
 - {"cmd":"set_pan","track":NAME,"pan":N}   -1 hard left, 0 centre, 1 hard right (0.3 = R30)
+- {"cmd":"set_eq","track":NAME,"band":1,"kind":"low_cut","hz":80}   A track's parametric EQ (any track: stems, recorded takes, drum parts), after everything else the track does and before its fader; up to 8 bands. band is the band's number, and one past the last adds a band. kind: low_cut, low_shelf, bell, high_shelf, high_cut, notch; hz 20–20000; db ±24 (bell and shelves); q 0.1–20 (a bell's width, a cut's or shelf's steepness; 0.7 is gentle, 1–2 musical, 6+ surgical); band_on B; "remove":true takes the band out. "on":B switches the whole EQ, "clear":true removes every band, "bands":[{"kind":"bell","hz":250,"db":-3,"q":1.4},…] replaces them all. The track's line in "tracks" lists its bands. It is heard a moment after the change, not while a knob is still moving. A drum part's kit has its own per-drum low/mid/high (set_drum_mix): use this one for the whole kit's sound
 - {"cmd":"set_mute","track":NAME,"on":B}
 - {"cmd":"set_solo","track":NAME,"on":B}
 - {"cmd":"set_sections","sections":[{"name":S,"start_bar":N,"end_bar":N,"note":S}, ...]}   replaces ALL sections; no overlaps; cover the song
@@ -41,7 +49,7 @@ pub const REFERENCE: &str = r#"Commands (JSON objects with a "cmd" field; bars a
 - {"cmd":"delete_section","name":S,"then":THEN}   delete a section; THEN is "merge_previous", "merge_next", "leave_gap" or "close_gap". merge_previous/merge_next: the neighbour takes its bars; leave_gap: the bars stay with no section; close_gap: the bars and their audio are taken out of the song and everything after moves up (only when the user wants the music itself removed). If the user doesn't say, ask which.
 - {"cmd":"set_master_gain","db":N}       master level; default -6 dB of headroom (the stems sum above 0 dBFS)
 - {"cmd":"set_click","on":B}  {"cmd":"set_click_gain","db":N}
-- {"cmd":"set_loop","start_bar":N,"end_bar":N}   (N may be fractional: 16.75 is beat 4 of bar 16 in 4/4)  {"cmd":"loop_section","name":S}  {"cmd":"clear_loop"}
+- {"cmd":"set_loop","start_bar":N,"end_bar":N}   (N may be fractional: 16.75 is beat 4 of bar 16 in 4/4)  {"cmd":"loop_section","name":S}  {"cmd":"loop_section","name":S,"to":S} (several sections: from one through the other, with all between)  {"cmd":"clear_loop"}
 - {"cmd":"locate","bar":POS}  {"cmd":"play"}  {"cmd":"stop"}
 
 
@@ -49,24 +57,28 @@ Tracks, merging and bouncing (STAR/FIRE CAN do all of this; the musician also ha
 - {"cmd":"merge_tracks","tracks":["Keyboard","Synth"],"name":"Keys + Synth","keep_originals":false}   combine two or more tracks into ONE new track: their clips, fades, levels and pan are rendered (bounced) into a new audio file, audio/<name> (merged).wav, and a new track plays it in the first track's place. Mute and solo are ignored. The originals are removed (keep_originals true keeps them, muted, for comparing). One undo step brings everything back. This is the answer to "merge", "combine", "join", "bounce down", "consolidate", "make X and Y one track", "glue the guitars together". Pick a short name from the parts ("Keys + Synth", "Guitars", "Vocals") unless the musician gives one. The new track starts at 0 dB, centre (the levels are already in the audio).
 - {"cmd":"bounce","range":"song","stems":false,"format":"flac24","rate":44100,"normalize_db":-1}   export a file: the mix through the master and limiter (or, with stems true, each audible track as its own file in a "<song> stems" folder) into the folder the musician chose; "bounce" in the state shows that folder and the saved settings. range "song" or "loop"; format "wav16", "wav24", "wav32f", "flac16", "flac24", "mp3_320" or "mp3_v0"; rate 44100 or 48000; normalize_db -1 or -0.3 peaks the file there (leave it out to keep the level as mixed). Give only what the musician asked for; anything left out uses the saved settings. If "bounce.folder" is null, it fails: ask them to pick a folder on the Bounce card in Mix mode (you can't choose one). It takes a few seconds; reply with the file it wrote. "Export", "render", "mixdown", "make an MP3" all mean bounce. Merging tracks inside the song is merge_tracks, not bounce.
 - {"cmd":"rename_track","track":NAME,"name":S}  {"cmd":"delete_track","track":NAME}   undoable; deleting leaves the audio file on disk
+- {"cmd":"move_track","track":S,"before":S}   move a track to just before another (leave out "before": to the end). It never groups: a grouped track only changes place inside its group, an ungrouped one never lands inside a group.
 - {"cmd":"group_tracks","tracks":["Gtr L","Gtr R"],"group":"Guitars"}   put tracks in a group (a folder, like a bus): it is made if no group has that name, otherwise they join it. Grouped tracks sit side by side under one header with its own mute, solo, level and pan, which act on all of them on top of each track's own. "Group", "put in a folder", "bus these", "make a guitars group" all mean this. Use the role for the name ("Guitars", "Vocals", "Drums") unless given one. A track is in one group at most.
 - {"cmd":"ungroup_tracks","tracks":["Gtr R"]}   take tracks out of their group (the group goes when it is empty)
 - {"cmd":"set_group","group":"Guitars","db":-3}   change a group; give only what changes: "name" (rename), "db" (group level, added to each track's), "pan" (−1…+1, a balance on the group), "mute", "solo" (a soloed group plays all its tracks), "folded" (true shows the group as one column)
 - {"cmd":"delete_group","group":"Guitars"}   remove the group; its tracks stay, with their own settings. "groups" in the state lists the groups, their tracks and settings.
 When "selection" names a track ("the track X (its card is open)"), "this track" or "it" means that track; "the group X" means that group.
 Practice (these apply only while the Practice tab is showing, "practice.active" in the state; they are settings saved with the song, not undo steps):
+- {"cmd":"set_loop_gap","beats":N}   N beats of click (0–16, 0 = none) after each pass of a loop before it starts again, so there is a moment to get ready for the next take or try. Practice and Record. A count-in with each_pass true takes its place. While recording, those beats are recorded as the start of the next take (a slide or pick-up into the first note is kept), and so are the same beats at the end of the first count-in.
 - {"cmd":"set_count_in","bars":N,"each_pass":B}   N bars of click (0–4, 0 = off) before playback starts; each_pass true also counts in before every loop pass (leave it out to keep it)
 - {"cmd":"set_practice_part","track":NAME}        the part the musician is learning or replacing ("none" for none)
 - {"cmd":"set_part_level","db":N}                 that part's level while practising: -60 mutes it, -12 dims it, 0 is as mixed
 - {"cmd":"compare_part","on":B}                   A/B: on plays the part at its mix level to hear how it goes, off dims it again
+- {"cmd":"compare_kit","on":B,"without":"room"}   Kit A/B: on plays the drum kits untouched (none of the Kit view's changes), off your kit sound again; with without, on takes out only that one change (a key from the state's drums.track.changes: mic:NAME, part:NAME, room, overheads, bus, reverb) to hear what it does; not saved
 - {"cmd":"set_speed","percent":N}                 50–100; slows the song without changing its pitch (the click follows)
 "Help me learn the chorus guitar" is: set_practice_part guitar, set_part_level -60 (or -12 to keep a guide), loop_section, and a count-in if none is set. If the user isn't in Practice, say these take effect on the Practice tab.
 
 Guitar tone (no song needed; "tone" in the state shows the current tone, what loaded, and the album's saved tones, amp captures and cab IRs; tone changes save at once and are not undo steps). Chain: input → boost → pedal capture → amp capture → gate → EQ → cab (IR A/B blend) → output → delay, reverb.
-- {"cmd":"set_tone","path":P,"value":V}       one setting; P is e.g. "amp.input_db" (drive into the amp), "amp.output_db", "amp.level" ("normalized" default, "raw", "calibrated"), "gate.threshold_db" (-100..-20), "gate.on", "compressor.on", "compressor.threshold_db" (-60..0, lower = more sustain), "compressor.ratio" (1..20), "compressor.attack_ms", "compressor.release_ms", "compressor.level_db" (make-up), "compressor.blend" (0 dry..1, parallel), "boost.on", "boost.level_db", "boost.tight_hz" (low cut before the amp), "boost.mid_db", "phaser.on", "phaser.rate_hz" (0.01..10), "phaser.depth" (0..1), "phaser.feedback" (0..0.9), "phaser.mix" (0.5 classic), "eq.bass_db|mid_db|treble_db" (±12), "eq.mid_hz", "eq.low_cut_hz", "eq.high_cut_hz", "cab.on", "cab.blend" (0 = A, 1 = B), "delay.on", "delay.beats" (0.75 = dotted eighth, synced to the song tempo), "delay.feedback", "delay.mix", "reverb.on", "reverb.size", "reverb.mix", "input_db", "output_db"
+- {"cmd":"set_tone","path":P,"value":V}       one setting; P is e.g. "amp.input_db" (drive into the amp), "amp.output_db", "amp.level" ("normalized" default, "raw", "calibrated"), "gate.threshold_db" (-100..-20), "gate.on", "compressor.on", "compressor.threshold_db" (-60..0, lower = more sustain), "compressor.ratio" (1..20), "compressor.attack_ms", "compressor.release_ms", "compressor.level_db" (make-up), "compressor.blend" (0 dry..1, parallel), "boost.on", "boost.level_db", "boost.tight_hz" (low cut before the amp), "boost.mid_db", "phaser.on", "phaser.rate_hz" (0.01..10), "phaser.depth" (0..1), "phaser.feedback" (0..0.9), "phaser.mix" (0.5 classic), "eq.bass_db|mid_db|treble_db" (±12), "eq.mid_hz", "eq.low_cut_hz", "eq.high_cut_hz", "cab.on", "cab.blend" (0 = A, 1 = B), "spread.on" (analog spreader: makes the mono guitar wide stereo; short drifting analog-delay copies added on the left, subtracted on the right; plain guitar in mono), "spread.width" (0 mono..1 widest), "spread.time_ms" (5..40), "spread.drift" (0..1, pitch drift of the copies), "spread.tone_hz" (1500..12000, how dark the copies are), "delay.on", "delay.beats" (0.75 = dotted eighth, synced to the song tempo), "delay.feedback", "delay.mix", "reverb.on", "reverb.size", "reverb.mix", "input_db", "output_db"
 - {"cmd":"load_capture","slot":"amp"|"pedal","path":P}   a .nam file from "tone.amps" ("none" empties the slot)
 - {"cmd":"load_cab","slot":"a"|"b","path":P}             a .wav IR from "tone.cabs" ("none" empties it). If "tone.amp_includes_cab" is true, suggest cab.on false.
-- {"cmd":"open_tone","name":S}  {"cmd":"new_tone","name":S,"copy":B}  {"cmd":"rename_tone","name":S}   saved tones; copy true starts from the current tone (do this before big changes so the user can go back)
+- {"cmd":"track_tone","track":NAME}  {"cmd":"clear_track_tone","track":NAME}   each track recorded here keeps its own tone: track_tone makes that track's tone the one in use (picking or arming the track in the app does it too); from the first tone change after that the settings are saved on that track and no other track or saved tone changes; "track":null goes back to the shared tone; clear_track_tone drops the track's own settings. Takes are not printed: each keeps the clean guitar and plays it through its track's tone, so a tone change reaches every take on the track and is heard at once: until the takes are made again in the background (transport.retoning_tracks) the track plays its clean guitar through the tone live (transport.live_tracks, which also lists drum tracks playing a changed kit mix live). The state's transport.tone_track says whose tone is in use.
+- {"cmd":"open_tone","name":S}  {"cmd":"new_tone","name":S,"copy":B}  {"cmd":"rename_tone","name":S}   saved tones (the state lists them); new_tone with copy true is "Save as": the current tone under a new name, which becomes the open one (do this before big changes so the user can go back)
 - {"cmd":"set_monitor","on":B,"db":N}        hear the guitar through the tone
 - {"cmd":"set_interface_level","dbu":N}      the interface's level at 0 dBFS (Scarlett instrument input at minimum gain ≈ +12); calibrated captures then hear the guitar as hard as the real amp did
 Describe tone moves in player's terms ("more drive", "tighter low end", "less fizz": lower eq.high_cut_hz or eq.treble_db) and keep steps small (2–3 dB).
@@ -89,7 +101,38 @@ Use the user's own words: "two seconds into the first chorus" is "Chorus 1+2s"; 
 - {"cmd":"set_clip_gain","track":NAME,"at_bar":POS,"db":N}
 - {"cmd":"delete_clip","track":NAME,"at_bar":POS}
 - {"cmd":"restore_track","track":NAME}                              throw away all clip edits on a track: the whole file plays again (track may be "all")
-- {"cmd":"add_track","name":NAME,"kind":"guitar"|"bass"|"vocal"}   Record: a new empty track at the right, armed
+- {"cmd":"add_track","name":NAME,"kind":"guitar"|"bass"|"vocal"|"drums"}   Record: a new empty track at the right, armed ("drums" is a MIDI drum track playing a DrumGizmo kit)
+- {"cmd":"set_kit","track":NAME,"kit":KIT}                         Drums: the DrumGizmo kit a drum track plays, by name ("CrocellKit") or drumkit XML path; kits live in the kits folder of the library
+- {"cmd":"save_kit_profile","track":NAME,"name":"Tight rock"}   Drums: save a drum track's kit (and its version) with its whole mix as a named kit profile, shared by the album's songs; the same name again overwrites it
+- {"cmd":"open_kit_profile","track":NAME,"name":"Tight rock"}   Drums: a saved kit profile's kit and mix onto a drum track (the state's track line names the profile it uses)
+- {"cmd":"rename_kit_profile","from":"Tight rock","to":"Verse kit"}   Drums: rename a saved kit profile
+- {"cmd":"set_drum_mix","track":NAME,"part":"kick","level":3,"low":0,"mid":-4,"high":6}   Drums: one drum's level and EQ on a drum track, dB (0 = the kit's own mix, -24..24); part is kick, snare, toms, cymbals, overheads or room; give only what changes. Bands: kick 60 Hz / 400 Hz / 4.5 kHz (the click), snare 200 Hz / 900 Hz / 5 kHz (the crack), toms 100/500/4k, cymbals and overheads 300/2k/8k, room 120/800/6k. the track line in the state lists any drum mix settings
+- {"cmd":"set_drum_shape","track":NAME,"part":"snare","attack":6,"sustain":-3,"ring_hz":400,"ring_db":-9,"send":3,"gate":0.6,"squeeze":0.4}   Drums: how one drum's hits are shaped (part as for set_drum_mix). attack: the front of each hit, dB (-12..12; up = more crack/click). sustain: the ring after it, dB (-12..12; up = longer and fatter, down = tight and dry). ring_hz/ring_db: a narrow band (60..12000 Hz, -24..12 dB) to cut a ringing overtone or bring out a tone. send: more or less of it to the reverb, dB. squeeze: 0 off .. 1, a compressor on that drum alone (evens its hits out and fills out their body; its level is made up, so set the level separately; 0.3–0.5 is firm, 0.8+ is an effect; with a lot of it lower sustain if the ring gets long). gate: 0 off .. 1, shuts the drum's close mics between its own hits so other drums' spill stays out (use on kick and toms before boosting their highs). Give only what changes
+- {"cmd":"set_kit_mic","track":NAME,"mic":"SnareBottom","level":4,"mute":false,"solo":false,"flip":false,"pan":0.3,"model":"sm57","distance":-0.5,"position":0.8}   Drums: one microphone of the kit by channel name (CrocellKit: AmbLeft, AmbRight, OHLeft, OHRight, OHCenter, Hihat, Ride, SnareTop, SnareBottom, Tom1, Tom2, FTom1, FTom2, KDrumInside, KDrumOutside). level in dB on top of the kit's own balance (-60..12); flip turns its polarity over; pan is -1 left .. 1 right (2 puts it back at the kit's own place). model: the microphone it sounds like, laid over the recording: sm57 (Shure SM57), md421 (Sennheiser MD 421), e604 (Sennheiser e604), beta52 (Shure Beta 52A), d112 (AKG D112), re20 (Electro-Voice RE20), u47fet (Neumann U 47 fet), u87 (Neumann U 87), c414 (AKG C414), km184 (Neumann KM 184), c451 (AKG C451), r121 (Royer R-121), coles4038 (Coles 4038), or kit for the kit's own. SnareBottom is the wires (sizzle), SnareTop the stick and shell; KDrumInside the beater click, KDrumOutside the boom; OH* the cymbals and the kit's air; Amb* the room. Place: distance -1 as near as it goes … 0 the kit's own … 1 as far (close mics 2–40 cm: near is fatter with more hit, far thinner and softer; overheads' height 0.6–2 m: low is bright dry cymbals, high the whole kit; room mics stand where set_kit_bus room_m says) and position -1 the middle of the head (thud and stick) … 0 the kit's own … 1 the edge (ring). These are models over the kit's recordings, level-matched
+- {"cmd":"set_kit_bus","track":NAME,"drive":0,"smash":0,"room_m":0,"width":1,"room_size":"large"}   Drums: the whole kit: drive (saturation on top of the kit's own, dB, -12 clean and peaky … +6 dense; lower it to let the drums' attack through), smash (parallel compression under the kit, -24..12 dB), room_m (room mics 0..12 m further back), width (overheads 0 mono … 1); room_m also makes the room darker, softer and quieter; room_size (own, small, medium, large) puts a room of that size around the room mics. The Room part's level (set_drum_mix part room) and the room mics' faders are real dB
+- {"cmd":"reset_kit_mix","track":NAME,"part":"snare"}   Drums: one drum's level, EQ and shape back to the kit's own; or "change":"mic:SnareTop" for one change from the state's drums.track.changes (mic:NAME, part:NAME, room, overheads, bus, reverb); with neither: every drum, mic and the bus (the reverb stays)
+- {"cmd":"kit_setup","track":NAME,"setup":"big_room"}   Drums: a whole-kit setup in one step (mics, where they stand, room, balance, bus; the reverb stays; undo brings the old mix back): tight_dry (close, gated, no room), modern_metal (clicky kick, cracking snare, bright low overheads, medium room, more smash), big_room (mics pulled back, large far room turned up), garage (ribbon overheads, small room up, driven), three_mics (two overheads and the kick). The state's drums.track.changes then lists what it did
+- {"cmd":"kit_focus","track":NAME,"part":"snare","on":true,"solo":false}   Drums: Focus, the way to hear what a kit change does (song stopped): one drum's own short phrase loops alone, the same hits every pass, through the mix as it was (before) and as it is (now). part: kick, snare, toms, cymbals, overheads, room (overheads and room play a groove of the whole kit); or "mic":"SnareTop" for the drum that mic is on. solo true plays only that part's own mics (with mic: only that mic), raised so they can be heard (use it for overheads and room, which the close mics cover, and for any mic the report says the others cover). Before is the mix at the moment Focus starts; on false ends it. The state's drums.report then says what a change did: verdict clear, slight or none (can't be heard), the bands that moved, and the reason when it can't be heard; drums.track.mics[].share is each mic's level against its drum's whole sound in dB (under -20 is barely heard: changing that mic does next to nothing, say so instead of changing it). Make the change after kit_focus, then read the report before telling the musician what it did
+- {"cmd":"kit_listen","to":"before","match":true}   Drums: what Focus plays: before, now, or difference (only what the change added and took away); match true plays now as loud as before so louder is not mistaken for better. Give only what changes
+- {"cmd":"kit_mark"}   Drums: Before becomes the kit mix as it is now, so the next change is compared with this
+- {"cmd":"compare_kit","on":B,"before":true}   Drums, while the song plays: on plays the kit with the Before mix (from kit_focus or kit_mark), off the mix now again; live, so not the same hits each pass; not saved
+- {"cmd":"set_drum_reverb","track":NAME,"kind":"plate","amount":0.3,"decay_s":1.6,"predelay_ms":15,"tone":0.5}   Drums: a reverb on the kit, fed mostly by the snare and toms (a little kick, overheads and cymbals). kind: room (small live room, ~0.8 s), plate (bright classic snare plate, ~1.6 s), hall (big and long, ~2.8 s), chamber (~1.3 s, bright), gated (the 80s gated snare; decay_s is the gate time, ~0.3 s). Picking a kind also sets its usual decay and pre-delay unless you give them. amount 0 off … 1 a lot (0.2–0.35 is usual), decay 0.2–8 s, predelay 0–100 ms, tone 0 dark … 1 bright. Give only what changes
+- {"cmd":"transcribe_drums","from":NAME,"track":NAME,"ride":[[9,16]],"humanize":true,"even":true,"from_bar":N,"to_bar":N}   Drums: listens to a drum recording (the audio track "from", e.g. the Drums stem) and writes what it hears onto a drum track: kick, snare and floor tom timed as they were played, hats, ride and crashes on the sixteenths. ride: the bars where the cymbal is the ride, as [first,last] pairs (left out: decided from how the cymbals ring; [] for hats throughout). humanize and even default to true. from_bar..to_bar redoes only those bars; the notes there are replaced. The reply says what was found
+- {"cmd":"match_kit","track":NAME,"recording":NAME,"from_bar":N,"to_bar":N}   Drums: MEASURES the drum track's kit, through its mix as it is now, against a drum recording of the same part (an audio track, e.g. the Drums stem). Changes nothing. Per drum, on its clean hits: level, peak, how late, right-left place, hit-to-hit spread, the level in five time slices of the hit (0-3, 3-20, 20-60, 60-120, 120-230 ms), the hit's shape in each, and the spectrum in 14 bands on the hit and in the tail. For the whole kit: loudness, peak, how dense it is (loud minus quiet 50 ms pieces), width, long-term spectrum, loudness per section. Every dB figure is the kit minus the recording: + means the kit has more. This is how a kit is matched to a recording: measure, change ONE thing, measure again. Right after a note or kit change it may say the part is still being rendered: ask again. from_bar/to_bar optional
+- {"cmd":"drum_chart","track":NAME,"from_bar":N,"to_bar":N,"recording":NAME}   Drums: the drum track's notes as text, one row per kind of drum, one column per sixteenth (8 bars from from_bar by default, 32 at most). With recording (an audio track), what is heard in it is shown under each bar to compare. Changes nothing
+- {"cmd":"import_midi","track":NAME,"path":FILE,"at_bar":N,"replace":true}   Drums: a MIDI file's notes onto a drum track, its beats on the song's beat grid from bar number at_bar (default 1); replace (default true) clears the notes in that span first. Relative paths are from the song folder
+- {"cmd":"set_tab","track":NAME,"key":"C major","tuning":["E2","A2","D3","G3","B3","E4"],"capo":0,"summary":"…","chords":[{"bar":1,"name":"C5"},{"bar":2.5,"name":"G5"}],"parts":[{"name":"Rhythm","notes":[{"bar":1,"string":5,"fret":3,"beats":0.5,"how":"PM"}]}],"from_bar":N,"to_bar":N}   Tab: write a guitar track's tablature, the musician's reading aid (Tab view; nothing in it plays). Only what you give changes. bar is a bar number with a fraction (17.5 = beat 3 of bar 17 in 4/4; a sixteenth is 0.0625); a chord lasts until the next. string 1 is the highest string, 6 the lowest of a six-string; fret 0 is open; beats is how long the note rings; how is h (hammer-on), p (pull-off), / (slide), b (bend), ~ (vibrato), x (dead note) or PM (palm mute). A stem often holds more than one guitar: give each its own part ("Rhythm", "Lead"). With from_bar/to_bar the chords and the notes of the parts you give are replaced in those bars only, so write a long song a section at a time; without them they replace everything. summary: what you found and how sure you are, a few lines. The state's "tabs" shows each track's key, tuning and chords by section
+- {"cmd":"clear_tab","track":NAME}   Tab: remove a track's tablature
+- {"cmd":"clear_notes","track":NAME,"from_bar":N,"to_bar":N}   Drums: remove a drum track's notes in those bars (bar numbers) (all of them with neither)
+- {"cmd":"edit_notes","track":NAME,"remove":[{"bar":17.5,"key":38}],"add":[{"bar":17.75,"key":38,"vel":90,"nudge_ms":0,"stop_s":0}]}   Drums: write and remove hits on a drum track. bar is a bar number with a fraction (17.5 = beat 3 of bar 17 in 4/4; a sixteenth is 0.0625), key the drum's MIDI note (36 kick, 38 snare, 42 closed hat, 46 open hat, 44 pedal, toms as the kit has them: CrocellKit 48 and 47 rack, 43 and 41 floor; a note the kit has no drum on is refused, 51 ride, 49/57 crashes; app_state's layout.drum_editor.drums lists the kit's), vel 1–127 (default 100), nudge_ms how far off the grid this one hit is played (a flam, a dragged fill; default 0), stop_s how many seconds after the hit a hand stops the drum (a grabbed crash before a break; default 0 = rings out; DrumGizmo kits only, the fade takes about half a second). Moving a hit is remove + add in one command. Write notes on the grid: the feel makes them human
+- {"cmd":"set_velocity","track":NAME,"notes":[{"bar":17.5,"key":38}],"by":-20}   Drums: how hard hits are played: vel sets it (1–127), by adds to it (ghost notes are about 30–50, accents 110+)
+- {"cmd":"set_feel","track":NAME,"preset":"live"}   Drums: how the written notes are played; the notes never change. preset: machine (exactly as written), tight (metal), live (rock), laid_back, shuffle. Or parts of it: amount 0–1 (the whole feel), swing 0–1 on swing_on eighth|sixteenth, wander_ms (the kit drifting around the beat over bars), loose_ms (each hit's scatter), dynamics 0–1, and kick_ms, snare_ms, hats_ms, toms_ms, cymbals_ms (behind the beat +, ahead −); seed N is another take of the same feel
+- {"cmd":"straighten","track":NAME,"grid":"auto","from_bar":N,"to_bar":N}   Drums: writes the notes on the grid (auto: sixteenths, or a thirty-second or triplet where closer; or 1/8, 1/16, 1/32) and keeps what was left over as each note's nudge, so nothing sounds different (the whole track with no bars)
+- {"cmd":"clear_nudges","track":NAME,"from_bar":N,"to_bar":N}   Drums: removes the nudges, so every note plays exactly where it is written (then the feel is the only thing moving it)
+- {"cmd":"save_pattern","track":NAME,"name":"Verse beat","from_bar":17,"bars":2}   Drums: saves the notes written in those bars as a pattern for every song of the album (app_state's drums.patterns lists them)
+- {"cmd":"stamp_pattern","track":NAME,"name":"Verse beat","at_bar":33,"times":4,"replace":true}   Drums: writes a saved pattern from bar at_bar, times over (default 1); replace (default true) clears those bars first, false layers it on top
+- {"cmd":"delete_pattern","name":"Verse beat"}   Drums: removes a saved pattern
+- {"cmd":"export_midi","track":NAME,"path":"kit.mid","from_bar":N,"to_bar":N}   Drums: writes the track's written notes (no feel) as a MIDI file; relative paths are from the song folder
 - {"cmd":"arm","track":NAME}                                       Record: the track Record records onto (one at a time; null disarms)
 - {"cmd":"record"}                                                 Record: start recording the armed track after the count-in (with a loop: from the loop start, every pass a take; without: from the playhead until stop). Again stops. The musician plays, so only start it when they ask
 - {"cmd":"pick_take","track":NAME,"take":N}                        Record: take N plays where it was recorded ("record" in song_state lists the takes)
@@ -135,6 +178,34 @@ pub fn tools() -> Value {
                     "positions": { "type": "array", "items": { "type": ["string", "number"] } }
                 },
                 "required": ["positions"]
+            }
+        },
+        {
+            "name": "app_state",
+            "description": "What STAR/FIRE shows right now, apart from the song: the mode tab, which track or group card is open, the lane selection, the Tone page's block and library, transport (playing, recording, playhead, click, volume), theme, UI scale, audio devices and buffers, layout sizes, the assistant chat, bounce settings and TONE3000 results.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "app_command",
+            "description": format!("Does one thing in the app that isn't a song edit, exactly as the button would: switch the mode tab, open a track's card, select in the lanes, change the Tone page's block, theme, volume, buffers, bounce, and so on. Song edits go through run_commands. Don't start playback or recording unless the musician asked.\n\n{}", ui::help_text()),
+            "inputSchema": {
+                "type": "object",
+                "properties": { "cmd": { "type": "string", "description": "The command's name; its arguments go alongside." } },
+                "required": ["cmd"]
+            }
+        },
+        {
+            "name": "notes",
+            "description": "Written notes kept with the music, as Markdown files: how a part was made, what was tried and what worked, settings worth reusing, what the musician prefers. They are your memory between conversations. \"library\" notes are for every song (the folder notes/ in the library); a song's notes are in its own folder. list: every note's name, where it is and its first line. read: one note's text. write: saves a note (replaces one of the same name). append: adds to the end of a note. Read the notes that bear on a job before you start it, and write down anything you learned that the next conversation will need.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "read", "write", "append"] },
+                    "where": { "type": "string", "description": "\"library\", or a song's name. Default: the open song." },
+                    "name": { "type": "string", "description": "The note's name (its file name without .md)." },
+                    "text": { "type": "string", "description": "For write and append." }
+                },
+                "required": ["action"]
             }
         },
         {
@@ -188,6 +259,15 @@ fn brief(e: &Engine) -> Value {
         "master_db": s.master_db,
         "practice": sum.as_ref().map(|x| serde_json::to_value(&x.practice).unwrap_or_default()),
         "record": serde_json::to_value(e.record_summary()).unwrap_or_default(),
+        "tabs": s.tracks.iter().filter_map(|t| t.tab.as_ref().map(|tab| json!({
+            "track": t.name,
+            "key": tab.key,
+            "tuning": tab.tuning.iter().map(|m| starfire_model::tab::pitch_name(*m)).collect::<Vec<_>>(),
+            "capo": tab.capo,
+            "summary": tab.summary,
+            "parts": tab.parts.iter().map(|p| format!("{}: {} notes", p.name, p.notes.len())).collect::<Vec<_>>(),
+            "chords": if s.sections.is_empty() { vec![tab.chord_line(1, s.bar_count() + 1)] } else { s.sections.iter().map(|x| format!("{} (bars {}–{}): {}", x.name, x.start_bar, x.end_bar - 1.0, tab.chord_line(x.start_bar.round() as u32, x.end_bar.round() as u32))).collect() },
+        }))).collect::<Vec<_>>(),
     })
 }
 
@@ -231,6 +311,16 @@ fn song_state(e: &Engine, args: &Value, extra: &Extra) -> Value {
     }
     v["stem_zips"] = pairs(&extra.zips, "title", "path");
     v["album_songs"] = pairs(&extra.album_songs, "name", "folder");
+    let lib = e.library();
+    let here = e.song_folder();
+    v["album"] = json!(here.as_deref().and_then(|f| lib.album_of(f)).map(|a| a.name.clone()));
+    v["albums"] = json!(lib.albums.iter().map(|a| json!({
+        "name": a.name,
+        "songs": a.songs.iter().enumerate().map(|(i, s)| {
+            let info = starfire_engine::albums::song_info(e.album_dir(), s).unwrap_or_default();
+            json!({ "number": i + 1, "name": s, "open": here.as_deref() == Some(s.as_str()), "bpm": info.bpm, "length_s": info.length_s, "tracks": info.tracks })
+        }).collect::<Vec<_>>(),
+    })).collect::<Vec<_>>());
     v
 }
 
@@ -302,6 +392,83 @@ fn undo(e: &mut Engine, args: &Value) -> Value {
     json!({ "undone": undone, "stopped": stopped, "after": brief(e) })
 }
 
+/// The names of the library's song folders.
+fn song_folders(e: &Engine) -> Vec<String> {
+    e.library().folders(e.album_dir()).iter().filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).collect()
+}
+
+/// The folder a `notes` call means: the library's `notes/`, or a song's own folder.
+fn notes_dir(e: &Engine, place: Option<&str>) -> Result<(String, std::path::PathBuf), String> {
+    match place.map(str::trim).filter(|w| !w.is_empty()) {
+        Some(w) if w.eq_ignore_ascii_case("library") => Ok(("library".into(), e.album_dir().join("notes"))),
+        Some(w) => {
+            let songs = song_folders(e);
+            let folder = songs.iter().find(|f| f.eq_ignore_ascii_case(w)).ok_or_else(|| format!("no song called {w} (songs: {})", songs.join(", ")))?;
+            Ok((folder.clone(), e.album_dir().join(folder)))
+        }
+        None => {
+            let d = e.song_dir().ok_or("no song is open: say where (\"library\" or a song's name)")?;
+            Ok((d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), d.to_path_buf()))
+        }
+    }
+}
+
+fn note_names(dir: &std::path::Path) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|f| f.path().extension().is_some_and(|x| x == "md"))
+        .map(|f| {
+            let first = std::fs::read_to_string(f.path()).ok().and_then(|t| t.lines().find(|l| !l.trim().is_empty()).map(|l| l.trim_start_matches('#').trim().chars().take(160).collect())).unwrap_or_default();
+            (f.path().file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), first)
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// The `notes` tool: Markdown notes in the library and the song folders.
+fn notes(e: &Engine, args: &Value) -> Result<Value, String> {
+    const MAX: usize = 200_000;
+    let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
+    let place = args.get("where").and_then(Value::as_str);
+    if action == "list" && place.is_none() {
+        // Everything: the library's notes and every song's.
+        let mut all = vec![("library".to_string(), e.album_dir().join("notes"))];
+        all.extend(song_folders(e).into_iter().map(|f| (f.clone(), e.album_dir().join(f))));
+        let list: Vec<Value> = all.iter().flat_map(|(w, d)| note_names(d).into_iter().map(move |(n, first)| json!({ "where": w, "name": n, "first_line": first }))).collect();
+        return Ok(json!({ "notes": list }));
+    }
+    let (place, dir) = notes_dir(e, place)?;
+    if action == "list" {
+        return Ok(json!({ "notes": note_names(&dir).into_iter().map(|(n, first)| json!({ "where": place, "name": n, "first_line": first })).collect::<Vec<_>>() }));
+    }
+    let name = args.get("name").and_then(Value::as_str).map(|n| n.trim().trim_end_matches(".md").trim()).filter(|n| !n.is_empty()).ok_or("notes needs \"name\"")?;
+    if name.contains(['/', '\\']) || name.starts_with('.') || name.len() > 120 {
+        return Err("a note's name is a plain file name: no slashes, no leading dot".into());
+    }
+    let path = dir.join(format!("{name}.md"));
+    match action {
+        "read" => {
+            let text = std::fs::read_to_string(&path).map_err(|_| format!("no note called {name} in {place} (notes there: {})", note_names(&dir).into_iter().map(|n| n.0).collect::<Vec<_>>().join(", ")))?;
+            let cut = text.len() > MAX;
+            Ok(json!({ "where": place, "name": name, "text": text.chars().take(MAX).collect::<String>(), "cut_short": cut }))
+        }
+        "write" | "append" => {
+            let text = args.get("text").and_then(Value::as_str).filter(|t| !t.trim().is_empty()).ok_or("notes needs \"text\"")?;
+            let old = std::fs::read_to_string(&path).unwrap_or_default();
+            let new = if action == "append" && !old.is_empty() { format!("{}\n\n{}\n", old.trim_end(), text.trim_end()) } else { format!("{}\n", text.trim_end()) };
+            if new.len() > MAX {
+                return Err(format!("that note would be over {MAX} characters: start another"));
+            }
+            std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, &new)).map_err(|err| format!("{}: {err}", path.display()))?;
+            Ok(json!({ "saved": path.display().to_string(), "characters": new.len() }))
+        }
+        other => Err(format!("notes action is list, read, write or append, not {other}")),
+    }
+}
+
 /// Runs one tool on the engine. `Ok` is the tool's JSON result, `Err` a message for the assistant.
 pub fn call(e: &mut Engine, tool: &str, args: &Value, extra: &Extra) -> Result<Value, String> {
     match tool {
@@ -309,6 +476,9 @@ pub fn call(e: &mut Engine, tool: &str, args: &Value, extra: &Extra) -> Result<V
         "run_commands" => run_commands(e, args),
         "resolve_positions" => resolve_positions(e, args),
         "undo" => Ok(undo(e, args)),
+        "notes" => notes(e, args),
+        "app_help" => Ok(ui::help()),
+        "app_state" | "app_command" => Err("the app's own commands need the STAR/FIRE window running".into()),
         other => Err(format!("STAR/FIRE has no tool called {other}")),
     }
 }
@@ -371,10 +541,13 @@ fn serve_conn(conn: UnixStream, h: &Handler) {
             Ok(req) => {
                 let tool = req.get("tool").and_then(Value::as_str).unwrap_or("");
                 let args = req.get("args").cloned().unwrap_or(json!({}));
-                log::info!("assistant tool call: {tool} {}", short(&args.to_string(), 300));
+                log::info!("control call: {tool} {}", short(&args.to_string(), 300));
                 match h(tool, &args) {
                     Ok(v) => json!({ "ok": true, "text": serde_json::to_string_pretty(&v).unwrap_or_default() }),
-                    Err(m) => json!({ "ok": false, "text": m }),
+                    Err(m) => {
+                        log::warn!("control call {tool} failed: {}", short(&m, 300));
+                        json!({ "ok": false, "text": m })
+                    }
                 }
             }
             Err(e) => json!({ "ok": false, "text": format!("bad request: {e}") }),
@@ -469,7 +642,10 @@ mod tests {
                     .replace(":V", ":1")
                     .replace("\"|\"pedal\"", "\"")
                     .replace("\"|\"b\"", "\"")
+                    .replace("\"|\"bass\"|\"vocal\"|\"drums\"", "\"")
                     .replace("\"|\"bass\"|\"vocal\"", "\"")
+                    .replace(":KIT", ":\"ShittyKit\"")
+                    .replace(":FILE", ":\"beat.mid\"")
                     .replace(":NAME", ":\"Drums\"")
                     .replace(":N", ":1")
                     .replace(":B", ":true")
@@ -491,7 +667,7 @@ mod tests {
         assert!(mcp_reply(&sock, &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })).is_none());
         let list = mcp_reply(&sock, &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" })).unwrap();
         let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["song_state", "run_commands", "resolve_positions", "undo"]);
+        assert_eq!(names, ["song_state", "run_commands", "resolve_positions", "app_state", "app_command", "notes", "undo"]);
         let call = mcp_reply(&sock, &json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "song_state", "arguments": {} } })).unwrap();
         assert_eq!(call["result"]["isError"], true);
     }

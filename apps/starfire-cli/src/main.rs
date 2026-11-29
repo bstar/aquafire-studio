@@ -9,6 +9,8 @@
 //! starfire-cli chat SONG_DIR 'REQUEST'...       the assistant with STAR/FIRE's tools (MCP), one
 //!                                               turn per REQUEST in one conversation (a scratch copy is best)
 //! starfire-cli mcp [--socket PATH]              the stdio MCP server (the assistant's CLI starts it)
+//! starfire-cli ctl COMMAND [ARGS]               drive the running app: everything on screen
+//!                                               (`ctl help` lists the commands)
 //! ```
 
 use starfire_engine::{Command, Engine, Who};
@@ -18,6 +20,9 @@ use std::path::PathBuf;
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("ctl") {
+        std::process::exit(ctl(&args[1..]));
+    }
     let flag = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(PathBuf::from);
     let album = flag("--album").unwrap_or_else(project::default_album_dir);
     let pos: Vec<&String> = {
@@ -50,7 +55,7 @@ fn main() {
             let Some(zip) = pos.get(1) else { return usage() };
             let mut e = Engine::new(album);
             let t = std::time::Instant::now();
-            e.execute(Command::ImportZip { path: PathBuf::from(zip) }, Who::You).map(|label| {
+            e.execute(Command::ImportZip { path: PathBuf::from(zip), album: None }, Who::You).map(|label| {
                 println!("{label} in {:.1?}", t.elapsed());
                 report(&e);
             })
@@ -112,11 +117,17 @@ fn main() {
                     let _ = e.execute(Command::SetClickGain { db: -60.0 }, Who::You);
                 }
                 let _profile = starfire_audio::ProfileGuard::engage(starfire_audio::SCARLETT_CARD);
-                let audio = starfire_audio::Audio::start(e.render_state(), e.transport(), frames, None);
+                let audio = starfire_audio::Audio::start(e.render_state(), e.transport(), frames, None, None);
                 std::thread::sleep(std::time::Duration::from_millis(800));
                 audio.reset_counters();
                 let _ = e.execute(Command::Locate { bar: from_bar.into() }, Who::You);
                 let _ = e.execute(Command::Play, Who::You);
+                // Play waits for drum kits still loading; it starts from poll once they are in.
+                let t0 = std::time::Instant::now();
+                while e.loading().play_waiting && t0.elapsed().as_secs() < 180 {
+                    e.poll();
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
                 let switch = num("--switch", 0) as u32;
                 if switch > 0 {
                     std::thread::sleep(std::time::Duration::from_secs(seconds / 2));
@@ -273,6 +284,95 @@ fn main() {
     }
 }
 
+const CTL_USAGE: &str = "starfire-cli ctl: drive the running STAR/FIRE (every button has a command here)
+
+  ctl help                      the app's commands (layout, transport, settings, assistant, bounce, …)
+  ctl help run                  the song-edit commands `ctl run` takes
+  ctl state                     what the app shows right now, as JSON
+  ctl song [--levels]           the open song, as JSON (the assistant's song_state)
+  ctl run 'JSON' ['JSON' …]     song edits, e.g. ctl run '{\"cmd\":\"set_tempo\",\"bpm\":121}'
+  ctl where POS …               where positions land (\"Chorus 1+2s\", 33.5, 1:23.5)
+  ctl undo-ai [N]               undo the assistant's last N changes
+  ctl COMMAND [ARG …] [K=V …]    one app command, e.g. ctl mode tone · ctl select Guitar 33 41
+  ctl notes [list [WHERE]]      the notes kept with the music (WHERE: library or a song)
+  ctl notes read WHERE NAME     one note; write / append WHERE NAME TEXT save one
+  ctl raw TOOL ['JSON']         any control-socket tool
+
+  --socket PATH                 another app's socket (default $XDG_RUNTIME_DIR/starfire/control.sock)
+";
+
+/// `starfire-cli ctl …`: one call to the running app's control socket. Prints the result (JSON)
+/// or the error; the exit code is 0 on success, 1 when the app said no, 2 for bad usage.
+fn ctl(args: &[String]) -> i32 {
+    let mut args = args.to_vec();
+    let socket = match args.iter().position(|a| a == "--socket") {
+        Some(i) if i + 1 < args.len() => {
+            let p = PathBuf::from(args.remove(i + 1));
+            args.remove(i);
+            p
+        }
+        Some(_) => {
+            eprintln!("--socket needs a path");
+            return 2;
+        }
+        None => starfire_control::default_socket(),
+    };
+    let levels = args.iter().position(|a| a == "--levels").map(|i| args.remove(i)).is_some();
+    let json = |s: &str| serde_json::from_str::<serde_json::Value>(s).map_err(|e| format!("not JSON: {s} ({e})"));
+    let call: Result<(&str, serde_json::Value), String> = match args.first().map(String::as_str) {
+        None | Some("-h" | "--help") => {
+            print!("{CTL_USAGE}");
+            return 0;
+        }
+        Some("help") if args.get(1).map(String::as_str) == Some("run") => {
+            println!("{}", starfire_control::REFERENCE);
+            return 0;
+        }
+        Some("help") => {
+            print!("{CTL_USAGE}");
+            println!("{}", starfire_control::ui::help_text());
+            return 0;
+        }
+        Some("state") => Ok(("app_state", serde_json::json!({}))),
+        Some("song") => Ok(("song_state", serde_json::json!({ "levels": levels }))),
+        Some("run") => args[1..]
+            .iter()
+            .map(|a| json(a))
+            .collect::<Result<Vec<_>, _>>()
+            .map(|v| v.into_iter().flat_map(|x| if let serde_json::Value::Array(a) = x { a } else { vec![x] }).collect::<Vec<_>>())
+            .and_then(|cmds| if cmds.is_empty() { Err("run needs at least one command; `ctl help run` lists them".into()) } else { Ok(("run_commands", serde_json::json!({ "commands": cmds }))) }),
+        Some("where") => Ok(("resolve_positions", serde_json::json!({ "positions": args[1..].iter().map(|a| a.parse::<f64>().map(serde_json::Value::from).unwrap_or_else(|_| a.clone().into())).collect::<Vec<_>>() }))),
+        Some("undo-ai") => Ok(("undo", serde_json::json!({ "steps": args.get(1).and_then(|n| n.parse::<u32>().ok()).unwrap_or(1) }))),
+        // notes | notes read WHERE NAME | notes write WHERE NAME TEXT | notes append WHERE NAME TEXT
+        Some("notes") => Ok(("notes", match args.get(1).map(String::as_str) {
+            None | Some("list") => args.get(2).map_or(serde_json::json!({ "action": "list" }), |w| serde_json::json!({ "action": "list", "where": w })),
+            Some(action) => serde_json::json!({ "action": action, "where": args.get(2), "name": args.get(3), "text": args.get(4) }),
+        })),
+        Some("raw") => match args.get(1) {
+            Some(tool) => args.get(2).map(|a| json(a)).unwrap_or(Ok(serde_json::json!({}))).map(|v| (tool.as_str(), v)),
+            None => Err("raw needs a tool name".into()),
+        },
+        Some(_) => starfire_control::ui::from_words(&args).map(|v| ("app_command", v)),
+    };
+    let (tool, a) = match call {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    match starfire_control::request(&socket, tool, &a) {
+        Ok(text) => {
+            println!("{text}");
+            0
+        }
+        Err(text) => {
+            eprintln!("{text}");
+            1
+        }
+    }
+}
+
 fn report(e: &Engine) {
     let Some(s) = e.song() else { return };
     println!("\n{} · {} tracks · {:.1} s · {:.2} BPM · bar 1 at {:.3} s · {} bars", s.name, s.tracks.len(), s.length_s, s.bpm, s.bar1_offset_s, s.bar_count());
@@ -307,6 +407,6 @@ fn self_exe() -> PathBuf {
 }
 
 fn usage() {
-    eprintln!("usage:\n  starfire-cli zips [STEMS_DIR]\n  starfire-cli import ZIP [--album DIR]\n  starfire-cli show SONG_DIR\n  starfire-cli bounce SONG_DIR FOLDER [--format wav24|flac24|mp3_320|…] [--rate HZ] [--stems] [--normalize DB]\n  starfire-cli run SONG_DIR 'JSON COMMAND'\n  starfire-cli ask SONG_DIR 'REQUEST'\n  starfire-cli chat SONG_DIR 'REQUEST'...\n  starfire-cli mcp [--socket PATH]");
+    eprintln!("usage:\n  starfire-cli zips [STEMS_DIR]\n  starfire-cli import ZIP [--album DIR]\n  starfire-cli show SONG_DIR\n  starfire-cli bounce SONG_DIR FOLDER [--format wav24|flac24|mp3_320|…] [--rate HZ] [--stems] [--normalize DB]\n  starfire-cli run SONG_DIR 'JSON COMMAND'\n  starfire-cli ask SONG_DIR 'REQUEST'\n  starfire-cli chat SONG_DIR 'REQUEST'...\n  starfire-cli mcp [--socket PATH]\n  starfire-cli ctl help   (drive the running app)");
     std::process::exit(2);
 }

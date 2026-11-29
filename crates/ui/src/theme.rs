@@ -1,22 +1,23 @@
-//! Colour tokens (docs/design/BASELINE.md › Themes) and where they come from.
-//!
-//! Every colour in the UI is one of 14 tokens. The bundled palettes match the mockups exactly;
-//! "System" follows the live Omarchy theme by reading
-//! `~/.local/state/omarchy/current/theme/colors.toml`, re-read when it changes.
+//! Colour tokens (docs/design/BASELINE.md › Styling). There is one look, so one palette: `FL`.
+//! The plugins (the Tone workbench and the Kit view) keep the colours they were designed in,
+//! `PLUGIN`, whatever the app around them looks like.
 
 use eframe::egui::Color32;
-use std::path::PathBuf;
-use std::time::SystemTime;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Theme {
+    /// The lanes.
     pub bg: Color32,
+    /// Card (window) bodies.
     pub panel: Color32,
+    /// A plain raised face.
     pub raised: Color32,
+    /// Every 1 px border.
     pub line: Color32,
     pub text: Color32,
     pub bright: Color32,
     pub dim: Color32,
+    /// On, selected, loop, playhead.
     pub accent: Color32,
     pub rec: Color32,
     pub ok: Color32,
@@ -24,94 +25,87 @@ pub struct Theme {
     pub mag: Color32,
     pub cyan: Color32,
     pub orange: Color32,
+    /// Toolbar and status bar.
+    pub tb: Color32,
+    /// Window background, the track-header row, the ruler, the right-hand column.
+    pub col: Color32,
+    /// Behind the section cards.
+    pub map: Color32,
+    /// Recessed groups of buttons.
+    pub well: Color32,
+    /// Text fields, slider troughs, a held-in button's face.
+    pub inp: Color32,
+    /// Dark readouts, and the text in them.
+    pub lcd: Color32,
+    pub lt: Color32,
+    /// Text on a coloured or lit face.
+    pub ink: Color32,
+    /// A raised face, top to bottom.
+    pub b1: Color32,
+    pub b2: Color32,
+    /// A lit step button, top to bottom.
+    pub l1: Color32,
+    pub l2: Color32,
+    /// The bottom of a window's title strip.
+    pub wt: Color32,
+    /// An unlit LED or meter segment.
+    pub lo: Color32,
+    pub cream: Color32,
+    pub tan: Color32,
+    pub sage: Color32,
+    pub rose: Color32,
+    pub pink: Color32,
+    pub amber: Color32,
 }
 
-fn hex(s: &str) -> Color32 {
-    let s = s.trim().trim_start_matches('#');
-    let v = u32::from_str_radix(s.get(..6).unwrap_or("000000"), 16).unwrap_or(0);
+pub const fn rgb(v: u32) -> Color32 {
     Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn t(
-    bg: &str,
-    panel: &str,
-    raised: &str,
-    line: &str,
-    text: &str,
-    bright: &str,
-    dim: &str,
-    accent: &str,
-    rec: &str,
-    ok: &str,
-    blue: &str,
-    mag: &str,
-    cyan: &str,
-    orange: &str,
-) -> Theme {
-    Theme {
-        bg: hex(bg),
-        panel: hex(panel),
-        raised: hex(raised),
-        line: hex(line),
-        text: hex(text),
-        bright: hex(bright),
-        dim: hex(dim),
-        accent: hex(accent),
-        rec: hex(rec),
-        ok: hex(ok),
-        blue: hex(blue),
-        mag: hex(mag),
-        cyan: hex(cyan),
-        orange: hex(orange),
-    }
-}
-
-/// The bundled palettes, in the order the theme menu lists them.
-pub const NAMES: [&str; 6] = [
-    "Kanagawa",
-    "Gruvbox",
-    "Tokyo Night",
-    "Catppuccin",
-    "Nord",
-    "Everforest",
-];
-
-pub fn bundled(name: &str) -> Option<Theme> {
-    Some(match name {
-        "Gruvbox" => t(
-            "#282828", "#32302f", "#3c3836", "#504945", "#d4be98", "#ebdbb2", "#a89984", "#d8a657",
-            "#ea6962", "#a9b665", "#7daea3", "#d3869b", "#89b482", "#e78a4e",
-        ),
-        "Tokyo Night" => t(
-            "#1a1b26", "#1f2335", "#292e42", "#3b4261", "#a9b1d6", "#c0caf5", "#9aa5ce", "#7aa2f7",
-            "#f7768e", "#9ece6a", "#7dcfff", "#bb9af7", "#73daca", "#ff9e64",
-        ),
-        "Kanagawa" => t(
-            "#1f1f28", "#2a2a37", "#363646", "#54546d", "#dcd7ba", "#f2ecbc", "#a6a69c", "#e6c384",
-            "#e46876", "#98bb6c", "#7e9cd8", "#957fb8", "#7aa89f", "#ffa066",
-        ),
-        "Catppuccin" => t(
-            "#1e1e2e", "#181825", "#313244", "#45475a", "#cdd6f4", "#f5e0dc", "#a6adc8", "#cba6f7",
-            "#f38ba8", "#a6e3a1", "#89b4fa", "#f5c2e7", "#94e2d5", "#fab387",
-        ),
-        "Nord" => t(
-            "#2e3440", "#3b4252", "#434c5e", "#4c566a", "#d8dee9", "#eceff4", "#aab3c2", "#88c0d0",
-            "#bf616a", "#a3be8c", "#81a1c1", "#b48ead", "#8fbcbb", "#d08770",
-        ),
-        "Everforest" => t(
-            "#2d353b", "#343f44", "#3d484d", "#475258", "#d3c6aa", "#e9dfc4", "#9da9a0", "#a7c080",
-            "#e67e80", "#83c092", "#7fbbb3", "#d699b6", "#83c092", "#e69875",
-        ),
-        _ => return None,
-    })
-}
+/// The app's one look.
+pub const FL: Theme = Theme {
+    bg: rgb(0x2f3d46),
+    panel: rgb(0x515b61),
+    raised: rgb(0x667076),
+    line: rgb(0x262d31),
+    text: rgb(0xeef1f3),
+    bright: rgb(0xffffff),
+    dim: rgb(0xd0d7db),
+    accent: rgb(0xff9d3c),
+    rec: rgb(0xff5b4f),
+    ok: rgb(0x9be552),
+    blue: rgb(0x6f9be0),
+    mag: rgb(0xa98be0),
+    cyan: rgb(0x6fd0c0),
+    orange: rgb(0xd0796c),
+    tb: rgb(0x5d666c),
+    col: rgb(0x3f484e),
+    map: rgb(0x36414a),
+    well: rgb(0x3a4349),
+    inp: rgb(0x2c3338),
+    lcd: rgb(0x222a2e),
+    lt: rgb(0xe3e8d6),
+    ink: rgb(0x14181a),
+    b1: rgb(0x727d84),
+    b2: rgb(0x5a656c),
+    l1: rgb(0xf2f5f6),
+    l2: rgb(0xb4bec4),
+    wt: rgb(0x434c52),
+    lo: rgb(0x1f2529),
+    cream: rgb(0xe0d3a0),
+    tan: rgb(0xc9b98a),
+    sage: rgb(0x9fb7a8),
+    rose: rgb(0xe58f80),
+    pink: rgb(0xe58fb0),
+    amber: rgb(0xf0a25a),
+};
 
 pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
     Color32::from_rgb(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()))
 }
 
+#[cfg(test)]
 fn luminance(c: Color32) -> f32 {
     let f = |v: u8| {
         let s = v as f32 / 255.0;
@@ -124,118 +118,10 @@ fn luminance(c: Color32) -> f32 {
     0.2126 * f(c.r()) + 0.7152 * f(c.g()) + 0.0722 * f(c.b())
 }
 
+#[cfg(test)]
 pub fn contrast(a: Color32, b: Color32) -> f32 {
     let (x, y) = (luminance(a), luminance(b));
     (x.max(y) + 0.05) / (x.min(y) + 0.05)
-}
-
-pub fn omarchy_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default()
-        .join(".local/state/omarchy/current")
-}
-
-/// Name of the live Omarchy theme ("Gruvbox", "Tokyo Night"), if Omarchy is installed.
-pub fn omarchy_name() -> Option<String> {
-    let raw = std::fs::read_to_string(omarchy_dir().join("theme.name")).ok()?;
-    Some(
-        raw.trim()
-            .split('-')
-            .map(|w| {
-                let mut c = w.chars();
-                c.next()
-                    .map(|f| f.to_uppercase().collect::<String>() + c.as_str())
-                    .unwrap_or_default()
-            })
-            .collect::<Vec<_>>()
-            .join(" "),
-    )
-}
-
-/// When the live theme last changed (for polling).
-pub fn omarchy_stamp() -> Option<SystemTime> {
-    let d = omarchy_dir();
-    let a = std::fs::metadata(d.join("theme.name"))
-        .and_then(|m| m.modified())
-        .ok();
-    let b = std::fs::metadata(d.join("theme/colors.toml"))
-        .and_then(|m| m.modified())
-        .ok();
-    a.max(b)
-}
-
-/// The live Omarchy theme mapped onto the 14 tokens.
-pub fn omarchy() -> Option<Theme> {
-    let text = std::fs::read_to_string(omarchy_dir().join("theme/colors.toml")).ok()?;
-    let get = |k: &str| -> Option<Color32> {
-        text.lines().find_map(|l| {
-            let (key, v) = l.split_once('=')?;
-            (key.trim() == k).then(|| hex(v.trim().trim_matches('"')))
-        })
-    };
-    let bg = get("background")?;
-    let fg = get("foreground")?;
-    let lighter = get("lighter_background").unwrap_or_else(|| mix(bg, fg, 0.12));
-    let bright = [get("bright_foreground"), get("light_foreground")]
-        .into_iter()
-        .flatten()
-        .fold(fg, |best, c| {
-            if contrast(c, bg) > contrast(best, bg) {
-                c
-            } else {
-                best
-            }
-        });
-    // Dim text must keep 4.5:1 on the background.
-    let mut dim = mix(fg, bg, 0.3);
-    let mut k = 0.3;
-    while contrast(dim, bg) < 4.5 && k > 0.0 {
-        k -= 0.05;
-        dim = mix(fg, bg, k);
-    }
-    let yellow = get("yellow").unwrap_or(fg);
-    Some(Theme {
-        bg,
-        panel: mix(bg, lighter, 0.5),
-        raised: lighter,
-        line: get("selection").unwrap_or_else(|| mix(bg, fg, 0.25)),
-        text: fg,
-        bright,
-        dim,
-        accent: get("accent").unwrap_or(yellow),
-        rec: get("red").unwrap_or(fg),
-        ok: get("green").unwrap_or(fg),
-        blue: get("blue").unwrap_or(fg),
-        mag: get("magenta").unwrap_or(fg),
-        cyan: get("cyan").unwrap_or(fg),
-        orange: get("orange").unwrap_or(yellow),
-    })
-}
-
-/// What the theme pill is set to.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Choice {
-    System,
-    Named(String),
-}
-
-impl Choice {
-    pub fn label(&self) -> String {
-        match self {
-            Choice::System => format!(
-                "System ({})",
-                omarchy_name().unwrap_or_else(|| "Kanagawa".into())
-            ),
-            Choice::Named(n) => n.clone(),
-        }
-    }
-    pub fn resolve(&self) -> Theme {
-        match self {
-            Choice::System => omarchy().unwrap_or_else(|| bundled("Kanagawa").unwrap()),
-            Choice::Named(n) => bundled(n).unwrap_or_else(|| bundled("Kanagawa").unwrap()),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -243,15 +129,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bundled_dim_text_is_readable() {
-        for n in NAMES {
-            let t = bundled(n).unwrap();
-            assert!(
-                contrast(t.dim, t.bg) >= 4.5,
-                "{n}: dim {:.2}",
-                contrast(t.dim, t.bg)
-            );
-            assert!(contrast(t.text, t.bg) >= 7.0, "{n}: text");
+    fn text_is_readable_on_every_surface() {
+        let t = FL;
+        for (name, surface) in [("lanes", t.bg), ("window", t.panel), ("column", t.col), ("toolbar", t.tb), ("button", t.b2), ("well", t.well)] {
+            assert!(contrast(t.text, surface) >= 4.5, "text on {name}: {:.2}", contrast(t.text, surface));
+            assert!(contrast(t.dim, surface) >= 3.0, "dim on {name}: {:.2}", contrast(t.dim, surface));
         }
+        // A button's face runs from `b1` at its top edge down to `b2`: the lightest point is the floor.
+        assert!(contrast(t.text, t.b1) >= 3.5, "text at the top of a button: {:.2}", contrast(t.text, t.b1));
+        assert!(contrast(t.lt, t.lcd) >= 7.0);
+        for (name, face) in [("orange", t.accent), ("green", t.ok), ("red", t.rec), ("lit", t.l2)] {
+            assert!(contrast(t.ink, face) >= 4.5, "ink on {name}: {:.2}", contrast(t.ink, face));
+        }
+        assert!(contrast(t.accent, t.inp) >= 4.5, "orange label on a held-in button");
     }
 }

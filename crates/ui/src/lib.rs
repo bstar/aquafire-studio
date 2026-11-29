@@ -1,27 +1,41 @@
 //! The STAR/FIRE window, built to docs/design/BASELINE.md (LG SDQHD geometry).
 //!
 //! ```text
-//! ┌ title bar 76 ─ STAR/FIRE · modes · transport · song · BPM · theme ───────────────┐
+//! ┌ toolbar 76 ─ transport · bar.beat · tempo · click/repeat/tuner · song · settings ─┐
 //! ├ command bar 76 ─ ✦ Tell STAR/FIRE what you want…  · suggestions ─────────────────┤
 //! │ song area (1028)                         │ inspector (rest)                       │
 //! │  section map 260 │ one column per track  │  cards for the current mode            │
-//! ├ status bar 36 ─ device · rate · buffer · snap · click · assistant ────────────────┤
+//! ├ status bar 28 ─ device · rate · buffer · snap · click · assistant ────────────────┤
 //! ```
 //!
 //! Threads: the UI thread draws and runs quick commands; imports, analysis and assistant
 //! requests run on worker threads that lock the engine. The audio thread only reads the
 //! engine's lock-free render snapshot and transport.
+// The control API's state is one large `json!` block.
+#![recursion_limit = "256"]
 
 mod bounce;
 mod chat;
+mod ctl;
+mod drums;
+mod eq;
+mod fl;
 mod fonts;
+mod hw;
 mod inspector;
+mod kit;
 mod lanes;
+mod profiles;
+mod stage;
 mod record;
+mod roll;
+mod songs;
 mod t3k;
+mod tab;
 mod theme;
 mod tone;
 mod track;
+mod tuner;
 mod update;
 mod widgets;
 
@@ -33,13 +47,13 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime};
-use theme::{Choice, Theme};
+use std::time::{Duration, Instant};
+use theme::Theme;
 
 const TITLE_H: f32 = 76.0;
 /// Height of the row everything in the title bar is centred in.
 const HEADER_ROW_H: f32 = 48.0;
-const STATUS_H: f32 = 36.0;
+const STATUS_H: f32 = 28.0;
 const SONG_W: f32 = 1028.0;
 /// Limits for dragging the divider: the song area keeps the section map plus a track or so,
 /// the inspector keeps enough room for its cards.
@@ -50,16 +64,21 @@ const CHAT_H_MIN: f32 = 160.0;
 const CARDS_H_MIN: f32 = 160.0;
 /// How close the cards/assistant border must come to a card's bottom edge to click onto it.
 const SNAP_PX: f32 = 18.0;
-const CHAT_GAP: f32 = 14.0;
+const CHAT_GAP: f32 = 8.0;
 const DIVIDER_HIT_W: f32 = 14.0;
 /// Padding inside the inspector column; also the gap between the lanes and the status bar.
-const INSPECTOR_PAD: f32 = 18.0;
+const INSPECTOR_PAD: f32 = 10.0;
+/// Between cards in the column.
+// Cards are one item spacing (8) apart; this adds to it.
+const CARD_GAP: f32 = 0.0;
 /// Default period requested from PipeWire: 128 frames (2.67 ms, about 6.2 ms round trip).
 /// It is clean only with `api.alsa.auto-link = false` on the Scarlett's pro-audio nodes
 /// (~/.config/wireplumber/wireplumber.conf.d/60-scarlett-pro-audio.conf). With PipeWire's
 /// stock auto-link, the loopback test glitches 30–75 times per 10 s below 512 frames
 /// (measured 2026-11-21).
 const DEFAULT_FRAMES: u32 = 128;
+/// Playback's buffer: latency doesn't matter there, headroom does.
+const DEFAULT_PLAY_FRAMES: u32 = 512;
 const BUFFER_CHOICES: [u32; 5] = [64, 128, 256, 512, 1024];
 
 /// Edits the Clip card and the hotkeys run on the selection.
@@ -80,10 +99,15 @@ enum Mode {
     Mix,
 }
 
+/// The mode tabs at the top of the right-hand column.
+const TABS_H: f32 = 30.0;
+const TABS_GAP: f32 = 8.0;
+
 const MODES: [(&str, Mode); 5] = [
+    // The picked track's sound: a guitar's tone, a drum track's kit. Still "tone" to the CLI.
+    ("Selected Track", Mode::Tone),
     ("Arrange", Mode::Arrange),
     ("Practice", Mode::Practice),
-    ("Tone", Mode::Tone),
     ("Record", Mode::Record),
     ("Mix", Mode::Mix),
 ];
@@ -91,13 +115,22 @@ const MODES: [(&str, Mode); 5] = [
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
 struct Saved {
     last_song: Option<PathBuf>,
-    /// "System" or a bundled theme name.
-    theme: Option<String>,
     scale: Option<f32>,
-    /// Audio buffer in frames.
+    /// Audio buffer in frames for Record and Tone mode (low latency for playing in).
     buffer: Option<u32>,
+    /// Audio buffer in frames everywhere else (headroom for playback).
+    play_buffer: Option<u32>,
+    /// The playback device chosen in the title bar (JACK client name); `None`: the Scarlett.
+    #[serde(default)]
+    output: Option<String>,
     /// App (listening) volume in dB.
     volume_db: Option<f32>,
+    /// The assistant's model (an id from `starfire_ai::MODELS`); `None`: the default.
+    #[serde(default)]
+    ai_model: Option<String>,
+    /// Repeat: a song that reaches its end plays again from the beginning.
+    #[serde(default)]
+    repeat: bool,
     /// Width of the song area, set by dragging the divider (logical px).
     song_w: Option<f32>,
     /// Most height the cards above the assistant may take (logical px); the border snaps to the
@@ -107,6 +140,14 @@ struct Saved {
     /// What dragged section borders and splits snap to (default: the beat).
     #[serde(default)]
     snap: starfire_model::Snap,
+    /// Cards folded or opened by hand, by title (lower case); the rest are as they start.
+    #[serde(default)]
+    folds: widgets::Folds,
+}
+
+/// `s` cut to `n` characters, with an ellipsis when cut.
+pub(crate) fn short_label(s: &str, n: usize) -> String {
+    if s.chars().count() <= n { s.to_string() } else { format!("{}…", s.chars().take(n - 1).collect::<String>()) }
 }
 
 fn saved_path() -> PathBuf {
@@ -141,6 +182,12 @@ impl Saved {
 #[derive(Default)]
 struct Snapshot {
     song: Option<Arc<Song>>,
+    /// The track whose tone is in use, and whether it has its own settings yet.
+    tone_track: Option<(u32, bool)>,
+    /// Tracks whose takes are being played through a changed tone.
+    retoning: Vec<u32>,
+    /// Tracks playing through a changed tone or kit mix live (the engine's `live_tracks`).
+    live: Vec<u32>,
     song_dir: Option<PathBuf>,
     notes: Vec<String>,
     history: Vec<(Who, String)>,
@@ -161,7 +208,7 @@ struct AddTrackForm {
     name: String,
 }
 
-const TRACK_KINDS: [(&str, &str); 3] = [("Guitar", "guitar"), ("Bass", "bass"), ("Vocal", "vocal")];
+const TRACK_KINDS: [(&str, &str); 4] = [("Guitar", "guitar"), ("Bass", "bass"), ("Vocal", "vocal"), ("Drums", "drums")];
 
 /// A name for a new track of this kind that the song doesn't use yet.
 fn free_track_name(song: Option<&Song>, kind: usize) -> String {
@@ -169,12 +216,13 @@ fn free_track_name(song: Option<&Song>, kind: usize) -> String {
     let base: &[&str] = match kind {
         0 => &["Rhythm L", "Rhythm R", "Lead"],
         1 => &["Bass"],
-        _ => &["Vocal"],
+        2 => &["Vocal"],
+        _ => &["Drums", "Kit"],
     };
     if let Some(n) = base.iter().find(|n| !taken(n)) {
         return n.to_string();
     }
-    let stem = TRACK_KINDS[kind.min(2)].0;
+    let stem = TRACK_KINDS[kind.min(TRACK_KINDS.len() - 1)].0;
     (2..).map(|k| format!("{stem} {k}")).find(|n| !taken(n)).unwrap()
 }
 
@@ -274,6 +322,11 @@ fn copy_to_clipboard(ctx: &egui::Context, text: String) {
 type PeakMap = HashMap<u32, Arc<Vec<f32>>>;
 
 enum Done {
+    /// An app command from the control socket (`starfire-cli ctl`, the assistant), run on the
+    /// UI thread; the result goes back on the channel.
+    App(serde_json::Value, Sender<Result<serde_json::Value, String>>),
+    /// The control socket asks what the app shows (`app_state`).
+    AppState(Sender<Result<serde_json::Value, String>>),
     /// Results of a batch of commands; `peaks` is set when a different song was loaded.
     /// `from_ai` marks the assistant's batch (its results go on the reply card).
     Commands {
@@ -357,11 +410,30 @@ fn self_exe() -> PathBuf {
 }
 
 pub struct App {
+    /// The buffer last asked of PipeWire, and when (it answers a moment later).
+    buffer_asked: Option<(u32, Instant)>,
     engine: Arc<Mutex<Engine>>,
     transport: Arc<Transport>,
     _profile: starfire_audio::ProfileGuard,
     audio: starfire_audio::Audio,
     snap: Snapshot,
+    /// What the engine is still loading (drum kits, a drum part rendering ahead).
+    loading: starfire_engine::Loading,
+    /// Drum tracks rendering ahead: track, how far through the song (0–1), and when it
+    /// finished (the lane's tint then fades out).
+    rendering: Vec<(u32, f32, Option<Instant>)>,
+    /// Kit A/B is on (the kits play untouched).
+    kit_untouched: bool,
+    /// The one change the kits play without right now (held in the Kit view), if any.
+    kit_without: Option<String>,
+    /// What the Kit view's COMPARE bar shows, for the picked drum track.
+    kit_cmp: kit::Compare,
+    /// The Kit view showed last frame (leaving it ends Focus).
+    kit_was_showing: bool,
+    /// The tab the Kit view was opened from, to go back to.
+    kit_back: Option<Mode>,
+    /// The remote control changed the folded cards: hand the list to the cards again.
+    folds_set: bool,
     peaks: HashMap<u32, Arc<Vec<f32>>>,
     peaks_for: Option<PathBuf>,
     tx: Sender<Done>,
@@ -371,8 +443,12 @@ pub struct App {
     ai: starfire_ai::Settings,
     /// The open song's conversation with the assistant, and the song it belongs to.
     chat: chat::Chat,
+    /// The conversation is showing over the cards (it opens when a question is asked).
+    chat_open: bool,
     chat_for: Option<PathBuf>,
     chat_input: String,
+    /// Requests sent while the assistant was working: asked one after another as it finishes.
+    chat_queue: std::collections::VecDeque<String>,
     /// Set while the assistant works; storing true stops it.
     chat_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// The control socket the assistant's tools reach the engine through.
@@ -384,12 +460,14 @@ pub struct App {
     /// Range edits apply to every track.
     range_all_tracks: bool,
     error: Option<(String, Instant)>,
-    choice: Choice,
     theme: Theme,
-    theme_stamp: Option<SystemTime>,
-    theme_checked: Instant,
+    /// Where the plugins (Tone workbench, Kit view) were drawn this frame.
     zips: Vec<Vec<StemZip>>,
     album_songs: Vec<PathBuf>,
+    /// The albums and their songs in order, and what the Songs panel shows of each song.
+    albums: project::albums::Library,
+    song_infos: std::collections::HashMap<String, project::albums::SongInfo>,
+    songs: songs::State,
     show_import: bool,
     saved: Saved,
     scale: f32,
@@ -413,7 +491,22 @@ pub struct App {
     bouncing: Bouncing,
     /// The track picked in the lane headers (its card leads the inspector).
     selected_track: Option<u32>,
+    /// The picked track the tone was last switched to (so it switches once per pick).
+    tone_synced: Option<u32>,
     track_ui: track::State,
+    eq_ui: eq::State,
+    drums: Drums,
+    /// The drum editor over the song area.
+    roll: roll::State,
+    /// The Tab view (a guitar track's tablature over the song area).
+    tab: tab::State,
+    /// The tuner panel: open, its pitch reader (made when first opened), what it hears.
+    tuner_open: bool,
+    /// Under the Tuner button: where the panel hangs.
+    tuner_at: Pos2,
+    tuner: Option<starfire_devices::tuner::Tuner>,
+    tuner_buf: Vec<f32>,
+    tuner_reading: Option<starfire_devices::tuner::Reading>,
     /// The group picked in the lanes' group strip (its card leads the inspector).
     selected_group: Option<u32>,
     group_ui: track::GroupState,
@@ -423,6 +516,8 @@ pub struct App {
     tone_in_db: f32,
     tone_out_db: f32,
     tone_hold_db: f32,
+    /// Peaks into and out of the amp capture (dBFS, short decay).
+    tone_amp_db: (f32, f32),
     /// The compressor's gain reduction, falling back slowly like a VU needle.
     tone_squash_db: f32,
     /// Waveforms of recorded takes by (track id, take id), and the song they belong to.
@@ -437,23 +532,23 @@ pub struct App {
     info: Option<(String, Instant)>,
 }
 
+/// How long a drum lane's render wash takes to fade once the render is done.
+const RENDER_FADE: Duration = Duration::from_millis(800);
+
 impl App {
     fn new(cc: &eframe::CreationContext) -> App {
         fonts::install(&cc.egui_ctx);
         let saved = Saved::load();
         let scale = saved.scale.unwrap_or(1.5).clamp(1.0, 2.0);
         cc.egui_ctx.set_zoom_factor(scale);
-        let choice = match saved.theme.as_deref() {
-            None | Some("System") => Choice::System,
-            Some(n) => Choice::Named(n.to_string()),
-        };
-        let theme = choice.resolve();
+        let theme = theme::FL;
         let album = project::default_album_dir();
         let _ = std::fs::create_dir_all(&album);
         let mut engine = Engine::new(album.clone());
         let transport = engine.transport();
         let render = engine.render_state();
         transport.set_volume_db(saved.volume_db.unwrap_or(0.0));
+        transport.set_repeat(saved.repeat);
         // Pro Audio first, then the client (the Pro Audio ports only exist after the switch).
         let profile = starfire_audio::ProfileGuard::engage(starfire_audio::SCARLETT_CARD);
         let frames = saved
@@ -466,36 +561,61 @@ impl App {
             engine.attach_recorder(recorder);
             starfire_audio::Guitar { tone, port: engine.tone.rig.input.clone(), capture: Some(capture) }
         });
-        let audio = starfire_audio::Audio::start(render, transport.clone(), frames, guitar);
+        let midi = Some(starfire_audio::MidiIn { record: engine.midi_capture() });
+        let mut audio = starfire_audio::Audio::start(render, transport.clone(), frames, guitar, midi);
+        // The playback device picked last time, while it is plugged in.
+        if let Some(dev) = &saved.output
+            && audio.outputs().iter().any(|d| &d.name == dev)
+            && let Err(e) = audio.set_output(dev)
+        {
+            log::warn!("playback device: {e}");
+        }
         let (tx, rx) = channel();
         let mut app = App {
+            buffer_asked: None,
             engine: Arc::new(Mutex::new(engine)),
             transport,
             _profile: profile,
             audio,
             snap: Snapshot::default(),
+            loading: starfire_engine::Loading::default(),
+            rendering: Vec::new(),
+            kit_untouched: false,
+            kit_without: None,
+            kit_cmp: kit::Compare::default(),
+            kit_was_showing: false,
+            kit_back: None,
+            folds_set: false,
             peaks: HashMap::new(),
             peaks_for: None,
             tx,
             rx,
             busy: None,
             mode: Mode::Arrange,
-            ai: starfire_ai::Settings::default(),
+            ai: {
+                let mut ai = starfire_ai::Settings::default();
+                if let Some(m) = saved.ai_model.as_deref().and_then(starfire_ai::model_id) {
+                    ai.model = Some(m.to_string());
+                }
+                ai
+            },
             chat: chat::Chat::default(),
+            chat_open: false,
             chat_for: None,
             chat_input: String::new(),
+            chat_queue: Default::default(),
             chat_cancel: None,
             control: None,
             extra: Arc::new(Mutex::new(starfire_control::Extra::default())),
             selection: None,
             range_all_tracks: false,
             error: None,
-            theme_stamp: theme::omarchy_stamp(),
-            choice,
             theme,
-            theme_checked: Instant::now(),
             zips: project::find_stem_zips(&project::default_stems_dir()),
-            album_songs: project::album_songs(&album),
+            album_songs: Vec::new(),
+            albums: Default::default(),
+            song_infos: Default::default(),
+            songs: Default::default(),
             show_import: false,
             saved,
             scale,
@@ -512,13 +632,24 @@ impl App {
             t3k: T3k { signed_in: t3k3::signed_in(), ..Default::default() },
             bouncing: Bouncing::default(),
             selected_track: None,
+            tone_synced: None,
             track_ui: track::State::default(),
+            eq_ui: eq::State::default(),
+            drums: Drums::default(),
+            roll: roll::State::default(),
+            tab: tab::State::default(),
+            tuner_open: false,
+            tuner_at: Pos2::new(640.0, 64.0),
+            tuner: None,
+            tuner_buf: Vec::new(),
+            tuner_reading: None,
             selected_group: None,
             group_ui: track::GroupState::default(),
             starred: project::stars::load(&album),
             tone_in_db: -120.0,
             tone_out_db: -120.0,
             tone_hold_db: -120.0,
+            tone_amp_db: (-120.0, -120.0),
             tone_squash_db: 0.0,
             take_peaks: HashMap::new(),
             take_peaks_for: None,
@@ -536,6 +667,7 @@ impl App {
             }
         }
         apply_visuals(&cc.egui_ctx, &app.theme);
+        app.refresh_library();
         app.start_control();
         let last = app
             .resume
@@ -551,6 +683,97 @@ impl App {
             );
         }
         app
+    }
+
+    /// Puts the assistant on another model, from the next message on, and remembers it.
+    fn set_ai_model(&mut self, said: &str) -> Result<(), String> {
+        let id = starfire_ai::model_id(said).ok_or_else(|| format!("no model called {said:?}: {}", starfire_ai::MODELS.iter().map(|m| m.0.trim_start_matches("claude-")).collect::<Vec<_>>().join(", ")))?;
+        self.ai.model = Some(id.to_string());
+        self.saved.ai_model = Some(id.to_string());
+        self.saved.store();
+        self.info = Some((format!("Assistant: {} from the next message", starfire_ai::model_name(id)), Instant::now()));
+        Ok(())
+    }
+
+    /// Reads the albums again: their songs in order, and each song's tempo, length and tracks.
+    fn refresh_library(&mut self) {
+        let root = self.album_dir();
+        self.albums = project::albums::Library::load(&root);
+        self.album_songs = self.albums.folders(&root);
+        self.song_infos = self.albums.albums.iter().flat_map(|a| a.songs.iter()).filter_map(|s| project::albums::song_info(&root, s).map(|i| (s.clone(), i))).collect();
+    }
+
+    /// The open song's folder name: what the albums list it by.
+    fn song_folder(&self) -> Option<String> {
+        self.peaks_for.as_ref().and_then(|d| d.file_name()).and_then(|n| n.to_str()).map(str::to_string)
+    }
+
+    /// Opens or closes the Songs panel. Opening reads the albums and the stem zips again and
+    /// shows the open song's album.
+    fn songs_show(&mut self, open: bool) {
+        if open && !self.songs.open {
+            self.refresh_library();
+            self.zips = project::find_stem_zips(&project::default_stems_dir());
+            if let Some((a, _)) = self.song_folder().and_then(|f| self.albums.place(&f)) {
+                self.songs.album = a;
+            }
+            self.songs.filter.clear();
+        }
+        self.songs.open = open;
+    }
+
+    /// Why another song cannot be opened right now, if it cannot.
+    fn song_locked(&self) -> Option<&'static str> {
+        if self.snap.recording.is_some() {
+            Some("Recording: stop it to open another song.")
+        } else if self.busy.is_some() {
+            Some("Busy: wait for the song that is opening.")
+        } else {
+            None
+        }
+    }
+
+    /// The song after (true) or before the open one on its album.
+    fn step_song(&mut self, forward: bool) {
+        if let Some(why) = self.song_locked() {
+            self.error = Some((why.to_string(), Instant::now()));
+            return;
+        }
+        self.run(vec![(if forward { Command::NextSong } else { Command::PreviousSong }, Who::You)], "Opening the song…");
+    }
+
+    /// Draws the Songs panel and does what was asked in it.
+    fn songs_ui(&mut self, ctx: &egui::Context) {
+        if !self.songs.open {
+            return;
+        }
+        let t = self.theme;
+        let current = self.song_folder();
+        let v = songs::View { t: &t, lib: &self.albums, infos: &self.song_infos, zips: &self.zips, current: current.as_deref(), locked: self.song_locked(), stems_dir: project::default_stems_dir().display().to_string() };
+        let acts = songs::show(ctx, &mut self.songs, &v);
+        let root = self.album_dir();
+        for a in acts {
+            match a {
+                songs::Action::Open(song) => {
+                    self.songs.open = false;
+                    self.run(vec![(Command::OpenSong { path: root.join(song) }, Who::You)], "Opening the song…");
+                }
+                songs::Action::Import { path, album } => {
+                    self.songs.open = false;
+                    self.run(vec![(Command::ImportZip { path, album: Some(album) }, Who::You)], "Importing and analysing…");
+                }
+                songs::Action::NewAlbum(name) => self.album_cmd(Command::NewAlbum { name }),
+                songs::Action::RenameAlbum { album, name } => self.album_cmd(Command::RenameAlbum { album, name }),
+                songs::Action::DeleteAlbum(album) => self.album_cmd(Command::DeleteAlbum { album }),
+                songs::Action::Move { song, album, position } => self.album_cmd(Command::MoveSong { song, album, position }),
+            }
+        }
+    }
+
+    fn album_cmd(&mut self, cmd: Command) {
+        self.quick(cmd);
+        self.refresh_library();
+        self.songs.album = self.songs.album.min(self.albums.albums.len().saturating_sub(1));
     }
 
     /// Runs commands on a worker thread (anything that may take a while).
@@ -586,6 +809,23 @@ impl App {
     }
 
     /// Runs a quick command on the UI thread (falls back to a worker if a job holds the engine).
+    /// Picking a track recorded here puts its tone in use. Other tracks leave the tone alone.
+    fn follow_track_tone(&mut self) {
+        let pick = self.selected_track.filter(|id| {
+            self.snap.song.as_ref().and_then(|s| s.track(*id)).is_some_and(|t| t.source == starfire_model::Source::Recorded && t.midi.is_none())
+        });
+        if pick == self.tone_synced {
+            return;
+        }
+        self.tone_synced = pick;
+        if let Some(id) = pick
+            && self.snap.tone_track.map(|t| t.0) != Some(id)
+            && !self.transport.recording()
+        {
+            self.quick(Command::TrackTone { track: Some(id.to_string()) });
+        }
+    }
+
     fn quick(&mut self, cmd: Command) {
         let engine = self.engine.clone();
         let r = match engine.try_lock() {
@@ -619,12 +859,107 @@ impl App {
         });
     }
 
-    /// The Tone workbench in the song area.
-    fn tone_workbench(&mut self, ui: &mut egui::Ui, rect: Rect) {
+    /// The Kit view shows: the Tone tab with a drum track picked (a drum track's sound is its
+    /// kit, as a guitar track's is its tone).
+    fn kit_view_shows(&self) -> bool {
+        self.mode == Mode::Tone && self.snap.song.as_deref().is_some_and(|s| self.selected_track.and_then(|id| s.track(id)).is_some_and(|t| t.midi.is_some()))
+    }
+
+    /// Goes to the Kit view (the Tone tab) or back to the tab it was opened from.
+    fn show_kit(&mut self, open: bool) {
+        if open && self.mode != Mode::Tone {
+            self.kit_back = Some(self.mode);
+            self.mode = Mode::Tone;
+        } else if !open && self.mode == Mode::Tone {
+            self.mode = self.kit_back.take().unwrap_or(Mode::Arrange);
+        }
+    }
+
+    /// The Kit view in the song area: the picked drum track's kit (`bar`: its COMPARE bar,
+    /// which stays put above the scrolling column).
+    fn kit_workbench(&mut self, ui: &mut egui::Ui, bar: bool) {
+        let t = theme::FL;
+        let Some(song) = self.snap.song.clone() else { return };
+        let Some(tr) = self.selected_track.and_then(|id| song.track(id)) else { return };
+        let Some(m) = &tr.midi else { return };
+        let d = &mut self.drums;
+        let player = d.player.clone().filter(|_| d.player_for == Some(tr.id));
+        let starfire_model::Instrument::DrumGizmo { kit: kit_file } = &m.instrument;
+        let kit = d.kits.iter().find(|k| &k.file == kit_file);
+        let clock = self.transport.clock();
+        let sr = self.audio.status().sample_rate.max(1) as f64;
+        let lit = |key: u8| {
+            let last = player.as_ref().map_or(0, |p| p.last_hit(key));
+            if last == 0 || last > clock { 0.0 } else { (1.0 - (clock - last) as f64 / (0.25 * sr)).max(0.0) as f32 }
+        };
+        let pads: Vec<drums::Pad> = kit
+            .map(drums::pads_of)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(name, key)| {
+                let l = kit.map_or(0.0, |k| k.map.iter().filter(|(_, n)| *n == name).map(|(k, _)| lit(*k)).fold(0.0, f32::max));
+                drums::Pad { name, key, lit: l }
+            })
+            .collect();
+        let v = kit::View {
+            t: &t,
+            track: tr,
+            kit_name: kit.map(|k| k.name.clone()).unwrap_or_else(|| m.instrument.label()),
+            mics: kit.map_or(&[], |k| k.channels.as_slice()),
+            pads: &pads,
+            ready: player.as_ref().is_some_and(|p| p.status() == starfire_engine::instrument::Status::Ready),
+            profiles: &d.profiles,
+            untouched: self.kit_untouched,
+            without: self.kit_without.as_deref(),
+            playing: self.transport.playing(),
+            cmp: &self.kit_cmp,
+        };
+        let acts = if bar { kit::compare_bar(ui, &mut d.kit_ui, &v) } else { kit::workbench(ui, &mut d.kit_ui, &v) };
+        let track = tr.name.clone();
+        let names: Vec<String> = v.mics.to_vec();
+        let can_focus = !self.transport.playing() && self.kit_cmp.status == "ready";
+        // What Focus is on now: part, mic, only its own mics.
+        let mut on = self.kit_cmp.focus.as_ref().and_then(|f| Some((starfire_model::KIT_PARTS.iter().position(|p| *p == f.part)?, f.mic.clone(), f.solo)));
+        for a in acts {
+            match a {
+                kit::Action::Run(cmd) => {
+                    // A change is heard in Focus: its drum loops alone, and Before is the mix
+                    // as it was just before this change.
+                    if let Some((part, mic, own)) = kit::focus_for(&cmd).filter(|_| can_focus) {
+                        // A mic that is barely heard plays by itself, or nothing done to it would be.
+                        let own = own || mic.as_ref().and_then(|m| names.iter().position(|n| n == m)).is_some_and(|k| self.kit_cmp.faint(k).is_some());
+                        let fresh = on.as_ref().is_none_or(|c| c.0 != part) || self.drums.kit_ui.auto != Some((part, own));
+                        let other_mic = on.as_ref().is_some_and(|c| c.1 != mic);
+                        if fresh || other_mic {
+                            self.drums.kit_ui.auto = Some((part, own));
+                            let solo = fresh.then_some(own);
+                            on = Some((part, mic.clone(), solo.unwrap_or(on.as_ref().is_some_and(|c| c.2))));
+                            self.quick(Command::KitFocus { track: Some(track.clone()), part: Some(starfire_model::KIT_PARTS[part].to_string()), mic, on: true, solo });
+                        }
+                    }
+                    let rescan = matches!(cmd, Command::SaveKitProfile { .. } | Command::RenameKitProfile { .. });
+                    self.quick(cmd);
+                    if rescan {
+                        self.drums.profiles = starfire_model::KitProfile::list(&self.snap.tone.album);
+                    }
+                }
+                kit::Action::Hit(key, vel) => {
+                    // While Focus loops, a click on a drum picks it (Focus follows) without a hit on top.
+                    if let Some(p) = player.as_ref().filter(|_| on.is_none()) {
+                        p.hit(key, vel);
+                    }
+                }
+                kit::Action::Close => self.show_kit(false),
+            }
+        }
+    }
+
+    /// The Tone workbench in the right-hand column.
+    fn tone_workbench(&mut self, ui: &mut egui::Ui) {
         if self.library.is_none() && !self.scanning {
             self.scan_tone_library();
         }
-        let t = self.theme;
+        let t = theme::FL;
         let s = &self.snap.tone;
         let v = tone::View {
             t: &t,
@@ -637,6 +972,7 @@ impl App {
             album: &s.album,
             busy: self.busy.as_deref(),
             squash_db: self.tone_squash_db,
+            levels: [self.tone_in_db, self.tone_amp_db.0, self.tone_amp_db.1],
             t3k: t3k::View {
                 signed_in: self.t3k.signed_in,
                 signing: self.t3k.signing.as_ref(),
@@ -648,8 +984,9 @@ impl App {
                 downloading: self.t3k.downloading.lock().ok().and_then(|g| *g),
             },
             starred: &self.starred,
+            owner: self.snap.tone_track.and_then(|(id, own)| self.snap.song.as_ref()?.track(id).map(|tr| (tr.name.as_str(), own))),
         };
-        let acts = tone::workbench(ui, rect, &mut self.tone_ui, &v);
+        let acts = tone::workbench(ui, &mut self.tone_ui, &v);
         for a in acts {
             match a {
                 tone::Action::Run(cmd) => self.quick(cmd),
@@ -857,16 +1194,33 @@ impl App {
         let tx = self.tx.clone();
         let repaint = self.repaint.clone();
         let handler = move |tool: &str, args: &serde_json::Value| {
+            // The app's own commands and state are the UI thread's: hand them over and wait.
+            if tool == "app_command" || tool == "app_state" {
+                let (rtx, rrx) = channel();
+                let sent = if tool == "app_command" { tx.send(Done::App(args.clone(), rtx)) } else { tx.send(Done::AppState(rtx)) };
+                if sent.is_err() {
+                    return Err("STAR/FIRE is closing".into());
+                }
+                if let Some(c) = repaint.lock().ok().and_then(|g| g.clone()) {
+                    c.request_repaint();
+                }
+                return rrx.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|_| {
+                    Err("STAR/FIRE's window didn't answer within 5 s (is it hidden, or busy?)".into())
+                });
+            }
             let extra = extra.lock().map(|x| x.clone()).unwrap_or_default();
             let mut e = engine.lock().unwrap_or_else(|p| p.into_inner());
             let before = e.song_dir().map(|p| p.to_path_buf());
             let r = starfire_control::call(&mut e, tool, args, &extra);
             let loads = args.get("commands").and_then(|c| c.as_array()).is_some_and(|cs| {
-                cs.iter().any(|c| matches!(c.get("cmd").and_then(|v| v.as_str()), Some("import_zip" | "open_song" | "merge_tracks")))
+                cs.iter().any(|c| matches!(c.get("cmd").and_then(|v| v.as_str()), Some("import_zip" | "open_song" | "next_song" | "previous_song" | "merge_tracks")))
             });
             let peaks = if loads || e.song_dir() != before.as_deref() { song_peaks(&e) } else { None };
             drop(e);
-            if peaks.is_some() {
+            let albums = args.get("commands").and_then(|c| c.as_array()).is_some_and(|cs| {
+                cs.iter().any(|c| matches!(c.get("cmd").and_then(|v| v.as_str()), Some("new_album" | "rename_album" | "delete_album" | "move_song")))
+            });
+            if peaks.is_some() || albums {
                 let _ = tx.send(Done::Remote { peaks });
             }
             if let Some(c) = repaint.lock().ok().and_then(|g| g.clone()) {
@@ -926,8 +1280,13 @@ impl App {
     }
 
     fn ask(&mut self, request: String) {
+        self.chat_open = true;
         let request = request.trim().to_string();
-        if request.is_empty() || self.chat_busy() {
+        if request.is_empty() {
+            return;
+        }
+        if self.chat_busy() {
+            self.chat_queue.push_back(request);
             return;
         }
         self.refresh_extra();
@@ -1013,6 +1372,7 @@ impl App {
     /// Ends the running turn: saves the conversation and logs it.
     fn finish_turn(&mut self, state: chat::State, elapsed: Option<f64>) {
         self.chat_cancel = None;
+        let state_done = state == chat::State::Done;
         let song = self.snap.song.as_ref().map(|s| s.name.clone());
         if let Some(t) = self.chat.running() {
             t.state = state;
@@ -1021,6 +1381,28 @@ impl App {
             log_exchange(&text, song.as_deref());
         }
         self.chat.save(self.chat_for.as_deref());
+        if state_done {
+            // The next queued request, if any.
+            if let Some(next) = self.chat_queue.pop_front() {
+                self.ask(next);
+            }
+        } else {
+            self.unqueue(None);
+        }
+    }
+
+    /// Takes a queued request (or all of them) back out, into the input so nothing typed is lost.
+    fn unqueue(&mut self, index: Option<usize>) {
+        let back: Vec<String> = match index {
+            Some(i) => self.chat_queue.remove(i).into_iter().collect(),
+            None => self.chat_queue.drain(..).collect(),
+        };
+        for q in back {
+            if !self.chat_input.trim().is_empty() {
+                self.chat_input.push('\n');
+            }
+            self.chat_input.push_str(&q);
+        }
     }
 
     fn apply_peaks(&mut self, peaks: Option<(PathBuf, PeakMap)>) {
@@ -1029,7 +1411,7 @@ impl App {
             self.peaks_for = Some(dir.clone());
             self.saved.last_song = Some(dir);
             self.saved.store();
-            self.album_songs = project::album_songs(&project::default_album_dir());
+            self.refresh_library();
             self.show_import = false;
         }
     }
@@ -1052,7 +1434,22 @@ impl App {
                     }
                     self.apply_peaks(peaks);
                 }
-                Done::Remote { peaks } => self.apply_peaks(peaks),
+                Done::Remote { peaks } => {
+                    // No peaks: the albums changed, the song did not.
+                    if peaks.is_none() {
+                        self.refresh_library();
+                    }
+                    self.apply_peaks(peaks)
+                }
+                Done::App(args, reply) => {
+                    let r = self.app_command(&args);
+                    log::info!("app command {args} → {}", match &r { Ok(_) => "done".to_string(), Err(e) => e.clone() });
+                    self.refresh_extra();
+                    let _ = reply.send(r);
+                }
+                Done::AppState(reply) => {
+                    let _ = reply.send(Ok(self.app_state()));
+                }
                 Done::ToneLibrary(lib) => {
                     self.scanning = false;
                     self.library = Some(lib);
@@ -1182,11 +1579,130 @@ impl App {
         }
     }
 
+    /// Record and Tone mode's buffer (low latency for playing in).
+    fn rec_frames(&self) -> u32 {
+        self.saved.buffer.filter(|b| BUFFER_CHOICES.contains(b)).unwrap_or(DEFAULT_FRAMES)
+    }
+
+    /// Everywhere else's buffer (headroom for playback).
+    fn play_frames(&self) -> u32 {
+        self.saved.play_buffer.filter(|b| BUFFER_CHOICES.contains(b)).unwrap_or(DEFAULT_PLAY_FRAMES)
+    }
+
+    /// The buffer this mode wants: low latency where you play in (Record, Tone, and any
+    /// recording), headroom elsewhere.
+    fn wanted_frames(&self) -> u32 {
+        if matches!(self.mode, Mode::Record | Mode::Tone) || self.transport.recording() { self.rec_frames() } else { self.play_frames() }
+    }
+
+    /// Moves PipeWire to the buffer the mode wants, only while stopped (a change mid-play
+    /// glitches, and a recording must keep the buffer its latency was measured at).
+    fn sync_buffer(&mut self) {
+        let st = self.audio.status();
+        let want = self.wanted_frames();
+        if !st.running || st.buffer == want || self.transport.playing() || self.transport.recording() {
+            return;
+        }
+        if self.buffer_asked.is_some_and(|(b, at)| b == want && at.elapsed() < Duration::from_secs(2)) {
+            return;
+        }
+        log::info!("audio buffer {} → {want} frames ({:?} mode)", st.buffer, self.mode);
+        self.audio.set_buffer(want);
+        self.audio.reset_counters();
+        self.buffer_asked = Some((want, Instant::now()));
+    }
+
+    /// The title bar's audio pill: where playback goes and where the guitar comes in, switched
+    /// live (the ports are reconnected; audio keeps running).
+    fn devices_pill(&mut self, ui: &mut egui::Ui, t: &Theme) {
+        let st = self.audio.status();
+        if !st.running {
+            return;
+        }
+        let resp = widgets::pill(ui, t, &format!("Audio · {} ▾", short_label(&st.device, 28)));
+        let resp = resp.on_hover_text("Playback device and guitar input");
+        let mut out_pick = None;
+        let mut in_pick = None;
+        egui::Popup::from_toggle_button_response(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).width(340.0).show(|ui| {
+            let now = self.audio.output_device();
+            ui.label(RichText::new("Playback").color(t.dim));
+            for d in self.audio.outputs() {
+                let sel = now.as_deref() == Some(d.name.as_str());
+                let tip = format!("{}\nLatency compensation was measured on the Scarlett; on other devices it is estimated.", d.ports.join("\n"));
+                if ui.selectable_label(sel, &d.label).on_hover_text(tip).clicked() && !sel {
+                    out_pick = Some(d.name);
+                }
+            }
+            ui.separator();
+            ui.label(RichText::new("Guitar input").color(t.dim));
+            let recording = self.transport.recording();
+            let cur = self.audio.guitar_port().map(str::to_string);
+            for d in self.audio.inputs() {
+                let sel = cur.as_deref() == Some(d.name.as_str());
+                let r = ui.add_enabled(!recording, egui::Button::selectable(sel, &d.label)).on_hover_text(&d.name).on_disabled_hover_text("Not while recording");
+                if r.clicked() && !sel {
+                    in_pick = Some(d.name);
+                }
+            }
+        });
+        if let Some(dev) = out_pick {
+            match self.audio.set_output(&dev) {
+                Ok(()) => {
+                    self.saved.output = Some(dev);
+                    self.saved.store();
+                    self.info = Some((format!("Playing through {}", self.audio.status().device), Instant::now()));
+                }
+                Err(e) => self.error = Some((e, Instant::now())),
+            }
+        }
+        if let Some(port) = in_pick {
+            match self.audio.set_input(&port) {
+                Ok(()) => {
+                    if let Ok(mut e) = self.engine.lock()
+                        && let Err(err) = e.tone.set_input(&starfire_audio::exact(&port))
+                    {
+                        log::warn!("saving the guitar input: {err}");
+                    }
+                    self.info = Some((format!("Guitar input: {port}"), Instant::now()));
+                }
+                Err(e) => self.error = Some((e, Instant::now())),
+            }
+        }
+    }
+
     fn refresh_snapshot(&mut self) {
+        self.sync_buffer();
         if let Ok(mut e) = self.engine.try_lock() {
             e.set_practicing(self.mode == Mode::Practice);
             e.set_record_mode(self.mode == Mode::Record);
-            for m in e.poll() {
+            let polled = e.poll();
+            self.loading = e.loading();
+            let now = e.rendering_tracks();
+            for r in self.rendering.iter_mut() {
+                match now.iter().find(|(id, _)| *id == r.0) {
+                    Some((_, p)) => (r.1, r.2) = (*p, None),
+                    None if r.2.is_none() => (r.1, r.2) = (1.0, Some(Instant::now())),
+                    None => {}
+                }
+            }
+            for (id, p) in now {
+                if !self.rendering.iter().any(|r| r.0 == id) {
+                    self.rendering.push((id, p, None));
+                }
+            }
+            self.rendering.retain(|r| r.2.is_none_or(|t| t.elapsed() < RENDER_FADE));
+            self.kit_untouched = e.kit_untouched();
+            self.kit_without = e.kit_without().map(str::to_string);
+            let drum = e.song().and_then(|s| self.selected_track.and_then(|id| s.track(id))).filter(|t| t.midi.is_some()).map(|t| t.id);
+            self.kit_cmp = kit::Compare {
+                focus: e.kit_focus(),
+                report: e.kit_report().cloned(),
+                shares: drum.and_then(|id| e.kit_shares(id).copied()),
+                status: drum.map(|id| e.kit_focus_status(id)).unwrap_or_default(),
+                has_before: e.kit_has_before(),
+                before_live: e.kit_without() == Some("before"),
+            };
+            for m in polled {
                 if m.starts_with("Recording:") {
                     self.error = Some((m, Instant::now()));
                 } else {
@@ -1247,38 +1763,15 @@ impl App {
                     problems: e.tone.problems.clone(),
                     album: e.tone.album().to_path_buf(),
                 },
+                tone_track: e.tone_track(),
+                retoning: e.reamping_tracks(),
+                live: e.live_tracks(),
                 armed: e.armed(),
                 recording: e.recording(),
                 live_take: live,
                 auditioning: e.auditioning(),
             };
         }
-    }
-
-    fn follow_system_theme(&mut self, ctx: &egui::Context) {
-        if self.theme_checked.elapsed() < Duration::from_secs(1) {
-            return;
-        }
-        self.theme_checked = Instant::now();
-        if self.choice == Choice::System {
-            let stamp = theme::omarchy_stamp();
-            if stamp != self.theme_stamp {
-                self.theme_stamp = stamp;
-                self.theme = self.choice.resolve();
-                apply_visuals(ctx, &self.theme);
-            }
-        }
-    }
-
-    fn set_theme(&mut self, ctx: &egui::Context, choice: Choice) {
-        self.saved.theme = Some(match &choice {
-            Choice::System => "System".into(),
-            Choice::Named(n) => n.clone(),
-        });
-        self.saved.store();
-        self.choice = choice;
-        self.theme = self.choice.resolve();
-        apply_visuals(ctx, &self.theme);
     }
 
     /// After a restart into a new build: once the song is open, put the playhead, loop and undo
@@ -1296,6 +1789,13 @@ impl App {
             return; // a different song opened (or none); nothing to put back
         }
         e.import_history(r.history);
+        // The picked track and the Kit view, as they were.
+        if let Some(id) = r.selected_track.filter(|id| e.song().is_some_and(|s| s.track(*id).is_some())) {
+            self.selected_track = Some(id);
+            self.roll.show(r.drum_editor.filter(|id| e.song().and_then(|s| s.track(*id)).is_some_and(|t| t.is_midi())));
+            self.drums.kit_ui.part = r.kit_part;
+            self.tab.show(r.tab_view.filter(|id| e.song().and_then(|s| s.track(*id)).is_some_and(tab_track)));
+        }
         if let Some((a, b)) = r.loop_bars {
             let _ = e.execute(Command::SetLoop { start_bar: a, end_bar: b }, Who::You);
         }
@@ -1329,6 +1829,11 @@ impl App {
                 mode: MODES.iter().position(|m| m.1 == self.mode).unwrap_or(0),
                 chat_input: self.chat_input.clone(),
                 history: e.export_history(),
+                selected_track: self.selected_track,
+                kit_view: self.kit_view_shows(),
+                drum_editor: self.roll.open,
+                tab_view: self.tab.open,
+                kit_part: self.drums.kit_ui.part,
                 ..Default::default()
             }
         };
@@ -1342,6 +1847,13 @@ impl App {
     /// Moves the playhead to the next section's start, or back: to this section's start, or the
     /// previous one's if it's already there (within half a beat, so a double press while playing
     /// still goes back). Without sections it moves 4 bars.
+    /// Repeat on or off; kept between runs.
+    fn set_repeat(&mut self, on: bool) {
+        self.transport.set_repeat(on);
+        self.saved.repeat = on;
+        self.saved.store();
+    }
+
     fn jump_section(&mut self, forward: bool) {
         let Some(s) = self.snap.song.clone() else { return };
         let bar = s.s_to_bar(self.play_s());
@@ -1375,9 +1887,189 @@ impl App {
         self.transport.position() as f64 / sr
     }
 
+    /// The drum track the editor is open on, if it is still a drum track of this song.
+    /// Opens or closes the tuner. Open, the audio thread sends it the guitar input.
+    fn tuner_show(&mut self, open: bool) {
+        self.tuner_open = open;
+        self.meters.listen_for_tuner(open);
+        self.tuner_reading = None;
+        if open {
+            let rate = self.audio.status().sample_rate.max(1) as f32;
+            self.tuner = Some(starfire_devices::tuner::Tuner::new(rate));
+            // What was waiting in the ring is old.
+            self.meters.drain_tuner(&mut self.tuner_buf);
+        } else {
+            self.tuner = None;
+        }
+    }
+
+    /// Reads the pitch and draws the tuner panel under the title bar.
+    fn tuner_ui(&mut self, ctx: &egui::Context) {
+        if !self.tuner_open {
+            return;
+        }
+        self.meters.drain_tuner(&mut self.tuner_buf);
+        if let Some(tu) = self.tuner.as_mut() {
+            self.tuner_reading = tu.feed(&self.tuner_buf);
+        }
+        let t = self.theme;
+        let port = self.audio.guitar_port().map(starfire_audio::pretty);
+        let v = tuner::View { t: &t, reading: self.tuner_reading, input: port.as_deref(), strings: &starfire_model::tab::STANDARD_TUNING };
+        if tuner::show(ctx, self.tuner_at, &v) {
+            self.tuner_show(false);
+        }
+        ctx.request_repaint_after(Duration::from_millis(30));
+    }
+
+    /// The track whose tab shows over the song area, if any.
+    fn tab_track(&self) -> Option<u32> {
+        let id = self.tab.open?;
+        self.snap.song.as_deref()?.track(id).filter(|t| tab_track(t)).map(|t| t.id)
+    }
+
+    /// Opens (or, with None, closes) the Tab view; the drum editor gives way to it.
+    fn tab_show(&mut self, track: Option<u32>) {
+        if track.is_some() {
+            self.roll.show(None);
+        }
+        self.tab.show(track);
+    }
+
+    fn tab_draw(&mut self, ui: Option<(&mut egui::Ui, Rect)>, ctx: &egui::Context, track: u32) {
+        let Some(song) = self.snap.song.clone() else { return };
+        let Some(tr) = song.track(track) else { return };
+        let t = self.theme;
+        let v = tab::View { t: &t, song: &song, track: tr, color: lanes::track_color(&t, tr), play_s: self.play_s(), playing: self.transport.playing(), loop_bars: self.snap.loop_bars };
+        let acts = match ui {
+            Some((ui, rect)) => tab::draw(ui, rect, &v, &mut self.tab),
+            None => tab::keys(ctx, &mut self.tab),
+        };
+        for a in acts {
+            match a {
+                tab::Action::Locate(bar) => self.quick(Command::Locate { bar: bar.into() }),
+                tab::Action::Close => self.tab.show(None),
+            }
+        }
+    }
+
+    fn roll_track(&self) -> Option<u32> {
+        let id = self.roll.open?;
+        self.snap.song.as_deref()?.track(id).filter(|t| t.is_midi()).map(|t| t.id)
+    }
+
+    fn roll_actions(&mut self, track: u32, acts: Vec<roll::Action>) {
+        for a in acts {
+            match a {
+                roll::Action::Run(cmd) => {
+                    self.quick(cmd);
+                    self.drums.scanned = None;
+                }
+                roll::Action::Hit(key, vel) => {
+                    if let Ok(e) = self.engine.try_lock() {
+                        e.hit(track, key, vel);
+                    }
+                }
+                roll::Action::Locate(bar) => self.quick(Command::Locate { bar: bar.into() }),
+                roll::Action::Close => self.roll.show(None),
+            }
+        }
+    }
+
+    /// The drum editor's view of `track`, with the kit it plays.
+    fn roll_draw(&mut self, ui: Option<(&mut egui::Ui, Rect)>, ctx: &egui::Context, track: u32) {
+        let Some(song) = self.snap.song.clone() else { return };
+        let Some(tr) = song.track(track) else { return };
+        if self.drums.kits.is_empty() && self.drums.scanned.is_none() {
+            self.drums.kits = starfire_plugins::find_kits(&starfire_plugins::kits_dir());
+        }
+        let kit = tr.midi.as_ref().and_then(|m| {
+            let starfire_model::Instrument::DrumGizmo { kit } = &m.instrument;
+            self.drums.kits.iter().find(|k| &k.file == kit).cloned()
+        });
+        let t = self.theme;
+        let album = self.snap.tone.album.clone();
+        let v = roll::View { t: &t, song: &song, track: tr, kit: kit.as_ref(), color: lanes::track_color(&t, tr), play_s: self.play_s(), playing: self.transport.playing(), loop_bars: self.snap.loop_bars, album: &album };
+        let acts = match ui {
+            Some((ui, rect)) => roll::draw(ui, rect, &v, &mut self.roll),
+            None => roll::keys(ctx, &v, &mut self.roll),
+        };
+        self.roll_actions(track, acts);
+    }
+
+    /// The Kit view's COMPARE keys: hold B for Before, D for the difference alone.
+    fn kit_keys(&mut self, ctx: &egui::Context) {
+        use starfire_engine::focus::Listen;
+        if !self.kit_view_shows() {
+            return;
+        }
+        let (b, d) = ctx.input(|i| (i.modifiers.is_none() && i.key_down(Key::B), i.modifiers.is_none() && i.key_down(Key::D)));
+        let held = self.drums.kit_ui.key_hold;
+        if let Some(now) = self.kit_cmp.focus.as_ref().map(|f| f.listen) {
+            let want = if b { Some(Listen::Before) } else if d { Some(Listen::Difference) } else { None };
+            match (want, held) {
+                (Some(w), _) => {
+                    if held.is_none() {
+                        self.drums.kit_ui.key_hold = Some(now);
+                    }
+                    if now != w {
+                        self.quick(Command::KitListen { to: Some(w.name().to_string()), matched: None });
+                    }
+                }
+                (None, Some(back)) => {
+                    self.drums.kit_ui.key_hold = None;
+                    self.quick(Command::KitListen { to: Some(back.name().to_string()), matched: None });
+                }
+                _ => {}
+            }
+        } else {
+            self.drums.kit_ui.key_hold = None;
+            let live = b && self.transport.playing() && self.kit_cmp.has_before;
+            if live != self.drums.kit_ui.key_before {
+                self.drums.kit_ui.key_before = live;
+                self.quick(Command::CompareKit { on: live, without: None, before: true });
+            }
+        }
+    }
+
     fn hotkeys(&mut self, ctx: &egui::Context) {
         if ctx.egui_wants_keyboard_input() {
             return;
+        }
+        if let Some(id) = self.roll_track() {
+            // The editor's keys come first and are taken, so the lanes' don't also fire.
+            self.roll_draw(None, ctx, id);
+        } else if self.tab_track().is_some() {
+            // Drawn with its keys in the song area; T closes it again.
+            if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(Key::T)) {
+                self.tab.show(None);
+            }
+        } else {
+            // T: the picked guitar track's tab.
+            if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(Key::T))
+                && let Some(id) = self.selected_track.filter(|id| self.snap.song.as_deref().and_then(|s| s.track(*id)).is_some_and(tab_track))
+            {
+                self.tab_show(Some(id));
+            }
+            self.kit_keys(ctx);
+            // E: edit the picked drum track's notes.
+            if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(Key::E))
+                && let Some(id) = self.selected_track.filter(|id| self.snap.song.as_deref().and_then(|s| s.track(*id)).is_some_and(|t| t.is_midi()))
+            {
+                self.tab.show(None);
+                self.roll.show(Some(id));
+            }
+        }
+        // Ctrl+O: the Songs panel. Ctrl+PgUp / PgDn: the song before / after on the album.
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::O)) {
+            self.songs_show(!self.songs.open);
+        }
+        let (up, down) = ctx.input_mut(|i| (i.consume_key(egui::Modifiers::COMMAND, Key::PageUp), i.consume_key(egui::Modifiers::COMMAND, Key::PageDown)));
+        if up || down {
+            self.step_song(down);
+        }
+        // U: the tuner, from anywhere.
+        if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(Key::U)) {
+            self.tuner_show(!self.tuner_open);
         }
         // "/" or Ctrl+K: talk to the assistant.
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Slash) || i.consume_key(egui::Modifiers::COMMAND, Key::K)) {
@@ -1434,9 +2126,10 @@ impl App {
             const KEYS: [Key; 10] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9, Key::Num0];
             let picked = ctx.input(|i| KEYS.iter().position(|k| i.modifiers.is_none() && i.key_pressed(*k)));
             if let Some(n) = picked {
-                self.tone_ui.sel = tone::BLOCKS[n];
+                self.tone_ui.pick(tone::BLOCKS[n]);
             }
-            let (b, m) = ctx.input(|i| (i.modifiers.is_none() && i.key_pressed(Key::B), i.modifiers.is_none() && i.key_pressed(Key::M)));
+            let kit = self.kit_view_shows();
+            let (b, m) = ctx.input(|i| (!kit && i.modifiers.is_none() && i.key_pressed(Key::B), i.modifiers.is_none() && i.key_pressed(Key::M)));
             if b && let Some(path) = self.tone_ui.sel.on_path() {
                 let on = self.tone_ui.sel.is_on(&self.snap.tone.tone);
                 self.quick(Command::SetTone { path: path.into(), value: serde_json::json!(!on) });
@@ -1475,7 +2168,7 @@ impl App {
                 self.quick(Command::SetMonitor { on: Some(!self.snap.tone.rig.monitor), db: None });
             }
             if let Some(n) = picked
-                && let Some(tr) = self.snap.armed.and_then(|id| self.snap.song.as_ref().and_then(|s| s.track(id)).cloned())
+                && let Some(tr) = self.snap.song.as_ref().and_then(|s| record::takes_track(s, self.snap.recording, self.selected_track, self.snap.armed).cloned())
                 && let Some(k) = record::listed_takes(&tr).get(n)
             {
                 self.quick(Command::PickTake { track: tr.name.clone(), take: k.number });
@@ -1500,7 +2193,9 @@ impl App {
             self.clip_op(ClipOp::ToggleMute);
         }
         if esc {
-            if self.selection.is_some() {
+            if self.kit_cmp.focus.is_some() && self.kit_view_shows() {
+                self.quick(Command::KitFocus { track: None, part: None, mic: None, on: false, solo: None });
+            } else if self.selection.is_some() {
                 self.selection = None;
             } else {
                 self.selected_track = None;
@@ -1588,7 +2283,7 @@ impl App {
         if self.snap.song.is_none() {
             return;
         }
-        self.quick(if self.transport.playing() {
+        self.quick(if self.transport.playing() || self.loading.play_waiting {
             Command::Stop
         } else {
             Command::Play
@@ -1617,95 +2312,143 @@ impl App {
 
     fn title_bar(&mut self, ui: &mut egui::Ui, rect: Rect) {
         let t = self.theme;
-        ui.painter().line_segment(
-            [rect.left_bottom(), rect.right_bottom()],
-            Stroke::new(1.0, t.line),
-        );
+        ui.painter().rect_filled(rect, CornerRadius::ZERO, t.tb);
+        ui.painter().line_segment([rect.left_bottom() - Vec2::new(0.0, 0.5), rect.right_bottom() - Vec2::new(0.0, 0.5)], Stroke::new(1.0, t.line));
         // Keeps the glitch count current while nothing else repaints.
         ui.ctx().request_repaint_after(Duration::from_secs(1));
-        // Every item sits in one 48 px row centred in the bar, so nothing can drift up or down:
-        // the tallest item (the mode switch, 40 + 2×4 px) fills the row exactly.
-        let row =
-            Rect::from_center_size(rect.center(), Vec2::new(rect.width() - 48.0, HEADER_ROW_H));
+        // Every item sits in one 48 px row centred in the bar (the transport well fills it).
+        let row = Rect::from_center_size(rect.center(), Vec2::new(rect.width() - 20.0, HEADER_ROW_H));
         ui.scope_builder(egui::UiBuilder::new().max_rect(row).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
-            ui.spacing_mut().item_spacing.x = 18.0;
-            ui.label(RichText::new("STAR/FIRE").font(fonts::heading(18.0)).color(t.bright).extra_letter_spacing(5.8));
-            let sel = MODES.iter().position(|(_, m)| *m == self.mode).unwrap_or(0);
-            if let Some(i) = widgets::segmented(ui, &t, &MODES.map(|m| m.0), sel, 40.0, false) {
-                self.mode = MODES[i].1;
-            }
-            // Transport (an M1 addition to the title bar, see BASELINE.md).
-            ui.spacing_mut().item_spacing.x = 8.0;
-            let playing = self.transport.playing();
-            if widgets::icon_button(ui, &t, Vec2::splat(40.0), t.raised, t.text, widgets::Glyph::ToStart, "To the beginning (Home)").clicked() {
-                self.quick(Command::Locate { bar: 0.0.into() });
-            }
-            if widgets::icon_button(ui, &t, Vec2::splat(40.0), t.raised, t.text, widgets::Glyph::Back, "Previous section (←)\nThe start of this section, or the one before if you're already there").clicked() {
-                self.jump_section(false);
-            }
-            let (fill, fg, g, tip) = if playing { (t.accent, t.bg, widgets::Glyph::Stop, "Stop (Space)") } else { (t.accent, t.bg, widgets::Glyph::Play, "Play (Space)") };
-            if widgets::icon_button(ui, &t, Vec2::new(56.0, 40.0), fill, fg, g, tip).clicked() {
-                self.toggle_play();
-            }
-            let recording = self.snap.recording.is_some();
-            // Recording: solid, pulsing once a second; armed: a red dot; otherwise dim.
-            let (fill, fg) = if recording {
-                let now = ui.input(|i| i.time);
-                let on = (now * 2.0).floor() as i64 % 2 == 0;
-                ui.ctx().request_repaint_after(Duration::from_millis(100));
-                (if on { t.rec } else { theme::mix(t.rec, t.bg, 0.35) }, t.bg)
-            } else if self.snap.armed.is_some() {
-                (t.raised, t.rec)
-            } else {
-                (t.raised, t.dim)
-            };
-            let tip = if recording { "Stop recording (R in Record mode)" } else if self.snap.armed.is_some() { "Record onto the armed track (R in Record mode)" } else { "Record: arm a track first (R on its header, or + Track in Record mode)" };
-            if widgets::icon_button(ui, &t, Vec2::new(56.0, 40.0), fill, fg, widgets::Glyph::Record, tip).clicked() {
-                self.record();
-            }
-            if widgets::icon_button(ui, &t, Vec2::splat(40.0), t.raised, t.text, widgets::Glyph::Forward, "Next section (→)").clicked() {
-                self.jump_section(true);
-            }
+            ui.spacing_mut().item_spacing.x = 6.0;
+            // Transport: small locate buttons around a large Play and Record.
+            let small = Vec2::splat(30.0);
+            let large = Vec2::new(46.0, 38.0);
+            widgets::group(ui, &t, Vec2::new(6.0, 5.0), 4.0, |ui| {
+                if widgets::icon_button(ui, &t, small, t.raised, t.text, widgets::Glyph::ToStart, "To the beginning (Home)").clicked() {
+                    self.quick(Command::Locate { bar: 0.0.into() });
+                }
+                if widgets::icon_button(ui, &t, small, t.raised, t.text, widgets::Glyph::Back, "Previous section (←)\nThe start of this section, or the one before if you're already there").clicked() {
+                    self.jump_section(false);
+                }
+                let playing = self.transport.playing();
+                let waiting = self.loading.play_waiting;
+                // Playing: held in with a green glyph. Waiting for the drums: the same, pulsing.
+                let (fill, tip) = if playing {
+                    (t.ok, "Stop (Space)")
+                } else if waiting {
+                    let now = ui.input(|i| i.time);
+                    let k = 0.5 + 0.5 * (now * 4.0).sin() as f32;
+                    (theme::mix(t.ok, t.b2, 0.25 + 0.5 * k), "Waiting for the drums to load: plays by itself once they are in.\nClick (or Space) to cancel.")
+                } else {
+                    (t.raised, "Play (Space)")
+                };
+                if widgets::icon_button(ui, &t, large, fill, t.text, widgets::Glyph::Play, tip).clicked() {
+                    self.toggle_play();
+                }
+                let recording = self.snap.recording.is_some();
+                // Recording: held in and red, pulsing once a second; armed: a bright red dot;
+                // otherwise a dull one.
+                let (fill, fg) = if recording {
+                    let now = ui.input(|i| i.time);
+                    let on = (now * 2.0).floor() as i64 % 2 == 0;
+                    ui.ctx().request_repaint_after(Duration::from_millis(100));
+                    (if on { t.rec } else { theme::mix(t.rec, t.inp, 0.45) }, t.rec)
+                } else if self.snap.armed.is_some() {
+                    (t.raised, t.rec)
+                } else {
+                    (t.raised, theme::rgb(0xc4776f))
+                };
+                let tip = if recording { "Stop recording (R in Record mode)" } else if self.snap.armed.is_some() { "Record onto the armed track (R in Record mode)" } else { "Record: arm a track first (R on its header, or + Track in Record mode)" };
+                if widgets::icon_button(ui, &t, large, fill, fg, widgets::Glyph::Record, tip).clicked() {
+                    self.record();
+                }
+                if widgets::icon_button(ui, &t, small, t.raised, t.text, widgets::Glyph::Forward, "Next section (→)").clicked() {
+                    self.jump_section(true);
+                }
+            });
             if let Some(s) = &self.snap.song {
+                // Bar.beat with the time beside it, and the tempo: readouts with the CRT background.
                 let p = self.play_s();
                 let (bar, beat) = s.bar_beat(p);
-                ui.add_space(6.0);
-                widgets::centered_text(ui, &format!("{}.{}", bar.max(0), beat), fonts::mono(24.0), t.bright, 64.0);
-                widgets::centered_text(ui, &format!("{}:{:04.1}", (p / 60.0) as u32, p % 60.0), fonts::mono_medium(14.0), t.dim, 60.0);
+                let pt = ui.painter().clone();
+                let big = pt.layout_no_wrap(format!("{}.{}", bar.max(0), beat), fonts::mono(32.0), t.lt);
+                let big_w = big.size().x.max(pt.layout_no_wrap("000.0".into(), fonts::mono(32.0), t.lt).size().x);
+                let cap = fl::caps(&pt, "Bar.Beat", 10.0, t.dim);
+                let time = pt.layout_no_wrap(format!("{}:{:04.1}", (p / 60.0) as u32, p % 60.0), fonts::mono(13.0), t.lt);
+                let side_w = cap.size().x.max(pt.layout_no_wrap("00:00.0".into(), fonts::mono(13.0), t.lt).size().x);
+                let (r, _) = widgets::lcd(ui, &t, Vec2::new(10.0 + big_w + 10.0 + side_w + 10.0, 42.0), true);
+                pt.galley(Pos2::new(r.left() + 10.0, r.center().y - big.size().y / 2.0), big, t.lt);
+                let x = r.left() + 10.0 + big_w + 10.0;
+                let y = r.center().y - (cap.size().y + 2.0 + time.size().y) / 2.0;
+                pt.galley(Pos2::new(x, y), cap.clone(), t.dim);
+                pt.galley(Pos2::new(x, y + cap.size().y + 2.0), time, t.lt);
+                let bpm = if (s.bpm * 100.0).fract().abs() < 1e-6 { format!("{:.2}", s.bpm) } else { format!("{:.3}", s.bpm) };
+                widgets::readout_with(ui, &t, &format!("Tempo · {}/4", s.beats_per_bar), &bpm, t.lt, None, true, "The song's tempo in beats a minute, and its time signature");
                 let on = s.click.enabled;
-                ui.add_space(6.0);
-                let b = if on { widgets::pill_accent(ui, &t, "Click on") } else { widgets::pill(ui, &t, "Click off") };
-                if b.on_hover_text("Metronome on/off (C)").clicked() {
+                let rep = self.transport.repeat();
+                let (mut click, mut repeat, mut tuner) = (false, false, false);
+                widgets::group(ui, &t, Vec2::new(6.0, 5.0), 4.0, |ui| {
+                    click = widgets::caption_button(ui, &t, widgets::Icon::Click, "CLICK", on, if on { "Metronome is on (C)" } else { "Metronome is off (C)" }).clicked();
+                    repeat = widgets::caption_button(ui, &t, widgets::Icon::Repeat, "REPEAT", rep, "At the end of the song: on, play it again from the beginning; off, go back to the beginning and stop").clicked();
+                    let b = widgets::caption_button(ui, &t, widgets::Icon::Tuner, "TUNER", self.tuner_open, "Tune the guitar (U)");
+                    self.tuner_at = b.rect.center_bottom() + Vec2::new(0.0, 12.0);
+                    tuner = b.clicked();
+                });
+                if click {
                     self.quick(Command::SetClick { on: !on });
                 }
+                if repeat {
+                    self.set_repeat(!rep);
+                }
+                if tuner {
+                    self.tuner_show(!self.tuner_open);
+                }
+            } else {
+                let b = widgets::group(ui, &t, Vec2::new(6.0, 5.0), 4.0, |ui| widgets::caption_button(ui, &t, widgets::Icon::Tuner, "TUNER", self.tuner_open, "Tune the guitar (U)"));
+                self.tuner_at = b.rect.center_bottom() + Vec2::new(0.0, 12.0);
+                if b.clicked() {
+                    self.tuner_show(!self.tuner_open);
+                }
             }
-            // Latency and glitch readouts.
-            ui.add_space(14.0);
+            // What is still loading: drum kits (Play waits for them) and a drum part rendering ahead.
+            let ld = self.loading;
+            if ld.kits > 0 || ld.rendering.is_some() {
+                ui.ctx().request_repaint_after(Duration::from_millis(100));
+                ui.add(egui::Spinner::new().size(16.0).color(if ld.kits > 0 { t.accent } else { t.dim }));
+                if ld.kits > 0 {
+                    let tip = "Loading the drum kit's samples (a big kit takes a minute the first time).\nPress Play now and it starts by itself once they are in.";
+                    widgets::readout(ui, &t, "Drums", "loading", t.accent, tip);
+                } else if let Some(p) = ld.rendering {
+                    let tip = "Rendering the drum part ahead, so it plays as audio and nothing strains.\nThe live kit plays it meanwhile: you can play now.";
+                    widgets::readout(ui, &t, "Drums", &format!("ready {:.0}%", p * 100.0), t.lt, tip);
+                }
+            }
+            // Latency and glitches.
             let st = self.audio.status();
             if st.running {
                 use starfire_audio::Latency;
                 let l = Latency::for_buffer(st.buffer);
                 let rt = Latency::ms(l.round_trip_frames, st.sample_rate);
                 let tip = format!(
-                    "Round trip, output jack to input jack: {rt:.1} ms ({} frames), {}.\nThis is what you feel when playing through STAR/FIRE, and what recordings are shifted back by.\nBuffer: {} frames ({:.2} ms). Change it in the Theme menu.",
+                    "Round trip, output jack to input jack: {rt:.1} ms ({} frames), {}.\nThis is what you feel when playing through STAR/FIRE, and what recordings are shifted back by.\nBuffer: {} frames ({:.2} ms). Change it in the Settings menu.",
                     l.round_trip_frames,
                     if l.measured { "measured with a loopback cable" } else { "estimated (measured only at 64 and 128 frames)" },
                     st.buffer,
                     Latency::ms(st.buffer, st.sample_rate),
                 );
                 let value = format!("{}{rt:.1} ms", if l.measured { "" } else { "≈" });
-                widgets::readout(ui, &t, "LATENCY", &value, t.bright, &tip);
+                // Glitches follow the latency, in the same readout.
                 let g = st.xruns;
                 let gcol = if g == 0 { t.ok } else { t.rec };
                 let tip = format!(
-                    "Audio cycles that missed their deadline (xruns) since STAR/FIRE started or this was last reset. Each one is a click or a short gap.\n{} cycles at {} frames · slowest {} µs\nClick to reset.",
+                    "{tip}\n\nThe second number: {g} glitches, audio cycles that missed their deadline (xruns) since STAR/FIRE started or this was last reset. Each one is a click or a short gap.\n{} cycles at {} frames · slowest {} µs\nClick to reset the glitches.",
                     st.callbacks, st.buffer, st.max_callback_us
                 );
-                if widgets::readout(ui, &t, "GLITCHES", &g.to_string(), gcol, &tip).clicked() {
+                if widgets::readout_with(ui, &t, "Latency · xruns", &value, t.lt, Some((&g.to_string(), gcol)), true, &tip).clicked() {
                     self.audio.reset_counters();
                 }
             } else {
-                widgets::readout(ui, &t, "AUDIO", "off", t.rec, &st.error.unwrap_or_else(|| "Audio did not start".into()));
+                widgets::readout(ui, &t, "Audio", "off", t.rec, &st.error.unwrap_or_else(|| "Audio did not start".into()));
             }
             // App volume: what you hear only, never the mix or a bounce.
             let off = starfire_engine::render::VOLUME_OFF_DB;
@@ -1713,7 +2456,7 @@ impl App {
             let tip = "STAR/FIRE's output volume. It sets what you hear and nothing else: the song's mix, \
                        its meter and bounces are not affected.\nDrag or click to set · scroll for 1 dB steps · \
                        double-click for 0 dB.\nThe thin line under it is the level you are hearing.";
-            let (_, edit) = widgets::volume_fader(ui, &t, "VOLUME", db, off, self.meter_peak * self.transport.volume_gain(), tip);
+            let (_, edit) = widgets::volume_fader(ui, &t, "Volume", db, off, self.meter_peak * self.transport.volume_gain(), tip);
             if let Some(e) = edit {
                 self.transport.set_volume_db(e.db);
                 if e.done {
@@ -1722,59 +2465,96 @@ impl App {
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 14.0;
-                let label = format!("Theme · {}", self.choice.label());
-                let resp = widgets::pill(ui, &t, &label);
-                let mut pick: Option<Choice> = None;
-                egui::Popup::from_toggle_button_response(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).width(240.0).show(|ui| {
-                    if ui.selectable_label(self.choice == Choice::System, format!("System ({})", theme::omarchy_name().unwrap_or_else(|| "none".into()))).clicked() {
-                        pick = Some(Choice::System);
-                    }
-                    for n in theme::NAMES {
-                        if ui.selectable_label(self.choice == Choice::Named(n.into()), n).clicked() {
-                            pick = Some(Choice::Named(n.into()));
-                        }
-                    }
-                    ui.separator();
-                    let cur = self.audio.status().buffer;
-                    ui.label(RichText::new(format!("Audio buffer · {cur} frames ({:.1} ms)", cur as f64 / 48.0)).color(t.dim));
-                    ui.horizontal_wrapped(|ui| {
-                        for b in BUFFER_CHOICES {
-                            if ui.selectable_label(cur == b, b.to_string()).clicked() {
-                                self.audio.set_buffer(b);
-                                self.audio.reset_counters();
-                                self.saved.buffer = Some(b);
-                                self.saved.store();
-                            }
-                        }
-                    });
-                    ui.separator();
-                    ui.label(RichText::new(format!("UI scale {:.0}%", self.scale * 100.0)).color(t.dim));
-                    ui.horizontal(|ui| {
-                        for s in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
-                            if ui.selectable_label((self.scale - s).abs() < 0.01, format!("{:.0}%", s * 100.0)).clicked() {
-                                self.scale = s;
-                                self.saved.scale = Some(s);
-                                self.saved.store();
-                                ui.ctx().set_zoom_factor(s);
-                            }
-                        }
-                    });
+                ui.spacing_mut().item_spacing.x = 6.0;
+                widgets::group(ui, &t, Vec2::splat(4.0), 3.0, |ui| {
+                    self.settings_pill(ui, &t);
+                    self.devices_pill(ui, &t);
                 });
-                if let Some(c) = pick {
-                    self.set_theme(ui.ctx(), c);
+                // The album and the song, in a readout that opens the Songs panel, between
+                // buttons for the song before and after on the album. Dropped when the
+                // window is too narrow for it.
+                let folder = self.song_folder();
+                let place = folder.as_deref().and_then(|f| self.albums.place(f));
+                let (album, name) = match &self.snap.song {
+                    Some(s) => (place.map(|(a, _)| self.albums.albums[a].name.clone()).unwrap_or_else(|| s.album.clone()), s.name.clone()),
+                    None => ("Songs".to_string(), "Choose a song".to_string()),
+                };
+                let count = place.map(|(a, _)| self.albums.albums[a].songs.len()).unwrap_or(0);
+                let pt = ui.painter().clone();
+                let cap_text = match place {
+                    Some((_, i)) => format!("{album} · {} of {count}", i + 1),
+                    None => album,
+                };
+                let cap = fl::caps(&pt, &cap_text, 10.0, t.dim);
+                let name = pt.layout_no_wrap(format!("{name} ▾"), fonts::heading(14.0), t.lt);
+                let w = cap.size().x.max(name.size().x) + 20.0;
+                let small = Vec2::splat(30.0);
+                if ui.available_width() > w + 2.0 * small.x + 18.0 {
+                    let (mut next, mut prev) = (false, false);
+                    ui.add_enabled_ui(place.is_some_and(|(_, i)| i + 1 < count), |ui| {
+                        next = widgets::icon_button(ui, &t, small, t.raised, t.text, widgets::Glyph::Forward, "Next song on the album (Ctrl+PgDn)").clicked();
+                    });
+                    let (r, _) = widgets::lcd(ui, &t, Vec2::new(w, 42.0), false);
+                    let resp = ui.interact(r, ui.scope_id().with("songs_readout"), egui::Sense::click()).on_hover_text("The album and the song. Click for every song and album, and to add a song from its stems (Ctrl+O)");
+                    let y = r.center().y - (cap.size().y + 2.0 + name.size().y) / 2.0;
+                    pt.galley(Pos2::new(r.left() + 10.0, y), cap.clone(), t.dim);
+                    pt.galley(Pos2::new(r.left() + 10.0, y + cap.size().y + 2.0), name, if resp.hovered() || self.songs.open { t.bright } else { t.lt });
+                    ui.add_enabled_ui(place.is_some_and(|(_, i)| i > 0), |ui| {
+                        prev = widgets::icon_button(ui, &t, small, t.raised, t.text, widgets::Glyph::Back, "Previous song on the album (Ctrl+PgUp)").clicked();
+                    });
+                    self.songs.button = r;
+                    self.songs.at = Pos2::new(rect.right() - 10.0, rect.bottom() + 6.0);
+                    if resp.clicked() {
+                        self.songs_show(!self.songs.open);
+                    }
+                    if next || prev {
+                        self.step_song(next);
+                    }
                 }
-                // Drop the less important labels first when the window is narrow.
-                if let Some(s) = &self.snap.song {
-                    let room = ui.available_width();
-                    if room > 330.0 {
-                        widgets::centered_text(ui, &format!("{:.2} BPM · {}/4", s.bpm, s.beats_per_bar), fonts::mono_medium(14.0), t.dim, 0.0);
+            });
+        });
+    }
+
+    /// The Settings button and its menu: the audio buffers and the UI scale.
+    fn settings_pill(&mut self, ui: &mut egui::Ui, t: &Theme) {
+        let resp = widgets::pill(ui, t, "Settings ▾").on_hover_text("Audio buffers and the size of the interface");
+        egui::Popup::from_toggle_button_response(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).width(260.0).show(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(4.0, 6.0);
+            let cur = self.audio.status().buffer;
+            ui.label(RichText::new(format!("Audio buffer now · {cur} frames ({:.1} ms)", cur as f64 / 48.0)).color(t.dim));
+            // Low latency only where you play in; playback gets headroom.
+            let (rec, play) = (self.rec_frames(), self.play_frames());
+            for (label, tip, now, playback) in [
+                ("Record & Selected Track", "Used in the Record and Selected Track tabs, while you play in: lower is less delay, but less headroom.", rec, false),
+                ("Playback", "Used everywhere else: higher gives the drums, stems and tone room, so nothing glitches.", play, true),
+            ] {
+                ui.label(RichText::new(label).color(t.text)).on_hover_text(tip);
+                ui.horizontal_wrapped(|ui| {
+                    for b in BUFFER_CHOICES {
+                        if widgets::menu_item(ui, t, now == b, b.to_string()).on_hover_text(format!("{b} frames ({:.1} ms)", b as f64 / 48.0)).clicked() {
+                            if playback {
+                                self.saved.play_buffer = Some(b);
+                            } else {
+                                self.saved.buffer = Some(b);
+                            }
+                            self.saved.store();
+                            self.buffer_asked = None;
+                        }
                     }
-                    if room > 150.0 {
-                        widgets::centered_text(ui, &s.name, fonts::heading_medium(16.0), t.bright, 0.0);
-                    }
-                    if room > 470.0 {
-                        widgets::centered_text(ui, &format!("{} ›", s.album), fonts::ui(14.0), t.dim, 0.0);
+                });
+            }
+            if self.transport.playing() && cur != self.wanted_frames() {
+                ui.label(RichText::new("Changes when playback stops.").color(t.dim));
+            }
+            ui.separator();
+            ui.label(RichText::new(format!("UI scale {:.0}%", self.scale * 100.0)).color(t.dim));
+            ui.horizontal(|ui| {
+                for s in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+                    if widgets::menu_item(ui, t, (self.scale - s).abs() < 0.01, format!("{:.0}%", s * 100.0)).clicked() {
+                        self.scale = s;
+                        self.saved.scale = Some(s);
+                        self.saved.store();
+                        ui.ctx().set_zoom_factor(s);
                     }
                 }
             });
@@ -1783,9 +2563,9 @@ impl App {
 
     fn status_bar(&mut self, ui: &mut egui::Ui, rect: Rect) {
         let t = self.theme;
-        ui.painter().rect_filled(rect, CornerRadius::ZERO, t.panel);
+        ui.painter().rect_filled(rect, CornerRadius::ZERO, t.tb);
         ui.painter().line_segment(
-            [rect.left_top(), rect.right_top()],
+            [rect.left_top() + Vec2::new(0.0, 0.5), rect.right_top() + Vec2::new(0.0, 0.5)],
             Stroke::new(1.0, t.line),
         );
         let st = self.audio.status();
@@ -1865,49 +2645,11 @@ impl App {
         }
         let left = format!("{rec}{audio}   ·   {master}   ·   Snap: {}   ·   {click} {rate_warn}{update}", self.saved.snap.label());
         let p = ui.painter();
-        let g = p.layout_no_wrap(
-            left,
-            fonts::ui(12.0),
-            if st.running { t.dim } else { t.rec },
-        );
-        let w = g.size().x;
-        p.galley(
-            Pos2::new(rect.left() + 24.0, rect.center().y - g.size().y / 2.0),
-            g,
-            t.dim,
-        );
-        // Output peak meter and the safety limiter's count.
-        let mx = rect.left() + 24.0 + w + 18.0;
-        let meter =
-            Rect::from_min_size(Pos2::new(mx, rect.center().y - 4.0), Vec2::new(120.0, 8.0));
-        p.rect_filled(meter, CornerRadius::same(4), t.raised);
-        let pk = self.meter_peak.clamp(0.0, 1.0);
-        let db = if pk > 0.0 { 20.0 * pk.log10() } else { -60.0 };
-        let fill_w = ((db + 60.0) / 60.0).clamp(0.0, 1.0) * meter.width();
-        p.rect_filled(
-            Rect::from_min_size(meter.min, Vec2::new(fill_w, meter.height())),
-            CornerRadius::same(4),
-            if db > -1.0 {
-                t.rec
-            } else if db > -6.0 {
-                t.accent
-            } else {
-                t.ok
-            },
-        );
         let overs = self.transport.overs();
-        if overs > 0 {
-            p.text(
-                Pos2::new(meter.right() + 12.0, rect.center().y),
-                egui::Align2::LEFT_CENTER,
-                format!("limiter caught {overs} frames"),
-                fonts::semi(12.0),
-                t.rec,
-            );
-        }
         let right = match (&self.error, &self.info) {
             (Some((e, at)), _) if at.elapsed() < Duration::from_secs(12) => (e.clone(), t.rec),
             (_, Some((m, at))) if at.elapsed() < Duration::from_secs(8) => (m.clone(), t.ok),
+            _ if overs > 0 => (format!("limiter caught {overs} frames"), t.rec),
             _ => (
                 format!(
                     "Assistant: {}",
@@ -1919,13 +2661,20 @@ impl App {
                 t.dim,
             ),
         };
-        p.text(
-            Pos2::new(rect.right() - 24.0, rect.center().y),
-            egui::Align2::RIGHT_CENTER,
-            right.0,
-            fonts::ui(12.0),
-            right.1,
-        );
+        // Right to left: the message, the output meter, and the status readout taking the rest.
+        let rg = p.layout_no_wrap(right.0, fonts::ui(12.0), right.1);
+        let rw = rg.size().x.min(rect.width() * 0.4);
+        let rx = rect.right() - 10.0 - rw;
+        p.with_clip_rect(Rect::from_min_max(Pos2::new(rx, rect.top()), rect.max)).galley(Pos2::new(rx, rect.center().y - rg.size().y / 2.0), rg, right.1);
+        // Output peak meter: 20 segments over 60 dB, the top three red.
+        let meter = Rect::from_min_size(Pos2::new(rx - 10.0 - 139.0, rect.center().y - 4.0), Vec2::new(139.0, 8.0));
+        let pk = self.meter_peak.clamp(0.0, 1.0);
+        let db = if pk > 0.0 { 20.0 * pk.log10() } else { -60.0 };
+        fl::meter(p, &t, meter, 20, ((db + 60.0) / 60.0).clamp(0.0, 1.0), 3);
+        let strip = Rect::from_min_max(Pos2::new(rect.left() + 10.0, rect.center().y - 10.0), Pos2::new(meter.left() - 10.0, rect.center().y + 10.0));
+        fl::lcd_at(p, &t, strip, false);
+        let g = p.layout_no_wrap(left, fonts::ui(12.0), if st.running { t.lt } else { t.rec });
+        p.with_clip_rect(strip.shrink2(Vec2::new(8.0, 0.0))).galley(Pos2::new(strip.left() + 8.0, strip.center().y - g.size().y / 2.0), g, t.lt);
     }
 
     /// The + Track popover (Record), at the top right of the song area.
@@ -1940,11 +2689,11 @@ impl App {
         let w = 380.0;
         let pos = Pos2::new(song_rect.right() - w - 16.0, song_rect.top() + song.as_deref().map_or(lanes::HEADER_H, lanes::header_h) + 8.0);
         egui::Area::new(egui::Id::unique("add_track_popover")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
-            egui::Frame::new().fill(t.panel).stroke(Stroke::new(1.5, t.accent)).corner_radius(CornerRadius::same(14)).inner_margin(egui::Margin::same(18)).show(ui, |ui| {
-                ui.set_width(w - 36.0);
-                ui.spacing_mut().item_spacing.y = 10.0;
+            ui.set_width(w);
+            widgets::card(ui, &t, |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
                 widgets::card_title(ui, &t, "New track");
-                if let Some(k) = widgets::segmented(ui, &t, &TRACK_KINDS.map(|k| k.0), form.kind, 34.0, true)
+                if let Some(k) = widgets::segmented(ui, &t, &TRACK_KINDS.map(|k| k.0), form.kind, 22.0, true)
                     && k != form.kind
                 {
                     // Keep a name the user typed; replace one we suggested.
@@ -1967,9 +2716,15 @@ impl App {
                     });
                 };
                 let what = if form.kind == 0 { format!("{name} · the current tone ({tone})") } else { format!("the current tone ({tone})") };
-                row(ui, "Input", &port);
-                row(ui, "Tone", &what);
-                row(ui, "Saves", "your tone + the clean DI");
+                if form.kind == 3 {
+                    row(ui, "Plays", "a DrumGizmo kit (CrocellKit when installed)");
+                    row(ui, "Input", "the pads on screen, any MIDI keyboard or pads");
+                    row(ui, "Saves", "the notes; the kit plays them");
+                } else {
+                    row(ui, "Input", &port);
+                    row(ui, "Tone", &what);
+                    row(ui, "Saves", "your tone + the clean DI");
+                }
                 let ok = !name.is_empty() && !taken;
                 let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                 ui.horizontal(|ui| {
@@ -1994,6 +2749,7 @@ impl App {
 
     fn inspector(&mut self, ui: &mut egui::Ui, rect: Rect) {
         let t = self.theme;
+        ui.painter().rect_filled(rect, egui::CornerRadius::ZERO, t.col);
         let mut actions = Vec::new();
         let mut clip_actions = Vec::new();
         let mut section_cmds = Vec::new();
@@ -2001,29 +2757,47 @@ impl App {
         let mut rec_acts = Vec::new();
         let mut bounce_acts = Vec::new();
         let mut track_acts = Vec::new();
+        let mut drum_acts = Vec::new();
+        let mut drum_player = None;
         // Cards on top, the assistant below. The border drags freely (double-click resets); near a
         // card's bottom edge it clicks onto it, so a card isn't cut by a few pixels.
-        let area = rect.shrink(INSPECTOR_PAD);
+        let area = Rect::from_min_max(rect.min + Vec2::new(INSPECTOR_PAD, 8.0), rect.max - Vec2::splat(INSPECTOR_PAD));
+        // The mode tabs head the column: they change only what's in it.
+        let tabs = Rect::from_min_size(area.min, Vec2::new(area.width(), TABS_H + 8.0));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(tabs), |ui| {
+            let sel = MODES.iter().position(|(_, m)| *m == self.mode).unwrap_or(0);
+            if let Some(i) = widgets::tabs(ui, &t, &MODES.map(|m| m.0), sel, TABS_H) {
+                self.mode = MODES[i].1;
+            }
+        });
+        let area = Rect::from_min_max(Pos2::new(area.left(), tabs.bottom() + TABS_GAP), area.max);
         let layout_id = ui.make_persistent_id("cards_layout");
         // Last frame's cards: content height and each card's bottom, from the content's top.
         let (content_h, bottoms): (f32, Vec<f32>) = ui.data(|d| d.get_temp(layout_id)).unwrap_or((f32::INFINITY, Vec::new()));
         let max_cards = (area.height() - CHAT_H_MIN - CHAT_GAP).max(CARDS_H_MIN);
-        // By default the cards take up to 45%, less when they fit in less; a height the musician
-        // dragged to is kept even when the cards are shorter (the assistant stays that size).
-        let want = match self.saved.cards_h {
-            Some(h) => h,
-            None => (area.height() * 0.45).min(content_h),
-        };
+        // Closed, the assistant is an input bar docked under the cards. Open, it covers the
+        // cards from the bottom up to `cards_h` (by default 35% of the column stays showing; a
+        // height the musician dragged to is kept), snapping to a card's bottom edge nearby.
+        let _ = content_h;
+        let want = self.saved.cards_h.unwrap_or(area.height() * 0.35);
         let mut cards_h = want.min(max_cards).max(CARDS_H_MIN.min(max_cards));
         if cards_h < content_h - 0.5
             && let Some(b) = bottoms.iter().copied().filter(|b| (*b - cards_h).abs() <= SNAP_PX && *b >= CARDS_H_MIN * 0.5 && *b <= max_cards).min_by(|a, b| (a - cards_h).abs().total_cmp(&(b - cards_h).abs()))
         {
             cards_h = b;
         }
-        let cards_rect = Rect::from_min_size(area.min, Vec2::new(area.width(), cards_h));
-        let chat_rect = Rect::from_min_max(Pos2::new(area.left(), cards_rect.bottom() + CHAT_GAP), area.max);
-        let handle = Rect::from_min_max(Pos2::new(area.left(), cards_rect.bottom()), Pos2::new(area.right(), chat_rect.top()));
-        let r = ui.interact(handle, ui.make_persistent_id("chat_divider"), egui::Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::ResizeVertical);
+        let bar = Rect::from_min_max(Pos2::new(area.left(), area.bottom() - chat::BAR_H), area.max);
+        let cards_rect = Rect::from_min_max(area.min, Pos2::new(area.right(), bar.top() - CHAT_GAP));
+        let chat_rect = if self.chat_open { Rect::from_min_max(Pos2::new(area.left(), area.top() + cards_h + CHAT_GAP), area.max) } else { bar };
+        let chat_layer = egui::Area::new(ui.make_persistent_id("chat_overlay")).order(egui::Order::Middle).fixed_pos(chat_rect.min - Vec2::new(0.0, CHAT_GAP)).constrain(false).show(ui.ctx(), |ui| {
+        // The open conversation blocks clicks to the cards under it.
+        ui.allocate_exact_size(chat_rect.size() + Vec2::new(0.0, CHAT_GAP), egui::Sense::click());
+        let handle = Rect::from_min_max(Pos2::new(area.left(), chat_rect.top() - CHAT_GAP), Pos2::new(area.right(), chat_rect.top()));
+        let r = if self.chat_open {
+            ui.interact(handle, ui.make_persistent_id("chat_divider"), egui::Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::ResizeVertical)
+        } else {
+            ui.interact(handle, ui.make_persistent_id("chat_divider"), egui::Sense::hover())
+        };
         let raw_id = ui.make_persistent_id("cards_h_raw");
         if r.drag_started() {
             ui.data_mut(|d| d.insert_temp(raw_id, cards_h));
@@ -2047,17 +2821,19 @@ impl App {
             let y = handle.center().y;
             ui.painter().line_segment([Pos2::new(area.left() + 40.0, y), Pos2::new(area.right() - 40.0, y)], Stroke::new(2.0, t.accent));
         }
-        let suggestions: &[&str] = if self.snap.song.is_none() { &["Import The Fellowship", "What can you do?"] } else { &["Name the sections", "What's in the chorus?", "Loop the solo"] };
+        let suggestions: &[&str] = if self.snap.song.is_none() { &["Import a song", "What can you do?"] } else { &["Name the sections", "What's in the chorus?", "Loop the solo"] };
         let backend = match self.ai.backend {
-            starfire_ai::Backend::Claude => format!("Claude · {}", self.ai.model.as_deref().unwrap_or("default")),
+            starfire_ai::Backend::Claude => format!("Claude · {}", self.ai.model.as_deref().map(starfire_ai::model_name).unwrap_or("default")),
             starfire_ai::Backend::Codex => "Codex (one-shot)".to_string(),
         };
-        let view = chat::View { t: &t, chat: &self.chat, busy: self.chat_busy(), can_undo_last: self.can_undo_last_turn(), suggestions, backend: &backend };
-        let chat_acts = chat::panel(ui, chat_rect, &view, &mut self.chat_input);
+        let queued: Vec<String> = self.chat_queue.iter().cloned().collect();
+        let view = chat::View { t: &t, chat: &self.chat, busy: self.chat_busy(), queued: &queued, can_undo_last: self.can_undo_last_turn(), suggestions, backend: &backend, model: (self.ai.backend == starfire_ai::Backend::Claude).then(|| self.ai.model.as_deref().unwrap_or_default()) };
+        let chat_acts = chat::panel(ui, chat_rect, &view, &mut self.chat_input, self.chat_open);
         for a in chat_acts {
             match a {
                 chat::Action::Send(q) => self.ask(q),
                 chat::Action::Stop => self.stop_chat(),
+                chat::Action::Unqueue(i) => self.unqueue(Some(i)),
                 chat::Action::NewChat => {
                     if !self.chat_busy() {
                         self.chat.archive(self.chat_for.as_deref());
@@ -2065,9 +2841,26 @@ impl App {
                 }
                 chat::Action::UndoLast => self.undo_last_turn(),
                 chat::Action::Copy(text) => copy_to_clipboard(ui.ctx(), text),
+                chat::Action::Open(o) => self.chat_open = o,
+                chat::Action::Model(m) => {
+                    let _ = self.set_ai_model(&m);
+                }
             }
         }
+        });
+        let _ = chat_layer;
         ui.ctx().data_mut(|d| d.remove::<Vec<Rect>>(widgets::card_rects_id()));
+        // The Kit view's COMPARE bar stays put above the scrolling column.
+        let mut cards_rect = cards_rect;
+        let kit_shows = self.kit_view_shows();
+        if kit_shows {
+            let bar = Rect::from_min_max(cards_rect.min, Pos2::new(cards_rect.right() - 12.0, cards_rect.top() + kit::BAR_H));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(bar), |ui| plugin_scope(ui, |ui| self.kit_workbench(ui, true)));
+            cards_rect.min.y += kit::BAR_H + 10.0;
+        } else if self.kit_was_showing && self.kit_cmp.focus.is_some() {
+            self.quick(Command::KitFocus { track: None, part: None, mic: None, on: false, solo: None });
+        }
+        self.kit_was_showing = kit_shows;
         let mut content_top = cards_rect.top();
         let viewport = ui.scope_builder(egui::UiBuilder::new().max_rect(cards_rect), |ui| {
             egui::ScrollArea::vertical().id_salt("inspector_cards").auto_shrink([false, false]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible).show(ui, |ui| {
@@ -2088,26 +2881,88 @@ impl App {
                         song_dir: self.snap.song_dir.as_deref(),
                         bounce_to: o.folder.as_ref().map(|f| format!("to {} · {}", bounce::short_path(f), o.format.label())),
                         bouncing: self.bouncing.running,
+                        tab_open: self.tab.open == Some(tr.id),
                     };
                     track_acts = track::card_ui(ui, &tv, &mut self.track_ui);
-                    ui.add_space(14.0);
+                    ui.add_space(CARD_GAP);
+                    // A drum track's own cards: its kit, its notes, the pads.
+                    if let Some(m) = &tr.midi {
+                        let d = &mut self.drums;
+                        if d.scanned.is_none_or(|at| at.elapsed().as_secs() >= 10) {
+                            d.kits = starfire_plugins::find_kits(&starfire_plugins::kits_dir());
+                            d.profiles = starfire_model::KitProfile::list(&self.snap.tone.album);
+                            d.files = drums::midi_files(self.snap.song_dir.as_deref());
+                            d.scanned = Some(Instant::now());
+                        }
+                        let player = self.engine.try_lock().ok().and_then(|e| e.player(tr.id).cloned()).or_else(|| d.player.clone().filter(|_| d.player_for == Some(tr.id)));
+                        d.player = player.clone();
+                        d.player_for = Some(tr.id);
+                        let starfire_model::Instrument::DrumGizmo { kit: kit_file } = &m.instrument;
+                        let kit = d.kits.iter().find(|k| &k.file == kit_file);
+                        let clock = self.transport.clock();
+                        let sr = self.audio.status().sample_rate.max(1) as f64;
+                        let lit = |key: u8| {
+                            let last = player.as_ref().map_or(0, |p| p.last_hit(key));
+                            if last == 0 || last > clock { 0.0 } else { (1.0 - (clock - last) as f64 / (0.25 * sr)).max(0.0) as f32 }
+                        };
+                        let pads: Vec<drums::Pad> = kit
+                            .map(drums::pads_of)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|(name, key)| {
+                                let l = kit.map_or(0.0, |k| k.map.iter().filter(|(_, n)| *n == name).map(|(k, _)| lit(*k)).fold(0.0, f32::max));
+                                drums::Pad { name, key, lit: l }
+                            })
+                            .collect();
+                        let status = player.as_ref().map(|p| p.status());
+                        if pads.iter().any(|p| p.lit > 0.0) {
+                            ui.ctx().request_repaint();
+                        } else if status == Some(starfire_engine::instrument::Status::Loading) || status.is_none() {
+                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+                        }
+                        let dv = drums::View {
+                            t: &t,
+                            track: tr,
+                            color: lanes::track_color(&t, tr),
+                            kit,
+                            kits: &d.kits,
+                            status,
+                            error: player.as_ref().map(|p| p.error()).unwrap_or_default(),
+                            pads,
+                            window_open: player.as_ref().is_some_and(|p| p.window_open()),
+                            midi_files: &d.files,
+                            midi_ports: self.audio.midi_ports(),
+                            armed: self.snap.armed == Some(tr.id),
+                            recording: self.snap.recording == Some(tr.id),
+                            kit_open: kit_shows,
+                            notes_open: self.roll.open == Some(tr.id),
+                        };
+                        drum_acts = drums::card_ui(ui, &dv, &mut d.ui);
+                        drum_player = player;
+                        ui.add_space(CARD_GAP);
+                    }
+                    // Every kind of track has an EQ.
+                    for cmd in eq::card_ui(ui, &t, tr, lanes::track_color(&t, tr), song.sample_rate, &mut self.eq_ui) {
+                        track_acts.push(track::Action::Run(cmd));
+                    }
+                    ui.add_space(CARD_GAP);
                 } else if let Some(song) = self.snap.song.as_deref()
                     && let Some(g) = self.selected_group.and_then(|id| song.group(id))
                 {
                     let color = song.members(g.id).next().map(|tr| lanes::track_color(&t, tr)).unwrap_or(t.accent);
                     track_acts = track::group_card_ui(ui, &track::GroupView { t: &t, song, group: g, color }, &mut self.group_ui);
-                    ui.add_space(14.0);
+                    ui.add_space(CARD_GAP);
                 }
                 if let (Some(sel), Some(song)) = (self.selection, self.snap.song.as_deref()) {
                     clip_actions = inspector::clip_card(ui, &t, song, sel, self.range_all_tracks);
-                    ui.add_space(14.0);
+                    ui.add_space(CARD_GAP);
                 }
                 if self.mode == Mode::Arrange
                     && let Some(song) = self.snap.song.as_deref()
                 {
                     section_cmds = inspector::section_card(ui, &t, song, self.play_s(), self.saved.snap);
                     if !section_cmds.is_empty() || song.section_at_bar(song.s_to_bar(self.play_s())).is_some() {
-                        ui.add_space(14.0);
+                        ui.add_space(CARD_GAP);
                     }
                 }
                 match self.mode {
@@ -2138,18 +2993,29 @@ impl App {
                             inspector::later(ui, &t, "Practice", "M2", "Import or open a song first.");
                         }
                     }
+                    // A drum track's sound is its kit: the Kit view, and no guitar tone.
+                    Mode::Tone if kit_shows => plugin_scope(ui, |ui| self.kit_workbench(ui, false)),
                     Mode::Tone => {
+                        let pt = theme::FL;
+                        let rig = self.snap.tone.rig.clone();
+                        let port = self.audio.guitar_port().map(str::to_string);
                         let iv = tone::InputView {
-                            t: &t,
-                            rig: &self.snap.tone.rig,
-                            port: self.audio.guitar_port(),
+                            t: &pt,
+                            rig: &rig,
+                            port: port.as_deref(),
                             running: self.meters.running(),
                             in_db: self.tone_in_db,
                             out_db: self.tone_out_db,
                             in_hold_db: self.tone_hold_db,
                             gate_open: self.meters.gate_open(),
                         };
-                        tone_cmds = tone::input_card(ui, &iv);
+                        let cmds = plugin_scope(ui, |ui| {
+                            let cmds = tone::input_card(ui, &iv);
+                            ui.add_space(CARD_GAP);
+                            self.tone_workbench(ui);
+                            cmds
+                        });
+                        tone_cmds = cmds;
                     }
                     Mode::Record => {
                         if let Some(song) = self.snap.song.as_deref() {
@@ -2160,6 +3026,7 @@ impl App {
                                 t: &t,
                                 song,
                                 armed: self.snap.armed,
+                                selected: self.selected_track,
                                 recording: self.snap.recording,
                                 live_take: self.snap.live_take,
                                 play_s: self.play_s(),
@@ -2189,7 +3056,7 @@ impl App {
                                 last: self.bouncing.last.as_ref(),
                             };
                             bounce_acts = bounce::card_ui(ui, &bv);
-                            ui.add_space(14.0);
+                            ui.add_space(CARD_GAP);
                         }
                         inspector::later(ui, &t, "Mix", "M4", "Plugin chains (CLAP, VST3, LV2) per track and the headphone mix.");
                     }
@@ -2209,13 +3076,46 @@ impl App {
         for (y, top) in [(view_r.top(), true), (view_r.bottom(), false)] {
             let Some(c) = cards.iter().find(|c| c.top() < y - 1.0 && c.bottom() > y + 1.0) else { continue };
             let edge = Rect::from_min_max(Pos2::new(c.left(), if top { y } else { c.top().max(view_r.top()) }), Pos2::new(c.right(), if top { c.bottom().min(view_r.bottom()) } else { y }));
-            widgets::round_off(ui.painter(), edge, 14.0, top, t.bg, t.line);
+            widgets::round_off(ui.painter(), edge, fl::R, top, t.col, t.line);
         }
         for cmd in section_cmds {
             self.quick(cmd);
         }
         for a in bounce_acts {
             self.bounce_action(a);
+        }
+        for a in drum_acts {
+            match a {
+                drums::Action::Hit(key, vel) => {
+                    if let Some(p) = &drum_player {
+                        p.hit(key, vel);
+                    }
+                }
+                drums::Action::Run(cmd) => {
+                    self.quick(cmd);
+                    // A new kit or new notes: look again soon.
+                    self.drums.scanned = None;
+                }
+                drums::Action::OpenWindow => {
+                    if let Some(p) = &drum_player
+                        && let Err(e) = p.open_window()
+                    {
+                        self.error = Some((e, Instant::now()));
+                    }
+                }
+                drums::Action::CloseWindow => {
+                    if let Some(p) = &drum_player {
+                        p.close_window();
+                    }
+                }
+                drums::Action::Kit(open) => self.show_kit(open),
+                drums::Action::Edit(id) => {
+                    if id.is_some() {
+                        self.tab.show(None);
+                    }
+                    self.roll.show(id)
+                }
+            }
         }
         for a in track_acts {
             match a {
@@ -2234,6 +3134,7 @@ impl App {
                     self.selected_track = Some(id);
                 }
                 track::Action::Bounce(id) => self.start_track_bounce(id),
+                track::Action::Tab(id) => self.tab_show(id),
                 track::Action::Open(dir) => self.bounce_action(bounce::Action::Open(dir)),
             }
         }
@@ -2303,7 +3204,9 @@ impl eframe::App for Shell {
         let ctx = ui.ctx().clone();
         let app = &mut self.app;
         app.poll_jobs();
+        app.refresh_extra();
         app.refresh_snapshot();
+        app.follow_track_tone();
         app.follow_song_chat();
         app.meter_peak = (app.meter_peak * 0.85).max(app.transport.take_peak());
         if matches!(app.mode, Mode::Tone | Mode::Record) {
@@ -2312,11 +3215,27 @@ impl eframe::App for Shell {
             app.tone_in_db = (app.tone_in_db - 1.5).max(i);
             app.tone_out_db = (app.tone_out_db - 1.5).max(o);
             app.tone_hold_db = (app.tone_hold_db - 0.15).max(i);
+            let (ai, ao) = app.meters.take_amp();
+            app.tone_amp_db = ((app.tone_amp_db.0 - 1.5).max(to_db(ai)), (app.tone_amp_db.1 - 1.5).max(to_db(ao)));
             app.tone_squash_db = (app.tone_squash_db - 0.5).max(app.meters.take_compression()).max(0.0);
             ctx.request_repaint_after(Duration::from_millis(33));
         }
-        app.follow_system_theme(&ctx);
+        // Folded cards: the cards read and write the list in the context; it is kept with the settings.
+        match ctx.data(|d| d.get_temp::<widgets::Folds>(widgets::folds_id())) {
+            Some(f) if !app.folds_set => {
+                if f != app.saved.folds {
+                    app.saved.folds = f;
+                    app.saved.store();
+                }
+            }
+            _ => {
+                ctx.data_mut(|d| d.insert_temp(widgets::folds_id(), app.saved.folds.clone()));
+                app.folds_set = false;
+            }
+        }
         app.hotkeys(&ctx);
+        app.tuner_ui(&ctx);
+        app.songs_ui(&ctx);
         app.apply_resume();
         app.maybe_update(&ctx);
 
@@ -2337,11 +3256,7 @@ impl eframe::App for Shell {
             .max(SONG_W_MIN);
         // The lanes keep the inspector's own padding from the title bar above and the status bar
         // below, so both columns start and end on the same lines.
-        let song_rect = Rect::from_min_size(
-            main.min + Vec2::new(0.0, INSPECTOR_PAD),
-            // Flush with the status bar at the bottom.
-            Vec2::new(song_w, (main.height() - INSPECTOR_PAD).max(0.0)),
-        );
+        let song_rect = Rect::from_min_size(main.min, Vec2::new(song_w, main.height()));
         let insp_rect = Rect::from_min_max(Pos2::new(song_rect.right(), main.top()), main.max);
 
         // The divider between the song area and the inspector. It's laid out after both sides
@@ -2352,8 +3267,12 @@ impl eframe::App for Shell {
         );
 
         app.title_bar(ui, title);
-        if app.mode == Mode::Tone {
-            app.tone_workbench(ui, song_rect);
+        // The song area always shows the tracks the same way; the modes only change the
+        // right-hand column.
+        if let Some(id) = app.roll_track() {
+            app.roll_draw(Some((&mut *ui, song_rect)), &ctx, id);
+        } else if let Some(id) = app.tab_track() {
+            app.tab_draw(Some((&mut *ui, song_rect)), &ctx, id);
         } else if let Some(song) = app.snap.song.clone() {
             let v = lanes::View {
                 t: &t,
@@ -2362,17 +3281,14 @@ impl eframe::App for Shell {
                 play_s: app.play_s(),
                 loop_bars: app.snap.loop_bars,
                 snap: app.saved.snap,
-                analysed: song
-                    .sync
-                    .as_ref()
-                    .map(|r| r.analysed_track)
-                    .filter(|_| app.mode == Mode::Arrange),
-                show_bar1: app.mode == Mode::Arrange,
+                analysed: song.sync.as_ref().map(|r| r.analysed_track),
+                show_bar1: true,
                 selection: app.selection,
                 selected_track: app.selected_track,
                 selected_group: app.selected_group,
                 take_peaks: &app.take_peaks,
-                rec: (app.mode == Mode::Record).then_some(lanes::RecView {
+                rendered: &app.rendering.iter().map(|(id, p, done)| (*id, *p, done.map_or(1.0, |t| 1.0 - (t.elapsed().as_secs_f32() / RENDER_FADE.as_secs_f32()).min(1.0)))).collect::<Vec<_>>(),
+                rec: Some(lanes::RecView {
                     armed: app.snap.armed,
                     recording: app.snap.recording,
                     live: app.live_from.map(|(n, from)| (from, n)),
@@ -2384,7 +3300,8 @@ impl eframe::App for Shell {
                     lanes::Action::Locate(bar) => app.quick(Command::Locate { bar: bar.into() }),
                     lanes::Action::Scrub(at) => app.transport.scrub_to((at.max(0.0) * song.sample_rate as f64) as u64),
                     lanes::Action::ScrubEnd(at) => app.transport.end_scrub((at.max(0.0) * song.sample_rate as f64) as u64),
-                    lanes::Action::LoopSection(name) => app.quick(Command::LoopSection { name }),
+                    lanes::Action::LoopSection(name) => app.quick(Command::LoopSection { name, to: None }),
+                    lanes::Action::Loop(a, z) => app.quick(Command::SetLoop { start_bar: a, end_bar: z }),
                     lanes::Action::SetSnap(sn) => {
                         app.saved.snap = sn;
                         app.saved.store();
@@ -2444,11 +3361,7 @@ impl eframe::App for Shell {
                 t.dim,
             );
         }
-        if app.mode == Mode::Record {
-            app.add_track_popover(ui.ctx(), song_rect);
-        } else {
-            app.add_track = None;
-        }
+        app.add_track_popover(ui.ctx(), song_rect);
         app.inspector(ui, insp_rect);
         let r = ui
             .interact(
@@ -2471,23 +3384,18 @@ impl eframe::App for Shell {
             app.saved.song_w = None;
             app.saved.store();
         }
-        // No border: a faint grip, and an accent line only while you're on it.
-        let x = song_rect.right();
-        if r.hovered() || r.dragged() {
-            ui.painter().line_segment(
-                [
-                    Pos2::new(x, main.top() + INSPECTOR_PAD),
-                    Pos2::new(x, main.bottom() - INSPECTOR_PAD),
-                ],
-                Stroke::new(2.0, t.accent),
-            );
-        } else {
-            for k in -1..=1 {
-                ui.painter().circle_filled(
-                    Pos2::new(x, main.center().y + k as f32 * 8.0),
-                    1.6,
-                    t.dim.gamma_multiply(0.6),
-                );
+        // A hairline between the two, with a small bevelled grip; both light up under the pointer.
+        {
+            let x = song_rect.right().round();
+            let hot = r.hovered() || r.dragged();
+            let p = ui.painter();
+            p.rect_filled(Rect::from_min_max(Pos2::new(x - 1.0, main.top()), Pos2::new(x, main.bottom())), CornerRadius::ZERO, if hot { t.accent } else { t.line });
+            let grip = Rect::from_center_size(Pos2::new(x - 0.5, main.center().y), Vec2::new(7.0, 46.0));
+            fl::button(p, &t, grip, 3.0, if r.dragged() { fl::Face::On } else { fl::Face::Up }, hot);
+            for k in -2..=2 {
+                let y = grip.center().y + k as f32 * 6.0;
+                p.rect_filled(Rect::from_min_max(Pos2::new(grip.left() + 2.0, y - 1.0), Pos2::new(grip.right() - 2.0, y)), CornerRadius::ZERO, if hot { t.accent } else { t.lo });
+                p.rect_filled(Rect::from_min_max(Pos2::new(grip.left() + 2.0, y), Pos2::new(grip.right() - 2.0, y + 1.0)), CornerRadius::ZERO, egui::Color32::from_white_alpha(46));
             }
         }
         app.status_bar(ui, status);
@@ -2495,6 +3403,12 @@ impl eframe::App for Shell {
         if app.snap.recording.is_some() {
             // The recording ends a moment after Stop; keep polling until its tail is in.
             ctx.request_repaint_after(Duration::from_millis(50));
+        }
+        if app.kit_cmp.focus.is_some() {
+            // The loop's place and the measurement, as they move.
+            ctx.request_repaint_after(Duration::from_millis(33));
+        } else if app.kit_view_shows() && (app.kit_cmp.status == "making" || app.kit_cmp.shares.is_none()) {
+            ctx.request_repaint_after(Duration::from_millis(150));
         }
         if app.transport.playing() || app.busy.is_some() || app.chat_busy() {
             // ~60 fps is plenty for a moving playhead; redrawing at the monitor's full rate
@@ -2510,12 +3424,13 @@ impl eframe::App for Shell {
     }
 }
 
-fn apply_visuals(ctx: &egui::Context, t: &Theme) {
+/// egui's own widgets (menus, text fields, scroll bars) in a palette: `radius` for their corners.
+fn visuals(t: &Theme, radius: u8, field: egui::Color32) -> egui::Visuals {
     let mut v = egui::Visuals::dark();
     v.panel_fill = t.bg;
     v.window_fill = t.panel;
     v.window_stroke = Stroke::new(1.0, t.line);
-    v.extreme_bg_color = t.bg;
+    v.extreme_bg_color = field;
     v.faint_bg_color = t.panel;
     v.override_text_color = Some(t.text);
     v.selection.bg_fill = t.accent.gamma_multiply(0.35);
@@ -2533,24 +3448,40 @@ fn apply_visuals(ctx: &egui::Context, t: &Theme) {
         wv.weak_bg_fill = fill;
         wv.bg_stroke = Stroke::new(1.0, t.line);
         wv.fg_stroke = Stroke::new(1.0, t.text);
-        wv.corner_radius = CornerRadius::same(8);
+        wv.corner_radius = CornerRadius::same(radius);
     }
     w.noninteractive.fg_stroke = Stroke::new(1.0, t.text);
     v.popup_shadow = egui::epaint::Shadow::NONE;
     v.window_shadow = egui::epaint::Shadow::NONE;
+    v
+}
+
+fn apply_visuals(ctx: &egui::Context, t: &Theme) {
+    let mut v = visuals(t, fl::R as u8, t.inp);
+    v.window_corner_radius = CornerRadius::same(fl::R as u8);
+    v.menu_corner_radius = CornerRadius::same(fl::R as u8);
+    v.popup_shadow = egui::epaint::Shadow { offset: [0, 3], blur: 10, spread: 0, color: egui::Color32::from_black_alpha(90) };
     ctx.set_visuals(v);
     ctx.all_styles_mut(|s| {
-        s.spacing.button_padding = Vec2::new(14.0, 6.0);
+        s.spacing.button_padding = Vec2::new(10.0, 4.0);
         // Scrollbars (inspector cards, chat): thicker, and kept clear of the content.
         s.spacing.scroll = egui::style::ScrollStyle {
             bar_width: 10.0,
-            bar_inner_margin: 10.0,
-            bar_outer_margin: 4.0,
+            bar_inner_margin: 6.0,
+            bar_outer_margin: 2.0,
             ..egui::style::ScrollStyle::solid()
         };
         s.spacing.item_spacing = Vec2::new(8.0, 8.0);
         s.interaction.selectable_labels = false;
     });
+}
+
+/// Draws a plugin (the Tone workbench, the Kit view) with the look it was designed with: its
+/// own palette, typefaces and controls, on a dark panel inside the column. Returns the
+/// panel's rect.
+fn plugin_scope<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let _hw = hw::Guard::new();
+    add(ui)
 }
 
 /// Opens the STAR/FIRE window.
@@ -2568,4 +3499,23 @@ pub fn run() -> eframe::Result {
         opts,
         Box::new(|cc| Ok(Box::new(Shell { app: App::new(cc) }))),
     )
+}
+
+/// The Drums card's state: the installed kits and MIDI files (looked for every few seconds
+/// while it shows), and the last player seen (for frames where the engine is busy).
+#[derive(Default)]
+struct Drums {
+    ui: drums::State,
+    kit_ui: kit::State,
+    kits: Vec<starfire_plugins::Kit>,
+    profiles: Vec<starfire_model::KitProfile>,
+    files: Vec<std::path::PathBuf>,
+    scanned: Option<Instant>,
+    player: Option<std::sync::Arc<starfire_engine::instrument::Player>>,
+    player_for: Option<u32>,
+}
+
+/// Tracks that can carry a tab: guitar parts that are audio.
+fn tab_track(t: &starfire_model::Track) -> bool {
+    t.role == starfire_model::Role::Guitar && !t.is_midi()
 }

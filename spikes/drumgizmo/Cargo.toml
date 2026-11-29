@@ -1,0 +1,12 @@
+[package]
+name = "spike-drumgizmo"
+description = "M5 spike: host DrumGizmo (LV2) through livi, load a kit and play MIDI notes offline"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+starfire-plugins.workspace = true
+hound.workspace = true

@@ -21,6 +21,7 @@ starfire-devices = { path = "crates/devices" }
 starfire-control = { path = "crates/control" }
 starfire-ai = { path = "crates/ai" }
 starfire-ui = { path = "crates/ui" }
+starfire-plugins = { path = "crates/plugins" }
 
 # Plugin hosting reused from SoundCraft (MIT OR Apache-2.0), pinned to a reviewed commit.
 soundcraft-dsp = { git = "https://github.com/storytold/soundcraft", rev = "85623f28f99a9a788123f0f6b48829f95f07962f" }

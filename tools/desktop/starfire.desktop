@@ -2,7 +2,7 @@
 Type=Application
 Name=STAR/FIRE
 GenericName=Digital Audio Workstation
-Comment=Practise and record the Aquafire songs
+Comment=Practise and record songs
 Exec=/home/bstar/.local/bin/starfire
 TryExec=/home/bstar/.local/bin/starfire
 Icon=starfire
@@ -10,4 +10,4 @@ Terminal=false
 StartupNotify=true
 StartupWMClass=starfire
 Categories=AudioVideo;Audio;Recorder;
-Keywords=daw;audio;recording;aquafire;starfire;
+Keywords=daw;audio;recording;starfire;

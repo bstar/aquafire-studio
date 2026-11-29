@@ -16,8 +16,8 @@ use std::sync::Arc;
 pub const MAP_W: f32 = 260.0;
 /// The section cards end here (from the map's left); the bar ruler fills the rest of the map.
 const CARDS_R: f32 = 210.0;
-pub const HEADER_H: f32 = 132.0;
-const BODY_GAP: f32 = 14.0;
+pub const HEADER_H: f32 = 112.0;
+const BODY_GAP: f32 = 0.0;
 /// Track columns grow with the song area between these widths; below the minimum the lanes
 /// scroll sideways (the section map stays put).
 const COL_MIN: f32 = 96.0;
@@ -36,6 +36,8 @@ pub enum Action {
     /// The playhead was let go here (song seconds).
     ScrubEnd(f64),
     LoopSection(String),
+    /// Loop these bars (several sections, shift-clicked).
+    Loop(f64, f64),
     /// The snap setting was changed in the header.
     SetSnap(Snap),
     /// Any other edit, from a right-click menu.
@@ -68,7 +70,9 @@ pub enum Action {
 }
 
 /// The strip above the track headers that holds the groups (only when the song has any).
-pub const GROUP_H: f32 = 30.0;
+pub const GROUP_H: f32 = 20.0;
+/// The band over a group's tracks.
+const GROUP_COLOR: Color32 = crate::theme::rgb(0x8a78a8);
 
 /// Height of the lanes' header for this song.
 pub fn header_h(s: &Song) -> f32 {
@@ -194,14 +198,14 @@ struct Knob {
 /// drag left/right (Shift for fine), or scroll. `tag` replaces the text until hovered.
 /// Returns a new value.
 #[allow(clippy::too_many_arguments)]
-fn header_slider(ui: &mut egui::Ui, p: &egui::Painter, t: &Theme, r: Rect, clip: Rect, (key, muted): (u32, bool), color: Color32, k: &Knob, tag: Option<(&str, Color32)>) -> Option<f32> {
+fn header_slider(ui: &mut egui::Ui, p: &egui::Painter, t: &Theme, r: Rect, clip: Rect, (key, muted): (u32, bool), color: Color32, label: Color32, k: &Knob, tag: Option<(&str, Color32)>) -> Option<f32> {
     let id = ui.make_persistent_id((k.salt, key));
     let edit_id = id.with("typing");
     let changed = |v: f32| ((v - k.value).abs() >= k.quantum * 0.5).then_some(v);
     // Typing: Enter (or clicking away) sets it, Esc leaves it as it was.
     if let Some(mut text) = ui.data(|d| d.get_temp::<String>(edit_id)) {
         let field_id = id.with("field");
-        let field = egui::TextEdit::singleline(&mut text).id(field_id).font(fonts::mono_medium(11.0)).align(Align2::CENTER_CENTER).desired_width(r.width()).margin(egui::Margin::symmetric(2, 1));
+        let field = egui::TextEdit::singleline(&mut text).id(field_id).font(fonts::mono(11.0)).align(Align2::CENTER_CENTER).desired_width(r.width()).margin(egui::Margin::symmetric(2, 1));
         let fr = ui.put(Rect::from_center_size(r.center(), Vec2::new(r.width(), 20.0)), field);
         if !fr.has_focus() && !fr.lost_focus() {
             fr.request_focus();
@@ -253,22 +257,27 @@ fn header_slider(ui: &mut egui::Ui, p: &egui::Painter, t: &Theme, r: Rect, clip:
     }
     let v = out.unwrap_or(k.value);
     let p = p.with_clip_rect(clip);
-    let bar = Rect::from_center_size(Pos2::new(r.center().x, r.bottom() - 2.0), Vec2::new(r.width(), 3.0));
-    p.rect_filled(bar, CornerRadius::same(2), if hot { t.line } else { t.raised });
-    let at = |x: f32| bar.left() + bar.width() * x;
-    let (x, x0) = (at((k.pos)(v)), at(k.from));
-    let fill = if muted { t.dim } else { color.gamma_multiply(if hot { 1.0 } else { 0.7 }) };
-    p.rect_filled(Rect::from_min_max(Pos2::new(x.min(x0), bar.top()), Pos2::new(x.max(x0).max(x.min(x0) + 1.0), bar.bottom())), CornerRadius::same(2), fill);
-    let mark = at((k.pos)(0.0));
-    p.line_segment([Pos2::new(mark, bar.top() - 2.0), Pos2::new(mark, bar.bottom() + 1.0)], Stroke::new(1.0, t.dim));
-    if hot {
-        p.circle_filled(Pos2::new(x, bar.center().y), 4.0, t.bright);
+    // The value over a 4 px trough with a small thumb.
+    let bare = r.height() < 16.0;
+    if !bare {
+        let bar = Rect::from_center_size(Pos2::new(r.center().x, r.bottom() - 2.0), Vec2::new(r.width(), 4.0));
+        let _ = muted;
+        let fill = if hot { crate::theme::mix(color, Color32::WHITE, 0.15) } else { color };
+        crate::fl::slider(&p, t, bar, k.from, (k.pos)(v), fill, 4.0, Vec2::new(5.0, 12.0));
     }
     let (text, col) = match tag {
         Some((s, c)) if !hot => (s.to_string(), c),
-        _ => ((k.label)(v), if hot { t.bright } else { t.dim }),
+        _ => ((k.label)(v), if hot && label != t.ink { t.bright } else { label }),
     };
-    p.text(Pos2::new(r.center().x, r.top() + 5.0), Align2::CENTER_CENTER, text, fonts::mono_medium(10.0), col);
+    if bare {
+        if hot {
+            p.rect_filled(r.expand2(Vec2::new(2.0, 1.0)), CornerRadius::same(2), Color32::from_white_alpha(50));
+        }
+        let text = text.trim_start_matches("◂ ").trim_end_matches(" ▸").to_string();
+        p.text(r.center(), Align2::CENTER_CENTER, text, fonts::mono(11.0), col);
+        return out;
+    }
+    p.text(Pos2::new(r.center().x, r.top() + 6.5), Align2::CENTER_CENTER, text, fonts::mono(11.0), col);
     out
 }
 
@@ -325,39 +334,53 @@ fn fade_gain(c: &Clip, k: f64) -> f32 {
 }
 
 pub fn track_color(t: &Theme, track: &Track) -> Color32 {
+    if track.is_midi() {
+        return t.pink;
+    }
     match (track.role, track.source) {
-        (_, Source::Recorded) => t.accent,
+        (_, Source::Recorded) => t.amber,
         (Role::Drums | Role::Percussion, _) => t.orange,
         (Role::Bass, _) => t.blue,
         (Role::Guitar, _) => t.mag,
         (Role::Keys | Role::Strings, _) => t.cyan,
-        (Role::Synth, _) => t.ok,
-        (Role::LeadVocal, _) => t.bright,
-        (Role::BackingVocal | Role::Other, _) => t.dim,
+        (Role::Synth, _) => t.sage,
+        (Role::LeadVocal, _) => t.cream,
+        (Role::BackingVocal | Role::Other, _) => t.tan,
     }
 }
 
 pub fn section_color(t: &Theme, name: &str, index: usize) -> Color32 {
     let n = name.to_lowercase();
+    let verse = crate::theme::rgb(0x7fa6e6);
     if n.contains("intro") {
-        t.dim
+        crate::theme::rgb(0xcbbf93)
     } else if n.contains("pre") {
         t.cyan
     } else if n.contains("chorus") {
-        t.accent
+        t.cream
     } else if n.contains("verse") || n.contains("vocal") {
-        t.blue
+        verse
     } else if n.contains("solo") {
-        t.orange
+        t.rose
     } else if n.contains("bridge") {
         t.mag
     } else if n.contains("outro") || n.contains("end") {
-        t.ok
+        t.sage
     } else if n.contains("break") || n.contains("instrumental") {
         t.cyan
     } else {
-        [t.blue, t.accent, t.cyan, t.mag, t.orange, t.ok][index % 6]
+        [verse, t.cream, t.cyan, t.mag, t.rose, t.sage][index % 6]
     }
+}
+
+/// A track header's face: a bevel (lighter while the track is picked) under a strip of the
+/// track's colour.
+fn head_face(p: &egui::Painter, t: &Theme, col: Rect, picked: bool, color: Color32) {
+    let (a, b) = if picked { (t.l2, t.b1) } else { (t.b1, t.b2) };
+    p.extend(crate::hw::gradient(col, 0.0, |k| crate::theme::mix(a, b, k)));
+    p.line_segment([Pos2::new(col.left() + 0.5, col.top()), Pos2::new(col.left() + 0.5, col.bottom())], Stroke::new(1.0, Color32::from_white_alpha(46)));
+    p.line_segment([Pos2::new(col.right() - 0.5, col.top()), Pos2::new(col.right() - 0.5, col.bottom())], Stroke::new(1.0, t.line));
+    p.rect_filled(Rect::from_min_max(col.min, Pos2::new(col.right() - 1.0, col.top() + 4.0)), CornerRadius::ZERO, color);
 }
 
 /// Max-abs peaks of all channels, `PEAKS_PER_SEC` per second.
@@ -395,6 +418,9 @@ pub struct View<'a> {
     pub selected_track: Option<u32>,
     /// The group shown in the inspector's Group card.
     pub selected_group: Option<u32>,
+    /// Drum tracks rendering ahead: track, how far through the song (0–1) and how strongly
+    /// to show it (1, fading to 0 once it is done).
+    pub rendered: &'a [(u32, f32, f32)],
 }
 
 pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
@@ -437,10 +463,12 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
         Pos2::new(rect.left(), header.bottom() + BODY_GAP),
         rect.max - Vec2::new(0.0, bar_room),
     );
+    painter.rect_filled(header, CornerRadius::ZERO, t.col);
+    painter.rect_filled(Rect::from_min_max(Pos2::new(rect.left(), header.bottom()), Pos2::new(rect.left() + MAP_W, rect.bottom())), CornerRadius::ZERO, t.map);
     painter.line_segment(
         [
-            Pos2::new(rect.left(), header.bottom()),
-            Pos2::new(rect.right(), header.bottom()),
+            Pos2::new(rect.left(), header.bottom() - 0.5),
+            Pos2::new(rect.right(), header.bottom() - 0.5),
         ],
         Stroke::new(1.0, t.line),
     );
@@ -448,12 +476,13 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
     // ── Header: title cell + one column per track ──────────────────────────────────────────
     let title = Rect::from_min_size(header.min, Vec2::new(MAP_W, head_h));
     ui.scope_builder(
-        egui::UiBuilder::new().max_rect(title.shrink2(Vec2::new(18.0, 14.0))),
+        egui::UiBuilder::new().max_rect(title.shrink2(Vec2::new(10.0, 10.0))),
         |ui| {
-            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.add_space((ui.available_height() - 15.0 - 8.0 - 22.0).max(0.0));
             ui.label(
                 egui::RichText::new(format!("{} bars · {} BPM · {}/4", s.bar_count(), fmt_bpm(s.bpm), s.beats_per_bar))
-                    .font(fonts::ui(12.0))
+                    .font(fonts::mono(12.0))
                     .color(t.dim),
             )
             .on_hover_text(
@@ -461,30 +490,57 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
                  Drag the playhead to scrub\n\
                  Right-click the playhead to split a section, a section to rename or delete it",
             );
+            // The loop: what is looped, and a menu to turn it off or loop a section.
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Snap").font(fonts::ui(12.0)).color(t.dim));
-                let r = ui
-                    .menu_button(
-                        egui::RichText::new(format!("{} ▾", v.snap.label())).font(fonts::semi(12.0)).color(t.bright),
-                        |ui| {
-                            ui.set_min_width(190.0);
-                            for sn in Snap::ALL {
-                                let what = match sn {
-                                    Snap::Bar => "Bar · borders on bar lines",
-                                    Snap::Beat => "Beat · on any beat",
-                                    Snap::Eighth => "1/8 · on eighth notes",
-                                    Snap::Sixteenth => "1/16 · on sixteenths",
-                                    Snap::Off => "Off · exactly where you let go",
-                                };
-                                if ui.selectable_label(v.snap == sn, what).clicked() {
-                                    actions.push(Action::SetSnap(sn));
-                                    ui.close();
-                                }
-                            }
-                        },
-                    )
-                    .response;
-                r.on_hover_text("Where dragged section borders and splits land. Hold Shift while dragging for no snap.");
+                let cap = crate::fl::caps(ui.painter(), "Loop", 10.0, t.dim);
+                let (c, _) = ui.allocate_exact_size(Vec2::new(cap.size().x, 22.0), Sense::hover());
+                ui.painter().galley(Pos2::new(c.left(), c.center().y - cap.size().y / 2.0), cap, t.dim);
+                let named = |a: f64, z: f64| s.sections.iter().find(|x| same_line(x.start_bar, a) && same_line(x.end_bar, z));
+                let label = match v.loop_bars {
+                    Some((a, z)) => match named(a, z) {
+                        Some(x) => x.name.clone(),
+                        None => format!("bars {}", crate::record::fmt_bar_span(a, z)),
+                    },
+                    None => "Off".into(),
+                };
+                let face = if v.loop_bars.is_some() { crate::fl::Face::Tint(t.accent) } else { crate::fl::Face::Up };
+                let r = widgets::fl_button(ui, t, &format!("{} ▾", crate::short_label(&label, 11)), None, face, 22.0)
+                    .on_hover_text("What plays round and round. Pick Off to clear the loop (L).");
+                egui::Popup::from_toggle_button_response(&r).show(|ui| {
+                    ui.set_min_width(190.0);
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    if widgets::menu_item(ui, t, v.loop_bars.is_none(), "Off · no loop").clicked() && v.loop_bars.is_some() {
+                        actions.push(Action::Run(starfire_engine::Command::ClearLoop));
+                    }
+                    for sec in &s.sections {
+                        let on = v.loop_bars.is_some_and(|(a, z)| same_line(sec.start_bar, a) && same_line(sec.end_bar, z));
+                        if widgets::menu_item(ui, t, on, &sec.name).clicked() && !on {
+                            actions.push(Action::LoopSection(sec.name.clone()));
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                let cap = crate::fl::caps(ui.painter(), "Snap", 10.0, t.dim);
+                let (c, _) = ui.allocate_exact_size(Vec2::new(cap.size().x, 22.0), Sense::hover());
+                ui.painter().galley(Pos2::new(c.left(), c.center().y - cap.size().y / 2.0), cap, t.dim);
+                let r = widgets::fl_button(ui, t, &format!("{} ▾", v.snap.label()), None, crate::fl::Face::Up, 22.0)
+                    .on_hover_text("Where dragged section borders and splits land. Hold Shift while dragging for no snap.");
+                egui::Popup::from_toggle_button_response(&r).show(|ui| {
+                    ui.set_min_width(190.0);
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    for sn in Snap::ALL {
+                        let what = match sn {
+                            Snap::Bar => "Bar · borders on bar lines",
+                            Snap::Beat => "Beat · on any beat",
+                            Snap::Eighth => "1/8 · on eighth notes",
+                            Snap::Sixteenth => "1/16 · on sixteenths",
+                            Snap::Off => "Off · exactly where you let go",
+                        };
+                        if widgets::menu_item(ui, t, v.snap == sn, what).clicked() {
+                            actions.push(Action::SetSnap(sn));
+                        }
+                    }
+                });
             });
         },
     );
@@ -492,6 +548,9 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
     // A track header being dragged onto another track or a group, and one let go this frame.
     let mut dragging: Option<usize> = None;
     let mut dropped: Option<usize> = None;
+    // A track being slid to a new place by its grip, and one let go this frame.
+    let mut sliding: Option<usize> = None;
+    let mut slid: Option<usize> = None;
     for (i, tr) in s.tracks.iter().enumerate() {
         if cols[col_ix[i]] != Col::Track(i) {
             continue;
@@ -504,12 +563,11 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
         let painter = &lane_painter;
         let color = track_color(t, tr);
         let picked = v.selected_track == Some(tr.id);
-        if picked || Some(tr.id) == v.analysed || Some(tr.id) == armed {
-            painter.rect_filled(col, CornerRadius::ZERO, t.raised);
-        }
+        head_face(painter, t, col, picked, color);
+        let name_ink = t.text;
         // The colour bar and the name select the track (its details open in the inspector).
-        let name_hit = Rect::from_min_max(col.min, Pos2::new(col.right(), col.top() + 58.0)).intersect(lanes_area);
-        let nresp = ui.interact(name_hit, ui.make_persistent_id(("track_pick", tr.id)), Sense::click_and_drag()).on_hover_text("Click to show this track's details and actions on the right.\nDrag it onto another track to group them, onto a group to put it in, or onto the bar numbers to take it out of its group.");
+        let name_hit = Rect::from_min_max(col.min, Pos2::new(col.right(), col.top() + 28.0)).intersect(lanes_area);
+        let nresp = ui.interact(name_hit, ui.make_persistent_id(("track_pick", tr.id)), Sense::click_and_drag()).on_hover_text("Click to show this track's details and actions on the right.\nTo move it, drag the dots at its top left. Drag the name onto another track to group them, onto a group to put it in, or onto the bar numbers to take it out of its group.");
         if nresp.dragged() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
             dragging = Some(i);
@@ -522,44 +580,44 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
         if nresp.clicked() {
             actions.push(Action::SelectTrack(tr.id));
         }
-        if picked {
-            painter.rect_stroke(col.shrink(1.0), CornerRadius::same(6), Stroke::new(1.5, t.accent), egui::StrokeKind::Inside);
+        // The grip (top left): slide the track to a new place. It never groups.
+        let grip = Rect::from_min_size(Pos2::new(col.left() + 2.0, col.top() + 7.0), Vec2::new(14.0, 20.0));
+        let gresp = ui.interact(grip.intersect(lanes_area), ui.make_persistent_id(("track_grip", tr.id)), Sense::drag()).on_hover_text("Drag to slide this track to a new place.\nIt does not group it.");
+        if gresp.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            sliding = Some(i);
+        } else if gresp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
         }
-        painter.rect_filled(
-            Rect::from_center_size(
-                Pos2::new(col.center().x, col.top() + 14.0),
-                Vec2::new(34.0, 5.0),
-            ),
-            CornerRadius::same(3),
-            color,
-        );
-        let name_rect = Rect::from_min_size(
-            Pos2::new(col.left() + 5.0, col.top() + 24.0),
-            Vec2::new(col_w - 10.0, 32.0),
-        );
-        let galley =
-            ui.painter()
-                .layout(tr.name.clone(), fonts::semi(12.0), t.bright, col_w - 10.0);
-        painter.galley(
-            Pos2::new(
-                name_rect.center().x - galley.size().x / 2.0,
-                name_rect.top(),
-            ),
-            galley,
-            t.bright,
-        );
+        if gresp.drag_stopped() {
+            slid = Some(i);
+        }
+        // The grip's dots show while the pointer is over the header's top.
+        let over = gresp.hovered() || gresp.dragged();
+        if over || nresp.hovered() {
+            let dot = if over { t.bright } else { t.dim.gamma_multiply(0.6) };
+            for (dx, dy) in [(0.0, 0.0), (4.0, 0.0), (0.0, 4.0), (4.0, 4.0), (0.0, 8.0), (4.0, 8.0)] {
+                painter.circle_filled(Pos2::new(grip.left() + 4.0 + dx, grip.top() + 6.0 + dy), 1.0, dot);
+            }
+        }
+        // The name on one line, centred (cut at the column's edges when it is too long).
+        let galley = ui.painter().layout_no_wrap(tr.name.clone(), fonts::semi(12.0), name_ink);
+        let name_clip = Rect::from_min_max(Pos2::new(col.left() + 4.0, col.top() + 5.0), Pos2::new(col.right() - 5.0, col.top() + 30.0)).intersect(lanes_area);
+        let nx = if galley.size().x <= col_w - 9.0 { col.center().x - galley.size().x / 2.0 } else { col.left() + 5.0 };
+        painter.with_clip_rect(name_clip).galley(Pos2::new(nx, col.top() + 16.0 - galley.size().y / 2.0), galley, name_ink);
         let btns = Rect::from_center_size(
-            Pos2::new(col.center().x, col.top() + 70.0),
-            Vec2::new(if v.rec.is_some() { 74.0 } else { 48.0 }, 20.0),
+            Pos2::new(col.center().x, col.top() + 38.0),
+            Vec2::new(if v.rec.is_some() { 63.0 } else { 41.0 }, 16.0),
         );
         ui.scope_builder(egui::UiBuilder::new().max_rect(btns), |ui| {
             ui.set_clip_rect(ui.clip_rect().intersect(lanes_area));
-            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.spacing_mut().item_spacing.x = 3.0;
+            ui.spacing_mut().interact_size.y = 16.0;
             ui.horizontal(|ui| {
-                if widgets::square(ui, t, "M", tr.mute, t.blue).clicked() {
+                if widgets::square(ui, t, "M", tr.mute, t.accent).clicked() {
                     actions.push(Action::Mute(tr.name.clone(), !tr.mute));
                 }
-                if widgets::square(ui, t, "S", tr.solo, t.accent).clicked() {
+                if widgets::square(ui, t, "S", tr.solo, t.ok).clicked() {
                     actions.push(Action::Solo(tr.name.clone(), !tr.solo));
                 }
                 if v.rec.is_some() {
@@ -573,15 +631,15 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
         let tag = if Some(tr.id) == armed {
             Some(("● armed", t.rec))
         } else if Some(tr.id) == v.analysed {
-            Some(("analysed", t.ok))
+            Some(("analysed", t.dim))
         } else {
             None
         };
-        let w = (col_w - 16.0).max(40.0);
-        if let Some(db) = header_slider(ui, painter, t, Rect::from_center_size(Pos2::new(col.center().x, col.top() + 96.0), Vec2::new(w, 18.0)), lanes_area, (tr.id, tr.mute), color, &LEVEL(tr.gain_db), tag) {
+        let w = (col_w - 16.0).clamp(40.0, 90.0);
+        if let Some(db) = header_slider(ui, painter, t, Rect::from_center_size(Pos2::new(col.center().x, col.top() + 63.5), Vec2::new(w, 23.0)), lanes_area, (tr.id, tr.mute), color, t.dim, &LEVEL(tr.gain_db), tag) {
             actions.push(Action::Gain(tr.name.clone(), db));
         }
-        if let Some(pan) = header_slider(ui, painter, t, Rect::from_center_size(Pos2::new(col.center().x, col.top() + 119.0), Vec2::new(w, 18.0)), lanes_area, (tr.id, tr.mute), color, &PAN(tr.pan), None) {
+        if let Some(pan) = header_slider(ui, painter, t, Rect::from_center_size(Pos2::new(col.center().x, col.top() + 93.5), Vec2::new(w, 23.0)), lanes_area, (tr.id, tr.mute), color, t.dim, &PAN(tr.pan), None) {
             actions.push(Action::Pan(tr.name.clone(), pan));
         }
     }
@@ -597,23 +655,30 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
         }
         let painter = &lane_painter;
         let picked = v.selected_group == Some(g.id);
-        painter.rect_filled(span, CornerRadius::same(10), color.gamma_multiply(0.06));
-        painter.rect_stroke(span, CornerRadius::same(10), Stroke::new(if picked { 1.5 } else { 1.0 }, if picked { t.accent } else { color.gamma_multiply(0.55) }), egui::StrokeKind::Inside);
+        // The band: the group's colour with dark text, over its tracks' headers.
+        let span = Rect::from_min_max(Pos2::new(span.left() - 2.0, header.top()), Pos2::new(span.right() + 1.0, header.bottom()));
         let band = Rect::from_min_max(span.min, Pos2::new(span.right(), header.top() + band_h));
+        if g.folded {
+            head_face(painter, t, Rect::from_min_size(Pos2::new(col_x(col_ix[first]), heads_top), Vec2::new(col_w, HEADER_H)), picked, color);
+        }
+        painter.rect_filled(band, CornerRadius { nw: 3, ne: 3, sw: 0, se: 0 }, if g.mute { crate::theme::mix(GROUP_COLOR, t.b2, 0.5) } else { GROUP_COLOR });
+        if picked {
+            painter.rect_stroke(span, CornerRadius { nw: 3, ne: 3, sw: 0, se: 0 }, Stroke::new(2.0, t.accent), egui::StrokeKind::Inside);
+        }
         let clip = band.intersect(lanes_area);
         // Fold chevron.
-        let chev = Rect::from_min_size(Pos2::new(band.left() + 4.0, band.top() + 3.0), Vec2::new(18.0, band.height() - 6.0));
+        let chev = Rect::from_min_size(Pos2::new(band.left() + 3.0, band.top() + 2.0), Vec2::new(16.0, band.height() - 4.0));
         let cr = ui.interact(chev.intersect(clip), ui.make_persistent_id(("group_fold", g.id)), Sense::click()).on_hover_text(if g.folded { "Unfold: show each track" } else { "Fold: show the group as one column" });
         if cr.hovered() {
-            painter.rect_filled(chev, CornerRadius::same(4), t.raised);
+            painter.rect_filled(chev, CornerRadius::same(3), Color32::from_white_alpha(70));
         }
-        painter.text(chev.center(), Align2::CENTER_CENTER, if g.folded { "▸" } else { "▾" }, fonts::semi(12.0), t.bright);
+        painter.text(chev.center(), Align2::CENTER_CENTER, if g.folded { "▸" } else { "▾" }, fonts::semi(12.0), t.ink);
         if cr.clicked() {
             actions.push(Action::Run(starfire_engine::Command::SetGroup { group: g.name.clone(), name: None, db: None, pan: None, mute: None, solo: None, folded: Some(!g.folded) }));
         }
         // Controls at the right when the strip is wide enough; a folded group has them in its column.
         let wide = !g.folded && band.width() >= 190.0;
-        let ctl_w = if !wide { 0.0 } else if band.width() >= 330.0 { 190.0 } else { 120.0 };
+        let ctl_w = if !wide { 0.0 } else if band.width() >= 300.0 { 150.0 } else { 106.0 };
         let name_r = Rect::from_min_max(Pos2::new(chev.right() + 4.0, band.top()), Pos2::new(band.right() - ctl_w - 4.0, band.bottom()));
         let nr = ui.interact(name_r.intersect(clip), ui.make_persistent_id(("group_pick", g.id)), Sense::click()).on_hover_text("Click to show this group's details and actions on the right");
         if nr.hovered() {
@@ -622,35 +687,37 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
         if nr.clicked() {
             actions.push(Action::SelectGroup(g.id));
         }
-        let galley = ui.painter().layout_no_wrap(g.name.to_uppercase(), fonts::semi(11.0), if g.mute { t.dim } else { t.bright });
+        let galley = crate::fl::caps(ui.painter(), &g.name, 11.0, t.ink);
         let gw = galley.size().x;
-        painter.with_clip_rect(name_r.intersect(lanes_area)).galley(Pos2::new(name_r.left(), name_r.center().y - galley.size().y / 2.0), galley, t.bright);
+        painter.with_clip_rect(name_r.intersect(lanes_area)).galley(Pos2::new(name_r.left(), name_r.center().y - galley.size().y / 2.0), galley, t.ink);
         if name_r.width() - gw > 30.0 {
-            painter.with_clip_rect(name_r.intersect(lanes_area)).text(Pos2::new(name_r.left() + gw + 6.0, name_r.center().y), Align2::LEFT_CENTER, members.len().to_string(), fonts::mono_medium(10.0), t.dim);
+            painter.with_clip_rect(name_r.intersect(lanes_area)).text(Pos2::new(name_r.left() + gw + 6.0, name_r.center().y), Align2::LEFT_CENTER, members.len().to_string(), fonts::mono(11.0), t.ink.gamma_multiply(0.7));
         }
         if wide {
             let mut x = band.right() - ctl_w;
-            let bt = Rect::from_min_size(Pos2::new(x, band.center().y - 10.0), Vec2::new(44.0, 20.0));
+            let bt = Rect::from_min_size(Pos2::new(x, band.center().y - 8.0), Vec2::new(41.0, 16.0));
             ui.scope_builder(egui::UiBuilder::new().max_rect(bt), |ui| {
                 ui.set_clip_rect(ui.clip_rect().intersect(lanes_area));
-                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.spacing_mut().item_spacing.x = 3.0;
+                ui.spacing_mut().interact_size.y = 16.0;
                 ui.horizontal(|ui| {
-                    if widgets::square(ui, t, "M", g.mute, t.blue).on_hover_text("Mute the group").clicked() {
+                    if widgets::square(ui, t, "M", g.mute, t.accent).on_hover_text("Mute the group").clicked() {
                         actions.push(Action::Run(starfire_engine::Command::SetGroup { group: g.name.clone(), name: None, db: None, pan: None, mute: Some(!g.mute), solo: None, folded: None }));
                     }
-                    if widgets::square(ui, t, "S", g.solo, t.accent).on_hover_text("Solo the group: all its tracks play").clicked() {
+                    if widgets::square(ui, t, "S", g.solo, t.ok).on_hover_text("Solo the group: all its tracks play").clicked() {
                         actions.push(Action::Run(starfire_engine::Command::SetGroup { group: g.name.clone(), name: None, db: None, pan: None, mute: None, solo: Some(!g.solo), folded: None }));
                     }
                 });
             });
-            x += 50.0;
-            let sw = if ctl_w >= 190.0 { 66.0 } else { ctl_w - 54.0 };
-            if let Some(db) = header_slider(ui, painter, t, Rect::from_min_size(Pos2::new(x, band.center().y - 9.0), Vec2::new(sw, 18.0)), lanes_area, (g.id, g.mute), color, &GROUP_LEVEL(g.gain_db), None) {
+            x += 47.0;
+            if let Some(db) = header_slider(ui, painter, t, Rect::from_min_size(Pos2::new(x, band.center().y - 7.0), Vec2::new(52.0, 14.0)), lanes_area, (g.id, g.mute), t.ink, t.ink, &GROUP_LEVEL(g.gain_db), None) {
                 actions.push(Action::Run(starfire_engine::Command::SetGroup { group: g.name.clone(), name: None, db: Some(db), pan: None, mute: None, solo: None, folded: None }));
             }
-            if ctl_w >= 190.0 {
-                x += sw + 6.0;
-                if let Some(pan) = header_slider(ui, painter, t, Rect::from_min_size(Pos2::new(x, band.center().y - 9.0), Vec2::new(band.right() - x - 6.0, 18.0)), lanes_area, (g.id, g.mute), color, &GROUP_PAN(g.pan), None) {
+            if ctl_w >= 150.0 {
+                x += 52.0;
+                painter.with_clip_rect(clip).text(Pos2::new(x + 5.0, band.center().y), Align2::CENTER_CENTER, "·", fonts::mono(11.0), t.ink);
+                x += 10.0;
+                if let Some(pan) = header_slider(ui, painter, t, Rect::from_min_size(Pos2::new(x, band.center().y - 7.0), Vec2::new(band.right() - x - 6.0, 14.0)), lanes_area, (g.id, g.mute), t.ink, t.ink, &GROUP_PAN(g.pan), None) {
                     actions.push(Action::Run(starfire_engine::Command::SetGroup { group: g.name.clone(), name: None, db: None, pan: Some(pan), mute: None, solo: None, folded: None }));
                 }
             }
@@ -660,30 +727,33 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
             let col = Rect::from_min_size(Pos2::new(col_x(col_ix[first]), heads_top), Vec2::new(col_w, HEADER_H));
             let mut x = col.center().x - 6.0 * (members.len() as f32 - 1.0);
             for &m in &members {
-                painter.rect_filled(Rect::from_center_size(Pos2::new(x, col.top() + 14.0), Vec2::new(9.0, 5.0)), CornerRadius::same(3), track_color(t, &s.tracks[m]));
+                painter.rect_filled(Rect::from_center_size(Pos2::new(x, col.top() + 9.0), Vec2::new(9.0, 4.0)), CornerRadius::same(3), track_color(t, &s.tracks[m]));
                 x += 12.0;
             }
             let names = members.iter().map(|m| s.tracks[*m].name.as_str()).collect::<Vec<_>>().join(", ");
-            let galley = ui.painter().layout(names, fonts::ui(11.0), t.text, col_w - 10.0);
-            painter.with_clip_rect(Rect::from_min_size(Pos2::new(col.left(), col.top() + 22.0), Vec2::new(col_w, 34.0)).intersect(lanes_area)).galley(Pos2::new(col.center().x - galley.size().x / 2.0, col.top() + 24.0), galley, t.text);
-            let btns = Rect::from_center_size(Pos2::new(col.center().x, col.top() + 70.0), Vec2::new(48.0, 20.0));
+            let names_ink = t.text;
+            let galley = ui.painter().layout_no_wrap(names, fonts::ui(11.0), names_ink);
+            let nx = if galley.size().x <= col_w - 10.0 { col.center().x - galley.size().x / 2.0 } else { col.left() + 5.0 };
+            painter.with_clip_rect(Rect::from_min_max(Pos2::new(col.left() + 5.0, col.top() + 12.0), Pos2::new(col.right() - 5.0, col.top() + 30.0)).intersect(lanes_area)).galley(Pos2::new(nx, col.top() + 21.0 - galley.size().y / 2.0), galley, names_ink);
+            let btns = Rect::from_center_size(Pos2::new(col.center().x, col.top() + 38.0), Vec2::new(41.0, 16.0));
             ui.scope_builder(egui::UiBuilder::new().max_rect(btns), |ui| {
                 ui.set_clip_rect(ui.clip_rect().intersect(lanes_area));
-                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.spacing_mut().item_spacing.x = 3.0;
+                ui.spacing_mut().interact_size.y = 16.0;
                 ui.horizontal(|ui| {
-                    if widgets::square(ui, t, "M", g.mute, t.blue).on_hover_text("Mute the group").clicked() {
+                    if widgets::square(ui, t, "M", g.mute, t.accent).on_hover_text("Mute the group").clicked() {
                         actions.push(Action::Run(starfire_engine::Command::SetGroup { group: g.name.clone(), name: None, db: None, pan: None, mute: Some(!g.mute), solo: None, folded: None }));
                     }
-                    if widgets::square(ui, t, "S", g.solo, t.accent).on_hover_text("Solo the group: all its tracks play").clicked() {
+                    if widgets::square(ui, t, "S", g.solo, t.ok).on_hover_text("Solo the group: all its tracks play").clicked() {
                         actions.push(Action::Run(starfire_engine::Command::SetGroup { group: g.name.clone(), name: None, db: None, pan: None, mute: None, solo: Some(!g.solo), folded: None }));
                     }
                 });
             });
-            let w = (col_w - 16.0).max(40.0);
-            if let Some(db) = header_slider(ui, painter, t, Rect::from_center_size(Pos2::new(col.center().x, col.top() + 96.0), Vec2::new(w, 18.0)), lanes_area, (g.id, g.mute), color, &GROUP_LEVEL(g.gain_db), None) {
+            let w = (col_w - 16.0).clamp(40.0, 90.0);
+            if let Some(db) = header_slider(ui, painter, t, Rect::from_center_size(Pos2::new(col.center().x, col.top() + 63.5), Vec2::new(w, 23.0)), lanes_area, (g.id, g.mute), color, t.dim, &GROUP_LEVEL(g.gain_db), None) {
                 actions.push(Action::Run(starfire_engine::Command::SetGroup { group: g.name.clone(), name: None, db: Some(db), pan: None, mute: None, solo: None, folded: None }));
             }
-            if let Some(pan) = header_slider(ui, painter, t, Rect::from_center_size(Pos2::new(col.center().x, col.top() + 119.0), Vec2::new(w, 18.0)), lanes_area, (g.id, g.mute), color, &GROUP_PAN(g.pan), None) {
+            if let Some(pan) = header_slider(ui, painter, t, Rect::from_center_size(Pos2::new(col.center().x, col.top() + 93.5), Vec2::new(w, 23.0)), lanes_area, (g.id, g.mute), color, t.dim, &GROUP_PAN(g.pan), None) {
                 actions.push(Action::Run(starfire_engine::Command::SetGroup { group: g.name.clone(), name: None, db: None, pan: Some(pan), mute: None, solo: None, folded: None }));
             }
         }
@@ -722,7 +792,7 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
         };
         // Outline where it would go.
         let hl = |r: Rect| {
-            lane_painter.rect_stroke(r, CornerRadius::same(10), Stroke::new(2.0, t.accent), egui::StrokeKind::Inside);
+            lane_painter.rect_stroke(r, CornerRadius::same(3), Stroke::new(2.0, t.accent), egui::StrokeKind::Inside);
         };
         match target {
             Some(Drop::Group(g)) => {
@@ -737,11 +807,11 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
             }
             None => {}
         }
-        let galley = ui.painter().layout_no_wrap(label, fonts::semi(12.0), t.bg);
+        let galley = ui.painter().layout_no_wrap(label, fonts::semi(12.0), t.ink);
         let r = Rect::from_min_size(p + Vec2::new(14.0, 10.0), galley.size() + Vec2::new(16.0, 8.0));
         let fg = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("track_drag_label")));
-        fg.rect_filled(r, CornerRadius::same(6), if target.is_some() { t.accent } else { t.dim });
-        fg.galley(r.min + Vec2::new(8.0, 4.0), galley, t.bg);
+        fg.rect_filled(r, CornerRadius::same(3), if target.is_some() { t.accent } else { t.dim });
+        fg.galley(r.min + Vec2::new(8.0, 4.0), galley, t.ink);
         if dropped.is_some() {
             use starfire_engine::Command;
             match target {
@@ -756,18 +826,71 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
         }
     }
 
+    // ── Sliding a track by its grip: an accent line shows the gap it would go to ──────────────
+    if let Some(i) = sliding.or(slid)
+        && let Some(p) = ui.input(|inp| inp.pointer.latest_pos())
+    {
+        let tr = &s.tracks[i];
+        let group_at = |c: usize| match cols.get(c) {
+            Some(Col::Track(j)) => s.tracks[*j].group_id,
+            Some(Col::Folded(g)) => Some(*g),
+            None => None,
+        };
+        // The gap between columns nearest the pointer (0 = before the first column).
+        let mut gap = (((p.x - lanes_area.left() + off) / col_w).round().max(0.0) as usize).min(cols.len());
+        match tr.group_id {
+            // A grouped track stays inside its group.
+            Some(g) => {
+                let a = (0..cols.len()).find(|c| group_at(*c) == Some(g)).unwrap_or(0);
+                let z = (0..cols.len()).rfind(|c| group_at(*c) == Some(g)).map_or(cols.len(), |c| c + 1);
+                gap = gap.clamp(a, z);
+            }
+            // An ungrouped one goes to the nearer edge of a group it is over.
+            None => {
+                if gap > 0 && gap < cols.len() && group_at(gap).is_some() && group_at(gap - 1) == group_at(gap) {
+                    let g = group_at(gap);
+                    let a = (0..cols.len()).find(|c| group_at(*c) == g).unwrap_or(gap);
+                    let z = (0..cols.len()).rfind(|c| group_at(*c) == g).map_or(gap, |c| c + 1);
+                    gap = if gap - a <= z - gap { a } else { z };
+                }
+            }
+        }
+        let first_in = |c: usize| match cols.get(c) {
+            Some(Col::Track(j)) => Some(*j),
+            Some(Col::Folded(g)) => s.tracks.iter().position(|x| x.group_id == Some(*g)),
+            None => None,
+        };
+        let before = first_in(gap);
+        let stays = gap == col_ix[i] || gap == col_ix[i] + 1;
+        let label = match (stays, before) {
+            (true, _) => tr.name.clone(),
+            (false, Some(j)) => format!("{} → before {}", tr.name, s.tracks[j].name),
+            (false, None) => format!("{} → to the end", tr.name),
+        };
+        if !stays {
+            let x = col_x(gap).clamp(lanes_area.left() + 1.5, lanes_area.right() - 1.5);
+            lane_painter.line_segment([Pos2::new(x, heads_top + 2.0), Pos2::new(x, rect.bottom() - 4.0)], Stroke::new(3.0, t.accent));
+        }
+        lane_painter.rect_filled(Rect::from_min_size(Pos2::new(col_x(col_ix[i]), heads_top), Vec2::new(col_w, HEADER_H)), CornerRadius::ZERO, t.accent.gamma_multiply(0.10));
+        let galley = ui.painter().layout_no_wrap(label, fonts::semi(12.0), t.ink);
+        let r = Rect::from_min_size(p + Vec2::new(14.0, 10.0), galley.size() + Vec2::new(16.0, 8.0));
+        let fg = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("track_slide_label")));
+        fg.rect_filled(r, CornerRadius::same(3), if stays { t.dim } else { t.accent });
+        fg.galley(r.min + Vec2::new(8.0, 4.0), galley, t.ink);
+        if slid.is_some() && !stays {
+            actions.push(Action::Run(starfire_engine::Command::MoveTrack { track: tr.name.clone(), before: before.map(|j| s.tracks[j].name.clone()) }));
+        }
+    }
+
     if v.rec.is_some() {
         let x = col_x(cols.len());
         let col = Rect::from_min_size(Pos2::new(x, heads_top), Vec2::new(col_w, HEADER_H));
         if col.right() >= lanes_area.left() && col.left() <= lanes_area.right() {
-            let b = Rect::from_center_size(col.center(), Vec2::new((col_w - 16.0).max(40.0), 92.0));
+            let b = Rect::from_center_size(col.center(), Vec2::new((col_w - 16.0).clamp(40.0, 110.0), 26.0));
             let r = ui.interact(b.intersect(lanes_area), ui.make_persistent_id("add_track"), Sense::click()).on_hover_text("Add a track to record on (guitar, bass or vocal)");
             let hot = r.hovered();
-            if hot {
-                lane_painter.rect_filled(b, CornerRadius::same(10), t.accent.gamma_multiply(0.08));
-            }
-            dashed_rect(&lane_painter, b, Stroke::new(1.5, t.accent.gamma_multiply(if hot { 1.0 } else { 0.7 })));
-            lane_painter.text(b.center(), Align2::CENTER_CENTER, "+ Track", fonts::semi(13.0), t.accent);
+            crate::fl::button(&lane_painter, t, b, crate::fl::R, crate::fl::Face::Up, hot);
+            lane_painter.text(b.center(), Align2::CENTER_CENTER, "+ Track", fonts::semi(13.0), t.text);
             if r.clicked() {
                 actions.push(Action::AddTrack);
             }
@@ -778,30 +901,34 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
     let len = s.length_s.max(1.0);
     let y_of = |sec: f64| body.top() + (sec / len) as f32 * body.height();
     let lanes_left = rect.left() + MAP_W;
-    for (i, tr) in s.tracks.iter().enumerate() {
+    // The lanes: 4-bar bands, alternately `bg` and a shade lighter.
+    let band2 = crate::theme::rgb(0x34444e);
+    lane_painter.rect_filled(Rect::from_min_max(Pos2::new(lanes_left, header.bottom()), rect.max), CornerRadius::ZERO, t.bg);
+    {
+        let bars = s.bar_count();
+        let mut b = 5;
+        while b <= bars {
+            let (ya, yz) = (y_of(s.bar_to_s(b as f64)).round(), y_of(s.bar_to_s((b + 4).min(bars + 1) as f64)).round());
+            lane_painter.rect_filled(Rect::from_min_max(Pos2::new(lanes_left, ya), Pos2::new(rect.right(), yz)), CornerRadius::ZERO, band2);
+            b += 8;
+        }
+    }
+    for (i, _) in s.tracks.iter().enumerate() {
         let x = lanes_left + col_ix[i] as f32 * col_w - off;
-        let bg = if Some(tr.id) == v.analysed || Some(tr.id) == armed {
-            t.raised
-        } else {
-            t.bg
-        };
-        lane_painter.rect_filled(
-            Rect::from_min_size(Pos2::new(x, body.top()), Vec2::new(col_w, body.height())),
-            CornerRadius::ZERO,
-            bg,
-        );
+        let xr = (x + col_w).round();
+        lane_painter.rect_filled(Rect::from_min_max(Pos2::new(xr - 1.0, header.bottom()), Pos2::new(xr, rect.bottom())), CornerRadius::ZERO, Color32::from_black_alpha(56));
     }
     // Each group's edges run down the lanes, so its tracks read as one container.
     for g in &s.groups {
         let ms: Vec<usize> = (0..s.tracks.len()).filter(|k| s.tracks[*k].group_id == Some(g.id)).collect();
         if let (Some(a), Some(z)) = (ms.first(), ms.last()) {
-            let c = track_color(t, &s.tracks[*a]).gamma_multiply(0.3);
+            let c = GROUP_COLOR.gamma_multiply(0.3);
             for x in [lanes_left + col_ix[*a] as f32 * col_w - off + 1.0, lanes_left + (col_ix[*z] + 1) as f32 * col_w - off - 1.0] {
                 lane_painter.line_segment([Pos2::new(x, header.bottom()), Pos2::new(x, body.bottom())], Stroke::new(1.0, c));
             }
         }
     }
-    // Bar lines across the lanes: faint every bar, stronger on each 4-bar phrase.
+    // Bar lines across the lanes: one crisp pixel at the top of every bar.
     let bars = s.bar_count();
     let bpb = s.beats_per_bar.max(1);
     let bar_px = body.height() * (s.bar_s() / len) as f32;
@@ -811,10 +938,8 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
         if !phrase && bar_px < 6.0 {
             continue;
         }
-        painter.line_segment(
-            [Pos2::new(lanes_left, y), Pos2::new(rect.right(), y)],
-            Stroke::new(1.0, t.text.gamma_multiply(if phrase { 0.07 } else { 0.03 })),
-        );
+        let y = y.round();
+        painter.rect_filled(Rect::from_min_max(Pos2::new(lanes_left, y), Pos2::new(rect.right(), y + 1.0)), CornerRadius::ZERO, Color32::from_black_alpha(56));
     }
     // Loop band.
     if let Some((a, z)) = v.loop_bars {
@@ -822,125 +947,84 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
         painter.rect_filled(
             Rect::from_min_max(Pos2::new(lanes_left, ya), Pos2::new(rect.right(), yz)),
             CornerRadius::ZERO,
-            t.accent.gamma_multiply(0.07),
+            t.accent.gamma_multiply(0.09),
         );
-        for y in [ya, yz] {
-            dashed(
-                &painter,
-                Pos2::new(lanes_left, y),
-                Pos2::new(rect.right(), y),
-                Stroke::new(1.5, t.accent),
-            );
-        }
     }
     // Section map.
     let looping = v.loop_bars;
     for (k, sec) in s.sections.iter().enumerate() {
         let (y0, y1) = (
-            y_of(s.bar_to_s(sec.start_bar)) + 2.0,
-            y_of(s.bar_to_s(sec.end_bar)) - 2.0,
+            y_of(s.bar_to_s(sec.start_bar)) + 1.0,
+            y_of(s.bar_to_s(sec.end_bar)) - 1.0,
         );
         if y1 - y0 < 4.0 {
             continue;
         }
         let col = section_color(t, &sec.name, k);
         let r = Rect::from_min_max(
-            Pos2::new(rect.left() + 8.0, y0),
+            Pos2::new(rect.left() + 6.0, y0),
             Pos2::new(rect.left() + CARDS_R, y1),
         );
-        let active = looping.is_some_and(|(a, z)| same_line(a, sec.start_bar) && same_line(z, sec.end_bar));
-        painter.rect_filled(
-            r,
-            CornerRadius::same(10),
-            col.gamma_multiply(if active { 0.3 } else { 0.1 }),
-        );
+        let active = looping.is_some_and(|(a, z)| (sec.start_bar > a || same_line(a, sec.start_bar)) && (sec.end_bar < z || same_line(z, sec.end_bar)));
+        // A header strip in the section's colour over a tinted body.
+        painter.rect_filled(r, CornerRadius::same(3), crate::theme::mix(t.map, col, 0.32));
+        let head = Rect::from_min_max(r.min, Pos2::new(r.right(), (r.top() + 17.0).min(r.bottom())));
+        let whole = head.height() >= r.height() - 0.5;
+        painter.rect_filled(head, if whole { CornerRadius::same(3) } else { CornerRadius { nw: 3, ne: 3, sw: 0, se: 0 } }, col);
+        if head.height() >= 11.0 {
+            painter.with_clip_rect(head).text(Pos2::new(r.left() + 6.0, head.center().y), Align2::LEFT_CENTER, &sec.name, fonts::bold(12.0), t.ink);
+        }
+        let body_clip = painter.with_clip_rect(r.shrink(2.0));
+        if r.height() >= 34.0 {
+            body_clip.text(Pos2::new(r.left() + 6.0, r.top() + 26.0), Align2::LEFT_CENTER, sec.span(bpb), fonts::mono(11.0), t.text);
+        }
+        if r.height() >= 50.0 && !sec.note.is_empty() {
+            body_clip.text(Pos2::new(r.left() + 6.0, r.top() + 41.0), Align2::LEFT_CENTER, &sec.note, fonts::ui(11.0), t.dim);
+        }
         if active {
-            painter.rect_stroke(
-                r,
-                CornerRadius::same(10),
-                Stroke::new(2.0, col.gamma_multiply(0.9)),
-                egui::StrokeKind::Inside,
-            );
-        }
-        let ink = if active { t.bright } else { col };
-        let ink2 = if active { t.bright } else { t.dim };
-        if r.height() >= 22.0 {
-            painter.text(
-                Pos2::new(r.left() + 14.0, r.top() + 18.0),
-                Align2::LEFT_CENTER,
-                &sec.name,
-                fonts::heading(16.0),
-                ink,
-            );
-        }
-        if r.height() >= 44.0 {
-            painter.text(
-                Pos2::new(r.left() + 14.0, r.top() + 37.0),
-                Align2::LEFT_CENTER,
-                sec.span(bpb),
-                fonts::mono_medium(11.0),
-                ink2,
-            );
-        }
-        if r.height() >= 70.0 && !sec.note.is_empty() {
-            painter.text(
-                Pos2::new(r.left() + 14.0, r.top() + 55.0),
-                Align2::LEFT_CENTER,
-                &sec.note,
-                fonts::ui(12.0),
-                ink2,
-            );
+            painter.rect_stroke(r, CornerRadius::same(3), Stroke::new(2.0, t.accent), egui::StrokeKind::Inside);
         }
     }
     // Bar ruler between the section cards and the lanes: a tick per bar (longer on each 4-bar
     // phrase, with its number), and beat ticks when there is room for them.
-    let ruler = Rect::from_min_max(Pos2::new(rect.left() + CARDS_R + 4.0, body.top()), Pos2::new(lanes_left - 2.0, body.bottom()));
-    painter.text(
-        Pos2::new(ruler.right() - 4.0, header.bottom() - 12.0),
-        Align2::RIGHT_CENTER,
-        "BAR",
-        fonts::mono_medium(9.0),
-        t.dim.gamma_multiply(0.8),
-    );
+    let ruler = Rect::from_min_max(Pos2::new(rect.left() + CARDS_R + 4.0, body.top()), Pos2::new(lanes_left, body.bottom()));
+    painter.line_segment([Pos2::new(ruler.left() + 0.5, header.bottom()), Pos2::new(ruler.left() + 0.5, rect.bottom())], Stroke::new(1.0, t.line));
+    painter.line_segment([Pos2::new(ruler.right() - 0.5, header.bottom()), Pos2::new(ruler.right() - 0.5, rect.bottom())], Stroke::new(1.0, t.line));
+    if let Some((a, z)) = v.loop_bars {
+        let band = Rect::from_min_max(Pos2::new(ruler.left() + 1.0, y_of(s.bar_to_s(a))), Pos2::new(ruler.right() - 1.0, y_of(s.bar_to_s(z))));
+        painter.rect_filled(band, CornerRadius::ZERO, t.accent.gamma_multiply(0.35));
+    }
     let beat_px = bar_px / bpb as f32;
     let label_every = if bar_px >= 14.0 { 4 } else { 8 };
+    let tick_x = ruler.right() - 1.0;
     for b in 1..=bars + 1 {
-        let y = y_of(s.bar_to_s(b as f64));
+        let y = y_of(s.bar_to_s(b as f64)).floor() + 0.5;
         let phrase = (b - 1) % 4 == 0;
-        let len_px = if phrase { 12.0 } else { 7.0 };
-        painter.line_segment(
-            [Pos2::new(ruler.right() - len_px, y), Pos2::new(ruler.right(), y)],
-            Stroke::new(1.0, t.dim.gamma_multiply(if phrase { 0.9 } else { 0.5 })),
-        );
-        if beat_px >= 4.0 && b <= bars {
+        if phrase || bar_px >= 4.0 {
+            let len_px = if phrase { 14.0 } else { 7.0 };
+            painter.line_segment([Pos2::new(tick_x - len_px, y), Pos2::new(tick_x, y)], Stroke::new(1.0, t.dim.gamma_multiply(if phrase { 0.9 } else { 0.5 })));
+        }
+        if beat_px >= 6.0 && b <= bars {
             for k in 1..bpb {
                 let yb = y_of(s.bar_to_s(b as f64 + k as f64 / bpb as f64));
-                painter.line_segment(
-                    [Pos2::new(ruler.right() - 3.0, yb), Pos2::new(ruler.right(), yb)],
-                    Stroke::new(1.0, t.dim.gamma_multiply(0.3)),
-                );
+                painter.line_segment([Pos2::new(tick_x - 3.0, yb), Pos2::new(tick_x, yb)], Stroke::new(1.0, t.dim.gamma_multiply(0.3)));
             }
         }
         if (b - 1) % label_every == 0 && b <= bars {
-            painter.text(
-                Pos2::new(ruler.right() - 15.0, y),
-                Align2::RIGHT_CENTER,
-                b.to_string(),
-                fonts::mono_medium(10.0),
-                t.dim,
-            );
+            painter.text(Pos2::new(ruler.left() + 5.0, y + 2.0), Align2::LEFT_TOP, b.to_string(), fonts::mono(11.0), t.text);
         }
     }
 
     // Clips: a box per clip, its waveform as one horizontal quad per pixel row (from the peak
     // cache), shaped by its fades. Gaps where audio was cut out stay empty.
     let mut mesh = Mesh::default();
+    let mut strips: Vec<(Rect, String, Color32)> = Vec::new();
     let rows = body.height().max(1.0) as usize;
     let dt = len / rows as f64;
     for (i, tr) in s.tracks.iter().enumerate() {
         let color = track_color(t, tr);
-        let x0 = lanes_left + col_ix[i] as f32 * col_w - off + 4.0;
-        let w = col_w - 8.0;
+        let x0 = lanes_left + col_ix[i] as f32 * col_w - off + 1.0;
+        let w = col_w - 3.0;
         if x0 + w < lanes_area.left() || x0 > lanes_area.right() {
             continue;
         }
@@ -950,6 +1034,42 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
             .selection
             .filter(|sel| sel.track == tr.id && !sel.is_range())
             .and_then(|sel| clip_edit::at(tr.clips(), sel.a_s, 0.0));
+        // Rendering ahead: a faint green wash from the top of the lane down to where the
+        // render has got to, with a thin leading edge.
+        if let Some((_, p, a)) = v.rendered.iter().find(|r| r.0 == tr.id) {
+            let y = y_of(*p as f64 * len).clamp(body.top(), body.bottom());
+            lane_painter.rect_filled(Rect::from_min_max(Pos2::new(x0, body.top()), Pos2::new(x0 + w, y)), CornerRadius::ZERO, t.ok.gamma_multiply(0.10 * a));
+            if *p < 1.0 {
+                lane_painter.rect_filled(Rect::from_min_max(Pos2::new(x0, y - 1.0), Pos2::new(x0 + w, y)), CornerRadius::ZERO, t.ok.gamma_multiply(0.45 * a));
+            }
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+        }
+        // Drum notes: a tick per hit, across the lane by what it hits (kick left … cymbals
+        // right), brighter the harder.
+        if tr.is_midi()
+            && let Some(first) = tr.notes().iter().map(|n| n.t_s).reduce(f64::min)
+        {
+            // The part as one clip, from the bar of its first hit to the end of the song.
+            let from = s.bar_to_s(s.s_to_bar(first).floor().max(1.0));
+            let r = Rect::from_min_max(Pos2::new(x0, y_of(from) + 1.0), Pos2::new(x0 + w, body.bottom() - 1.0));
+            let k = if dimmed { 0.5 } else { 1.0 };
+            lane_painter.rect_filled(r, CornerRadius::same(3), crate::theme::mix(t.bg, color, 0.38 * k));
+            if r.height() >= 28.0 {
+                strips.push((Rect::from_min_max(r.min, Pos2::new(r.right(), r.top() + 13.0)), tr.name.clone(), crate::theme::mix(t.bg, color, k)));
+            }
+            let tick = crate::theme::mix(color, Color32::WHITE, 0.6);
+            let (top, bottom) = (r.top() + 14.0, r.bottom());
+            let half = (w * 0.067).max(3.0);
+            for n in tr.notes() {
+                let y = y_of(n.t_s);
+                if y < top || y > bottom {
+                    continue;
+                }
+                let cx = x0 + half + 3.0 + (w - 2.0 * half - 6.0) * drum_column(n.key);
+                let a = if dimmed { 0.35 } else { 0.45 + 0.55 * n.vel as f32 / 127.0 };
+                lane_painter.rect_filled(Rect::from_min_max(Pos2::new(cx - half, y - 1.0), Pos2::new(cx + half, y + 1.0)), CornerRadius::ZERO, tick.gamma_multiply(a));
+            }
+        }
         for (ci, c) in tr.clips().iter().enumerate() {
             let (ya, yb) = (y_of(c.start_s), y_of(c.end_s()));
             let r = Rect::from_min_max(
@@ -957,19 +1077,21 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
                 Pos2::new(x0 + w, (yb - 1.0).max(ya + 2.0)),
             );
             let ink = if c.mute { t.dim } else { color };
-            let radius = CornerRadius::ZERO;
-            lane_painter.rect_filled(
-                r,
-                radius,
-                ink.gamma_multiply(if c.mute { 0.06 } else { 0.12 }),
-            );
+            let radius = CornerRadius::same(3);
+            let k = if dimmed { 0.5 } else { 1.0 };
+            lane_painter.rect_filled(r, radius, crate::theme::mix(t.bg, ink, if c.mute { 0.14 } else { 0.38 * k }));
+            // Its name on a strip of the colour, when there is room.
+            if r.height() >= 28.0 {
+                let name = match c.take {
+                    Some(k) => tr.takes.iter().find(|x| x.id == k).map(|x| format!("Take {}", x.number)).unwrap_or_else(|| tr.name.clone()),
+                    None => tr.name.clone(),
+                };
+                strips.push((Rect::from_min_max(r.min, Pos2::new(r.right(), r.top() + 13.0)), name, crate::theme::mix(t.bg, ink, if c.mute { 0.45 } else { k })));
+            }
             let selected = sel_clip == Some(ci);
-            let stroke = if selected {
-                Stroke::new(2.0, t.bright)
-            } else {
-                Stroke::new(1.0, ink.gamma_multiply(if c.mute { 0.35 } else { 0.5 }))
-            };
-            lane_painter.rect_stroke(r, radius, stroke, egui::StrokeKind::Inside);
+            if selected {
+                lane_painter.rect_stroke(r, radius, Stroke::new(2.0, t.bright), egui::StrokeKind::Inside);
+            }
             let p = match c.take {
                 Some(k) => v.take_peaks.get(&(tr.id, k)),
                 None => v.peaks.get(&tr.id),
@@ -977,13 +1099,8 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
             let Some(p) = p else {
                 continue;
             };
-            let fill = ink.gamma_multiply(if c.mute {
-                0.2
-            } else if dimmed {
-                0.25
-            } else {
-                0.8
-            });
+            let fill = crate::theme::mix(crate::theme::mix(t.bg, ink, 0.38 * k), crate::theme::mix(ink, Color32::WHITE, 0.45), if c.mute { 0.3 } else if dimmed { 0.6 } else { 1.0 });
+            let wave_top = if r.height() >= 28.0 { r.top() + 13.0 } else { r.top() };
             let row_a = (((c.start_s / len) * rows as f64).floor().max(0.0)) as usize;
             let row_b = (((c.end_s() / len) * rows as f64).ceil() as usize).min(rows);
             for row in row_a..row_b {
@@ -1005,6 +1122,10 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
                 let g = fade_gain(c, k + (t1 - t0) / 2.0) * starfire_engine::db_to_gain(c.gain_db);
                 let half = ((pk * g).sqrt() * w * 0.43).max(0.4);
                 let y = body.top() + row as f32;
+                // Inside the clip, under its name strip.
+                if y < wave_top || y + 1.0 > r.bottom() {
+                    continue;
+                }
                 mesh.add_colored_rect(
                     Rect::from_min_max(Pos2::new(mid - half, y), Pos2::new(mid + half, y + 1.0)),
                     fill,
@@ -1046,6 +1167,30 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
         }
     }
     lane_painter.add(egui::Shape::mesh(mesh));
+    // The grid again, faintly, over the clips and their waveforms, so bars can be read through a
+    // track: every fourth bar a little stronger, beats when there is room for them.
+    {
+        let beat_px = bar_px / bpb as f32;
+        let line = |y: f32, alpha: u8| {
+            let y = y.round();
+            lane_painter.rect_filled(Rect::from_min_max(Pos2::new(lanes_left, y), Pos2::new(rect.right(), y + 1.0)), CornerRadius::ZERO, Color32::from_black_alpha(alpha));
+        };
+        for b in 1..=bars + 1 {
+            let phrase = (b - 1) % 4 == 0;
+            if phrase || bar_px >= 6.0 {
+                line(y_of(s.bar_to_s(b as f64)), if phrase { 44 } else { 28 });
+            }
+            if beat_px >= 8.0 && b <= bars {
+                for k in 1..bpb {
+                    line(y_of(s.bar_to_s(b as f64 + k as f64 / bpb as f64)), 14);
+                }
+            }
+        }
+    }
+    for (r, name, fill) in strips {
+        lane_painter.rect_filled(r, CornerRadius { nw: 3, ne: 3, sw: 0, se: 0 }, fill);
+        lane_painter.with_clip_rect(r.intersect(lanes_area)).text(Pos2::new(r.left() + 4.0, r.center().y), Align2::LEFT_CENTER, name, fonts::bold(10.0), t.ink);
+    }
 
     // Record: a strip per take where a run made more than one (the picked one strong), and the
     // take being recorded as a dashed outline growing down to the playhead.
@@ -1078,8 +1223,8 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
                     lane_painter.rect_filled(r, CornerRadius::same(3), col.gamma_multiply(if picked { 0.85 } else { 0.28 }));
                     let tg = Rect::from_min_size(Pos2::new(r.center().x - 11.0, r.top() + 3.0), Vec2::new(22.0, 18.0));
                     if sw >= 14.0 && r.height() >= 24.0 {
-                        lane_painter.rect_filled(tg, CornerRadius::same(4), if picked { t.bg } else { col });
-                        lane_painter.text(tg.center(), Align2::CENTER_CENTER, k.number.to_string(), fonts::mono(11.0), if picked { col } else { t.bg });
+                        lane_painter.rect_filled(tg, CornerRadius::same(3), if picked { t.ink } else { col });
+                        lane_painter.text(tg.center(), Align2::CENTER_CENTER, k.number.to_string(), fonts::mono(11.0), if picked { col } else { t.ink });
                     }
                     strips.push((r, tr.name.clone(), k.number));
                 }
@@ -1143,15 +1288,15 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
         let y = y_of(s.bar1_offset_s);
         painter.line_segment(
             [Pos2::new(rect.left() + 8.0, y), Pos2::new(rect.right(), y)],
-            Stroke::new(2.0, t.accent),
+            Stroke::new(1.0, t.blue),
         );
         tag(
             &painter,
-            Pos2::new(rect.left() + 150.0, y + 4.0),
-            Vec2::new(98.0, 22.0),
+            Pos2::new(rect.left() + 150.0, y + 3.0),
+            Vec2::new(98.0, 18.0),
             &format!("bar 1 · {:.3}s", s.bar1_offset_s),
-            t.accent,
-            t.bg,
+            t.blue,
+            t.ink,
         );
     }
     // While the playhead is held it sits under the pointer, not where the audio has got to.
@@ -1165,19 +1310,21 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
     let py = y_of(play_s);
     painter.line_segment(
         [
-            Pos2::new(rect.left() + 8.0, py),
+            Pos2::new(rect.left() + 6.0, py),
             Pos2::new(rect.right(), py),
         ],
-        Stroke::new(2.0, t.rec),
+        Stroke::new(1.0, t.accent),
     );
+    // Its marker: a triangle pointing into the lanes.
+    painter.add(egui::Shape::convex_polygon(vec![Pos2::new(lanes_left - 7.0, py - 5.0), Pos2::new(lanes_left, py), Pos2::new(lanes_left - 7.0, py + 5.0)], t.accent, Stroke::NONE));
     let (bar, beat) = s.bar_beat(play_s);
     tag(
         &painter,
-        Pos2::new(rect.left() + 172.0, py - 11.0),
-        Vec2::new(76.0, 22.0),
+        Pos2::new(rect.left() + 180.0, py - 9.0),
+        Vec2::new(62.0, 18.0),
         &format!("{}.{}", bar.max(0), beat),
-        t.rec,
-        t.bg,
+        t.accent,
+        t.ink,
     );
 
     // Horizontal scrollbar, only when the lanes don't fit.
@@ -1209,12 +1356,12 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
                 * max_off)
                 .clamp(0.0, max_off);
         }
-        painter.rect_filled(track, CornerRadius::same(6), t.panel);
+        painter.rect_filled(track, CornerRadius::same(3), t.inp);
         let hot = r.hovered() || r.dragged();
         painter.rect_filled(
             thumb,
-            CornerRadius::same(6),
-            if hot { t.dim } else { t.line },
+            CornerRadius::same(3),
+            if hot { t.l2 } else { t.b1 },
         );
         bar_hit = Some(track);
     }
@@ -1389,7 +1536,7 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
                         Vec2::new(124.0, 22.0),
                         &fmt_position(bar, bpb),
                         t.accent,
-                        t.bg,
+                        t.ink,
                     );
                     if resp.drag_stopped() {
                         let now = if start { sec.start_bar } else { sec.end_bar };
@@ -1427,7 +1574,7 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
                         Vec2::new(68.0, 22.0),
                         &format!("{bar}.{beat}"),
                         t.accent,
-                        t.bg,
+                        t.ink,
                     );
                 }
                 if resp.drag_stopped() {
@@ -1478,8 +1625,17 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
         let bar = s.s_to_bar(sec_s);
         if pos.x < rect.left() + MAP_W {
             if let Some(sec) = s.section_at_bar(bar) {
-                actions.push(Action::LoopSection(sec.name.clone()));
-                actions.push(Action::Locate(sec.start_bar));
+                // Shift: from the section clicked first (or the loop there is) through this one.
+                let anchor_id = gesture_id.with("loop_anchor");
+                let anchor = ui.data(|d| d.get_temp::<(f64, f64)>(anchor_id)).or(v.loop_bars);
+                match anchor.filter(|_| ui.input(|i| i.modifiers.shift)) {
+                    Some((a, z)) => actions.push(Action::Loop(a.min(sec.start_bar), z.max(sec.end_bar))),
+                    None => {
+                        ui.data_mut(|d| d.insert_temp(anchor_id, (sec.start_bar, sec.end_bar)));
+                        actions.push(Action::LoopSection(sec.name.clone()));
+                        actions.push(Action::Locate(sec.start_bar));
+                    }
+                }
             }
         } else {
             // To the nearest beat (Shift: exactly where clicked).
@@ -1592,7 +1748,7 @@ fn context_menu(
                 }
                 let ok = !name.trim().is_empty() && !taken;
                 let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                let split = ui.add_enabled(ok, egui::Button::new("Split")).clicked() || (ok && enter);
+                let split = crate::widgets::hw_button(ui, &crate::theme::FL, "Split", None, false, 30.0, ok).clicked() || (ok && enter);
                 ui.data_mut(|d| d.insert_temp(name_id, name.clone()));
                 if split {
                     actions.push(Action::Run(Command::SplitSection { at_bar: bar.into(), name: name.trim().to_string(), snap: Snap::Off }));
@@ -1617,7 +1773,7 @@ fn context_menu(
                     let field = ui.add(egui::TextEdit::singleline(&mut new_name).hint_text("Section name").desired_width(190.0));
                     let ok = !new_name.trim().is_empty() && new_name.trim() != name && !taken;
                     let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    rename = ui.add_enabled(ok, egui::Button::new("Rename")).clicked() || (ok && enter);
+                    rename = crate::widgets::hw_button(ui, &crate::theme::FL, "Rename", None, false, 30.0, ok).clicked() || (ok && enter);
                 });
                 if taken {
                     ui.label(format!("There is already a section called “{}”.", new_name.trim()));
@@ -1676,13 +1832,25 @@ fn context_menu(
 }
 
 /// "121" or "120.5".
+/// Where a General MIDI drum note's ticks sit across a drum lane (0 left … 1 right).
+pub fn drum_column(key: u8) -> f32 {
+    match key {
+        35 | 36 => 0.1,
+        37..=40 => 0.27,
+        42 | 44 | 46 => 0.44,
+        41 | 43 | 45 | 47 | 48 | 50 => 0.62,
+        49 | 51..=53 | 55 | 57 | 59 => 0.86,
+        _ => 0.5,
+    }
+}
+
 fn fmt_bpm(bpm: f64) -> String {
     starfire_engine::fmt_bar((bpm * 10.0).round() / 10.0)
 }
 
 fn tag(p: &egui::Painter, min: Pos2, size: Vec2, text: &str, fill: Color32, fg: Color32) {
     let r = Rect::from_min_size(min, size);
-    p.rect_filled(r, CornerRadius::same(6), fill);
+    p.rect_filled(r, CornerRadius::same(3), fill);
     p.text(
         r.center(),
         Align2::CENTER_CENTER,
@@ -1708,15 +1876,6 @@ fn dashed_rect(p: &egui::Painter, r: Rect, stroke: Stroke) {
     seg(r.right_top(), r.right_bottom());
     seg(r.right_bottom(), r.left_bottom());
     seg(r.left_bottom(), r.left_top());
-}
-
-fn dashed(p: &egui::Painter, a: Pos2, b: Pos2, stroke: Stroke) {
-    let mut x = a.x;
-    while x < b.x {
-        let e = (x + 6.0).min(b.x);
-        p.line_segment([Pos2::new(x, a.y), Pos2::new(e, a.y)], stroke);
-        x += 11.0;
-    }
 }
 
 #[cfg(test)]

@@ -14,7 +14,7 @@ pub mod diag;
 use arc_swap::ArcSwap;
 use starfire_devices::ToneProcessor;
 use starfire_engine::record::Capture;
-use starfire_engine::render::{RenderState, Transport, render_block_at, safety};
+use starfire_engine::render::{RenderState, Transport, render_block_full, safety};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
@@ -200,7 +200,32 @@ impl jack::ProcessHandler for Process {
         let r = self.out_r.as_mut_slice(ps);
         let recording = self.capture.is_some() && self.guitar.is_some() && self.transport.recording() && l.len() <= self.positions.len();
         let n_out = l.len();
-        render_block_at(&state, &self.transport, l, r, if recording { Some(&mut self.positions[..n_out]) } else { None });
+        // Keyboard MIDI: note-ons, as drum hits.
+        self.midi_events.clear();
+        if let Some(port) = &self.midi_in {
+            for m in port.iter(ps) {
+                if let [st, key, vel, ..] = *m.bytes
+                    && st & 0xf0 == 0x90
+                    && vel > 0
+                    && self.midi_events.len() < self.midi_events.capacity()
+                {
+                    self.midi_events.push(starfire_plugins::Event { at: (m.time as usize).min(n_out.saturating_sub(1)) as u32, data: [0x99, key & 0x7f, vel & 0x7f] });
+                }
+            }
+        }
+        let want_positions = (recording || !state.midi.is_empty()) && n_out <= self.positions.len();
+        render_block_full(&state, &self.transport, l, r, if want_positions { Some(&mut self.positions[..n_out]) } else { None }, &self.midi_events);
+        // Recording a MIDI track: each note at the song frame the player heard when they hit it
+        // (one round trip back: the block's input wait plus the output's way to the ears).
+        if self.transport.recording() && want_positions && let Some(tx) = self.midi_rec.as_mut() {
+            let lat = Latency::for_buffer(n_out as u32).round_trip_frames as u64;
+            for e in &self.midi_events {
+                let p = self.positions[e.at as usize];
+                if p < starfire_engine::record::LEAD {
+                    let _ = tx.push((p.saturating_sub(lat), e.data[1], e.data[2]));
+                }
+            }
+        }
         if !recording && let Some(c) = self.capture.as_mut() {
             c.idle();
         }
@@ -257,6 +282,9 @@ struct Process {
     /// Recording: the song frame each output sample played, and where the input goes.
     positions: Vec<u64>,
     capture: Option<Capture>,
+    midi_in: Option<jack::Port<jack::MidiIn>>,
+    midi_events: Vec<starfire_plugins::Event>,
+    midi_rec: Option<rtrb::Producer<(u64, u8, u8)>>,
     render: Arc<ArcSwap<RenderState>>,
     transport: Arc<Transport>,
     shared: Arc<Shared>,
@@ -271,6 +299,8 @@ pub struct Audio {
     error: Option<String>,
     /// The capture port the guitar input is connected to, if any.
     guitar_port: Option<String>,
+    /// The MIDI devices connected to the MIDI input.
+    midi_ports: Vec<String>,
 }
 
 /// The guitar side of [`Audio::start`]: the tone chain and which capture port to listen to (a
@@ -282,23 +312,29 @@ pub struct Guitar {
     pub capture: Option<Capture>,
 }
 
+/// The MIDI side of [`Audio::start`]: where notes played while recording go
+/// ([`starfire_engine::Engine::midi_capture`]).
+pub struct MidiIn {
+    pub record: rtrb::Producer<(u64, u8, u8)>,
+}
+
 impl Audio {
     /// Starts the JACK client and connects it to the interface (Scarlett Pro Audio outputs when
     /// present, otherwise the first physical playback ports). Never fails: without audio the app
     /// still runs and the status says why.
-    pub fn start(render: Arc<ArcSwap<RenderState>>, transport: Arc<Transport>, frames: u32, guitar: Option<Guitar>) -> Audio {
+    pub fn start(render: Arc<ArcSwap<RenderState>>, transport: Arc<Transport>, frames: u32, guitar: Option<Guitar>, midi: Option<MidiIn>) -> Audio {
         let shared = Arc::new(Shared { xruns: AtomicUsize::new(0), buffer: AtomicU32::new(0), max_ns: AtomicU64::new(0), late: AtomicUsize::new(0), cycles: AtomicU64::new(0), rate: AtomicU32::new(48_000) });
-        match Self::try_start(render, transport, frames, shared.clone(), guitar) {
-            Ok((client, device, rate, guitar_port)) => Audio { client: Some(client), shared, device, sample_rate: rate, error: None, guitar_port },
+        match Self::try_start(render, transport, frames, shared.clone(), guitar, midi) {
+            Ok((client, device, rate, guitar_port, midi_ports)) => Audio { client: Some(client), shared, device, sample_rate: rate, error: None, guitar_port, midi_ports },
             Err(e) => {
                 log::error!("audio: {e}");
-                Audio { client: None, shared, device: String::new(), sample_rate: 0, error: Some(e.to_string()), guitar_port: None }
+                Audio { client: None, shared, device: String::new(), sample_rate: 0, error: Some(e.to_string()), guitar_port: None, midi_ports: Vec::new() }
             }
         }
     }
 
     #[allow(clippy::type_complexity)]
-    fn try_start(render: Arc<ArcSwap<RenderState>>, transport: Arc<Transport>, frames: u32, shared: Arc<Shared>, guitar: Option<Guitar>) -> Result<(jack::AsyncClient<Notes, Process>, String, u32, Option<String>), Error> {
+    fn try_start(render: Arc<ArcSwap<RenderState>>, transport: Arc<Transport>, frames: u32, shared: Arc<Shared>, guitar: Option<Guitar>, midi: Option<MidiIn>) -> Result<(jack::AsyncClient<Notes, Process>, String, u32, Option<String>, Vec<String>), Error> {
         // PipeWire's JACK takes the period from here when the client connects.
         // SAFETY: called once at startup before audio or other threads read the environment.
         unsafe { std::env::set_var("PIPEWIRE_QUANTUM", format!("{frames}/48000")) };
@@ -311,8 +347,30 @@ impl Audio {
             Some(g) => (Some(client.register_port("guitar_in", jack::AudioIn::default())?), Some(g.tone), Some(g.port), g.capture),
             None => (None, None, None, None),
         };
+        let midi_in = match client.register_port("midi_in", jack::MidiIn::default()) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                log::warn!("MIDI input: {e}");
+                None
+            }
+        };
         // Room for the largest period PipeWire will hand us; longer ones are cut (never seen).
-        let process = Process { out_l, out_r, guitar: guitar_in, tone, tone_l: vec![0.0; 8192], tone_r: vec![0.0; 8192], positions: vec![0; 8192], capture, render, transport, shared: shared.clone() };
+        let process = Process {
+            out_l,
+            out_r,
+            guitar: guitar_in,
+            tone,
+            tone_l: vec![0.0; 8192],
+            tone_r: vec![0.0; 8192],
+            positions: vec![0; 8192],
+            capture,
+            midi_in,
+            midi_events: Vec::with_capacity(256),
+            midi_rec: midi.map(|m| m.record),
+            render,
+            transport,
+            shared: shared.clone(),
+        };
         let active = client.activate_async(Notes(shared), process)?;
         let c = active.as_client();
         let me = c.name().to_string();
@@ -347,13 +405,25 @@ impl Audio {
                 log::warn!("no capture port for the guitar ({pattern})");
             }
         }
+        // Every MIDI device (keyboards, pads) plays into the MIDI input.
+        let mut midi_ports = Vec::new();
+        for src in c.ports(None, Some("8 bit raw midi"), jack::PortFlags::IS_OUTPUT | jack::PortFlags::IS_PHYSICAL) {
+            let l = src.to_lowercase();
+            if l.contains("through") || l.contains("starfire") {
+                continue;
+            }
+            match c.connect_ports_by_name(&src, &format!("{me}:midi_in")) {
+                Ok(()) => midi_ports.push(src),
+                Err(e) => log::warn!("connect {src} → midi_in: {e}"),
+            }
+        }
         // Give the realtime module a moment, then check it left a usable budget.
         std::thread::sleep(Duration::from_millis(300));
         if let Some(0) = rt_time_limit_us() {
             log::error!("the realtime time limit (RLIMIT_RTTIME) is 0: the kernel will kill STAR/FIRE; run it from `nix develop` (its PipeWire config fixes this)");
             return Err(Error::RtLimit);
         }
-        Ok((active, device, rate, guitar_port))
+        Ok((active, device, rate, guitar_port, midi_ports))
     }
 
     pub fn status(&self) -> Status {
@@ -370,9 +440,83 @@ impl Audio {
         }
     }
 
+    /// The MIDI devices playing into STAR/FIRE.
+    pub fn midi_ports(&self) -> &[String] {
+        &self.midi_ports
+    }
+
     /// The capture port the guitar comes in on.
     pub fn guitar_port(&self) -> Option<&str> {
         self.guitar_port.as_deref()
+    }
+
+    /// Every playback device: JACK client name and its first two physical audio inputs.
+    pub fn outputs(&self) -> Vec<Device> {
+        let Some(c) = &self.client else { return Vec::new() };
+        let ports = c.as_client().ports(None, Some(AUDIO), jack::PortFlags::IS_INPUT | jack::PortFlags::IS_PHYSICAL);
+        let mut out: Vec<Device> = Vec::new();
+        for p in ports {
+            let (dev, short) = p.split_once(':').unwrap_or((&p, ""));
+            if short.starts_with("monitor") {
+                continue;
+            }
+            match out.iter_mut().find(|d| d.name == dev) {
+                Some(d) => d.ports.push(p.clone()),
+                None => out.push(Device { name: dev.to_string(), label: pretty(dev), ports: vec![p.clone()] }),
+            }
+        }
+        for d in &mut out {
+            d.ports.sort();
+            d.ports.truncate(2);
+        }
+        out
+    }
+
+    /// Every physical capture port, each one a choice for the guitar input.
+    pub fn inputs(&self) -> Vec<Device> {
+        let Some(c) = &self.client else { return Vec::new() };
+        let mut ports = c.as_client().ports(None, Some(AUDIO), jack::PortFlags::IS_OUTPUT | jack::PortFlags::IS_PHYSICAL);
+        ports.retain(|p| !p.split_once(':').is_some_and(|(_, s)| s.starts_with("monitor")));
+        ports.sort();
+        ports
+            .into_iter()
+            .map(|p| {
+                let (dev, short) = p.split_once(':').unwrap_or((&p, ""));
+                Device { name: p.clone(), label: format!("{} · {}", pretty(dev), channel(short)), ports: vec![p.clone()] }
+            })
+            .collect()
+    }
+
+    /// The playback device the outputs go to now (its JACK client name), if any.
+    pub fn output_device(&self) -> Option<String> {
+        let c = self.client.as_ref()?.as_client();
+        let p = c.port_by_name(&format!("{}:out_L", c.name()))?;
+        p.get_connections().ok()?.first().and_then(|d| d.split_once(':').map(|(d, _)| d.to_string()))
+    }
+
+    /// Moves the outputs to another playback device (a name from [`Audio::outputs`]), live.
+    pub fn set_output(&mut self, device: &str) -> Result<(), String> {
+        let d = self.outputs().into_iter().find(|d| d.name == device).ok_or_else(|| format!("no playback device “{device}”"))?;
+        let c = self.client.as_ref().ok_or("audio is not running")?.as_client();
+        let me = c.name().to_string();
+        for (i, side) in ["out_L", "out_R"].iter().enumerate() {
+            let src = format!("{me}:{side}");
+            let dst = d.ports.get(i).or(d.ports.first()).ok_or("the device has no ports")?;
+            reconnect(c, &src, dst, true)?;
+        }
+        self.device = d.label;
+        log::info!("playback device → {device}");
+        Ok(())
+    }
+
+    /// Moves the guitar input to another capture port (a name from [`Audio::inputs`]), live.
+    pub fn set_input(&mut self, port: &str) -> Result<(), String> {
+        let c = self.client.as_ref().ok_or("audio is not running")?.as_client();
+        let me = c.name().to_string();
+        reconnect(c, &format!("{me}:guitar_in"), port, false)?;
+        self.guitar_port = Some(port.to_string());
+        log::info!("guitar input → {port}");
+        Ok(())
     }
 
     /// Asks PipeWire for a different period (frames per callback).
@@ -393,10 +537,85 @@ impl Audio {
     }
 }
 
+const AUDIO: &str = "32 bit float mono audio";
+
+/// A playback device (its ports, left and right) or a capture port, by JACK name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Device {
+    pub name: String,
+    pub label: String,
+    pub ports: Vec<String>,
+}
+
+/// Connects our port `ours` to `theirs` alone, dropping what it was connected to first.
+/// `ours_out` says which way the audio flows.
+fn reconnect(c: &jack::Client, ours: &str, theirs: &str, ours_out: bool) -> Result<(), String> {
+    let p = c.port_by_name(ours).ok_or_else(|| format!("no port {ours}"))?;
+    for other in p.get_connections().unwrap_or_default() {
+        let r = if ours_out { c.disconnect_ports_by_name(ours, &other) } else { c.disconnect_ports_by_name(&other, ours) };
+        if let Err(e) = r {
+            log::warn!("disconnect {ours} / {other}: {e}");
+        }
+    }
+    let r = if ours_out { c.connect_ports_by_name(ours, theirs) } else { c.connect_ports_by_name(theirs, ours) };
+    r.map_err(|e| format!("connect {ours} / {theirs}: {e}"))
+}
+
+/// A regex that matches exactly `port` (for the rig's saved input).
+pub fn exact(port: &str) -> String {
+    let mut s = String::from("^");
+    for ch in port.chars() {
+        if "\\.+*?()|[]{}^$#&-~".contains(ch) {
+            s.push('\\');
+        }
+        s.push(ch);
+    }
+    s.push('$');
+    s
+}
+
+/// A readable name for a JACK client ("alsa_output.usb-Schiit_Audio_Schiit_Modi_-00.analog-stereo"
+/// → "Schiit Audio Schiit Modi analog stereo"); descriptions pass through as they are.
+pub fn pretty(dev: &str) -> String {
+    if !dev.starts_with("alsa_") {
+        return dev.to_string();
+    }
+    let s = dev.split_once('.').map(|(_, s)| s).unwrap_or(dev);
+    let s = s.strip_prefix("usb-").or_else(|| s.strip_prefix("pci-")).unwrap_or(s);
+    let s = s.replace("-00.", " ").replace(['_', '-', '.'], " ");
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// "capture_AUX0" → "input 1", "playback_FL" → "left".
+fn channel(short: &str) -> String {
+    let s = short.split_once('_').map(|(_, s)| s).unwrap_or(short);
+    match s {
+        "FL" => "left".into(),
+        "FR" => "right".into(),
+        "MONO" => "mono".into(),
+        _ => s.strip_prefix("AUX").and_then(|n| n.parse::<u32>().ok()).map(|n| format!("input {}", n + 1)).unwrap_or_else(|| s.to_string()),
+    }
+}
+
 impl Drop for Audio {
     fn drop(&mut self) {
         if let Some(c) = self.client.take() {
             let _ = c.deactivate();
         }
+    }
+}
+
+#[cfg(test)]
+mod device_tests {
+    use super::*;
+
+    #[test]
+    fn labels() {
+        assert_eq!(pretty("alsa_output.usb-Schiit_Audio_Schiit_Modi_-00.analog-stereo"), "Schiit Audio Schiit Modi analog stereo");
+        assert_eq!(pretty("Scarlett 2i2 USB Pro"), "Scarlett 2i2 USB Pro");
+        assert_eq!(channel("capture_AUX0"), "input 1");
+        assert_eq!(channel("capture_FL"), "left");
+        assert_eq!(exact("Scarlett 2i2 USB Pro:capture_AUX1"), "^Scarlett 2i2 USB Pro:capture_AUX1$");
+        assert_eq!(exact("a.b(c)"), "^a\\.b\\(c\\)$");
     }
 }

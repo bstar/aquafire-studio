@@ -21,6 +21,9 @@ pub struct State {
     pub merge_name: String,
     pub keep_originals: bool,
     pub confirm_delete: Option<Instant>,
+    /// The Group and Merge rows are showing under the buttons.
+    pub show_group: bool,
+    pub show_merge: bool,
 }
 
 impl State {
@@ -52,6 +55,8 @@ pub struct View<'a> {
     /// Where the Mix-mode bounce settings send a bounce, and in what format.
     pub bounce_to: Option<String>,
     pub bouncing: bool,
+    /// The Tab view is showing this track.
+    pub tab_open: bool,
 }
 
 pub enum Action {
@@ -64,6 +69,8 @@ pub enum Action {
     /// Show this group's card (or, from the Group card, this track's).
     ShowGroup(u32),
     ShowTrack(u32),
+    /// Open (Some) or close the Tab view on this track.
+    Tab(Option<u32>),
 }
 
 /// What a [`Command::SetGroup`] changes.
@@ -102,154 +109,182 @@ fn mmss(s: f64) -> String {
 }
 
 pub fn card_ui(ui: &mut Ui, v: &View, st: &mut State) -> Vec<Action> {
+    use crate::fl::Face;
     let t = v.t;
     let tr = v.track;
     st.follow(tr);
     let mut out = Vec::new();
     let name = tr.name.clone();
+    let btn = |ui: &mut Ui, text: &str, on: bool| widgets::fl_button(ui, t, text, None, if on { Face::On } else { Face::Up }, 24.0);
     card(ui, t, |ui| {
         // Title: colour, name, what it is, close.
         ui.horizontal(|ui| {
-            let (r, _) = ui.allocate_exact_size(Vec2::new(14.0, 14.0), egui::Sense::hover());
-            ui.painter().rect_filled(r, egui::CornerRadius::same(4), v.color);
-            ui.label(RichText::new(&tr.name).font(fonts::semi(18.0)).color(t.bright));
-            badge(ui, if tr.source == Source::Stem { "STEM" } else { "RECORDED" }, t.raised, t.dim);
-            if tr.mute {
-                badge(ui, "MUTED", t.raised, t.orange);
-            }
-            if tr.solo {
-                badge(ui, "SOLO", t.accent, t.bg);
-            }
-            if v.armed {
-                badge(ui, "ARMED", t.raised, t.rec);
-            }
+            crate::widgets::card_fold(ui, t, "Track", true);
+            let (r, _) = ui.allocate_exact_size(Vec2::new(10.0, 10.0), egui::Sense::hover());
+            ui.painter().rect_filled(r, egui::CornerRadius::same(2), v.color);
+            ui.label(RichText::new(&tr.name).font(fonts::bold(13.0)).color(t.bright));
+            ui.label(RichText::new(format!("{} · {}", role_name(tr.role), if tr.is_midi() { "notes" } else if tr.source == Source::Stem { "stem" } else { "recorded" })).font(fonts::ui(12.0)).color(t.dim));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if widgets::pill_small(ui, t, "✕").on_hover_text("Close (Esc)").clicked() {
                     out.push(Action::Close);
                 }
+                if v.armed {
+                    badge(ui, "ARMED", t.raised, t.rec);
+                }
+                if tr.solo {
+                    badge(ui, "SOLO", t.ok, t.ink);
+                }
+                if tr.mute {
+                    badge(ui, "MUTED", t.raised, t.orange);
+                }
             });
         });
-        ui.add_space(4.0);
+        if crate::widgets::folded(ui) {
+            return;
+        }
 
-        // What it is.
-        let info = |ui: &mut Ui, text: String| {
-            ui.label(RichText::new(text).font(fonts::mono(12.0)).color(t.text));
-        };
-        info(ui, format!("{} · level {:+.1} dB · pan {}", role_name(tr.role), tr.gain_db, starfire_model::pan_label(tr.pan)).replace('-', "−"));
+        // One row: the name, then what is switched on, then level and pan.
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let r = ui.add(egui::TextEdit::singleline(&mut st.rename).desired_width(200.0)).on_hover_text("The track's name: type and press Enter");
+            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let changed = st.rename.trim() != tr.name && !st.rename.trim().is_empty();
+            if (enter || (changed && btn(ui, "Rename", false).clicked())) && changed {
+                out.push(Action::Run(Command::RenameTrack { track: name.clone(), name: st.rename.trim().to_string() }));
+            }
+            ui.add_space(8.0);
+            if widgets::fl_button(ui, t, "Mute", None, if tr.mute { Face::Tint(t.orange) } else { Face::Up }, 24.0).clicked() {
+                out.push(Action::Run(Command::SetMute { track: name.clone(), on: !tr.mute }));
+            }
+            if widgets::fl_button(ui, t, "Solo", None, if tr.solo { Face::Tint(t.ok) } else { Face::Up }, 24.0).clicked() {
+                out.push(Action::Run(Command::SetSolo { track: name.clone(), on: !tr.solo }));
+            }
+            if widgets::fl_button(ui, t, "Arm", None, if v.armed { Face::Tint(t.rec) } else { Face::Up }, 24.0).on_hover_text("Record onto this track").clicked() {
+                out.push(Action::Run(Command::Arm { track: if v.armed { None } else { Some(name.clone()) } }));
+            }
+            if tr.role == starfire_model::Role::Guitar && !tr.is_midi() && btn(ui, if tr.tab.is_some() { "Tab" } else { "Tab (none yet)" }, v.tab_open).clicked() {
+                out.push(Action::Tab(if v.tab_open { None } else { Some(tr.id) }));
+            }
+            ui.add_space(8.0);
+            let level = format!("{:+.1} dB", tr.gain_db).replace('-', "−");
+            if btn(ui, &level, false).on_hover_text("Level (the fader on the track). Click: back to 0 dB").clicked() && tr.gain_db != 0.0 {
+                out.push(Action::Run(Command::SetGain { track: name.clone(), db: 0.0 }));
+            }
+            if btn(ui, &format!("pan {}", starfire_model::pan_label(tr.pan)), false).on_hover_text("Pan. Click: back to the centre").clicked() && tr.pan != 0.0 {
+                out.push(Action::Run(Command::SetPan { track: name.clone(), pan: 0.0 }));
+            }
+        });
+
+        // One line: what is on it.
+        let mut bits: Vec<String> = Vec::new();
         if let Some(f) = &v.file {
             let ch = match f.channels {
                 1 => "mono".to_string(),
                 2 => "stereo".to_string(),
                 n => format!("{n} ch"),
             };
-            let peak = v.peaks.map(|p| p.iter().fold(0.0f32, |m, x| m.max(x.abs()))).filter(|p| *p > 1e-6).map(|p| format!(" · file peak {:.1} dBFS", 20.0 * p.log10())).unwrap_or_default();
-            info(ui, format!("{} · {} kHz {ch}{peak}", mmss(f.seconds), format!("{:.1}", f.sample_rate as f64 / 1000.0).trim_end_matches(".0")).replace('-', "−"));
+            bits.push(format!("{} · {} kHz {ch}", mmss(f.seconds), format!("{:.1}", f.sample_rate as f64 / 1000.0).trim_end_matches(".0")));
+            if let Some(p) = v.peaks.map(|p| p.iter().fold(0.0f32, |m, x| m.max(x.abs()))).filter(|p| *p > 1e-6) {
+                bits.push(format!("peak {:.1} dBFS", 20.0 * p.log10()).replace('-', "−"));
+            }
         }
-        let clips = tr.clips();
-        let muted = clips.iter().filter(|c| c.mute).count();
-        let heard: f64 = clips.iter().filter(|c| !c.mute).map(|c| c.len_s).sum();
-        let mut line = format!("{} clip{}", clips.len(), if clips.len() == 1 { "" } else { "s" });
-        if muted > 0 {
-            line += &format!(" ({muted} muted)");
-        }
-        line += &format!(" · {} playing", mmss(heard));
-        if !tr.takes.is_empty() {
-            line += &format!(" · {} take{}", tr.takes.len(), if tr.takes.len() == 1 { "" } else { "s" });
-        }
-        info(ui, line);
-        if !tr.file.as_os_str().is_empty() {
-            ui.horizontal(|ui| {
-                ui.add(egui::Label::new(RichText::new(tr.file.display().to_string()).font(fonts::mono(11.0)).color(t.dim)).truncate());
-                if let Some(dir) = v.song_dir
-                    && widgets::pill_small(ui, t, "Show").on_hover_text("Open the folder holding the file").clicked()
-                {
-                    out.push(Action::Open(dir.join(&tr.file).parent().map(|p| p.to_path_buf()).unwrap_or_else(|| dir.to_path_buf())));
-                }
-            });
-        }
-        ui.add_space(8.0);
-
-        // Quick actions.
-        ui.horizontal_wrapped(|ui| {
-            if toggle_chip(ui, t, "Mute", tr.mute) {
-                out.push(Action::Run(Command::SetMute { track: name.clone(), on: !tr.mute }));
-            }
-            if toggle_chip(ui, t, "Solo", tr.solo) {
-                out.push(Action::Run(Command::SetSolo { track: name.clone(), on: !tr.solo }));
-            }
-            if toggle_chip(ui, t, "Arm", v.armed) {
-                out.push(Action::Run(Command::Arm { track: if v.armed { None } else { Some(name.clone()) } }));
-            }
-            if tr.gain_db != 0.0 && toggle_chip(ui, t, "Level 0 dB", false) {
-                out.push(Action::Run(Command::SetGain { track: name.clone(), db: 0.0 }));
-            }
-            if tr.pan != 0.0 && toggle_chip(ui, t, "Centre", false) {
-                out.push(Action::Run(Command::SetPan { track: name.clone(), pan: 0.0 }));
-            }
-        });
-        ui.add_space(10.0);
-
-        // Rename.
-        caps(ui, "NAME", t.dim);
-        ui.horizontal(|ui| {
-            let r = ui.add(egui::TextEdit::singleline(&mut st.rename).desired_width((ui.available_width() - 90.0).max(120.0)));
-            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            let changed = st.rename.trim() != tr.name && !st.rename.trim().is_empty();
-            if (enter || (changed && widgets::pill_small(ui, t, "Rename").clicked())) && changed {
-                out.push(Action::Run(Command::RenameTrack { track: name.clone(), name: st.rename.trim().to_string() }));
-            }
-        });
-        ui.add_space(10.0);
-
-        // Its group.
-        caps(ui, "GROUP", t.dim);
-        if let Some(g) = v.song.group_of(tr) {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(format!("In {}", g.name)).font(fonts::semi(12.0)).color(t.bright));
-                if widgets::pill_small(ui, t, "Open group").clicked() {
-                    out.push(Action::ShowGroup(g.id));
-                }
-                if widgets::pill_small(ui, t, "Take out").on_hover_text("Out of the group (its level and pan stop applying)").clicked() {
-                    out.push(Action::Run(Command::UngroupTracks { tracks: vec![name.clone()] }));
-                }
-            });
+        if tr.is_midi() {
+            let n = tr.notes().len();
+            bits.push(format!("{n} hit{}", if n == 1 { "" } else { "s" }));
         } else {
-            ui.horizontal_wrapped(|ui| {
-                for g in &v.song.groups {
-                    if toggle_chip(ui, t, &format!("+ {}", g.name), false) {
-                        out.push(Action::Run(Command::GroupTracks { tracks: vec![name.clone()], group: g.name.clone() }));
-                    }
-                }
-                if toggle_chip(ui, t, "New group", false) {
-                    out.push(Action::Run(Command::GroupTracks { tracks: vec![name.clone()], group: v.song.new_group_name(&[tr]) }));
-                }
-            });
-            dim(ui, t, "Or drag its name onto another track or a group.");
+            let clips = tr.clips();
+            let muted = clips.iter().filter(|c| c.mute).count();
+            let heard: f64 = clips.iter().filter(|c| !c.mute).map(|c| c.len_s).sum();
+            let mut line = format!("{} clip{}", clips.len(), if clips.len() == 1 { "" } else { "s" });
+            if muted > 0 {
+                line += &format!(" ({muted} muted)");
+            }
+            bits.push(line + &format!(", {} playing", mmss(heard)));
         }
-        ui.add_space(10.0);
+        if !tr.takes.is_empty() {
+            bits.push(format!("{} take{}", tr.takes.len(), if tr.takes.len() == 1 { "" } else { "s" }));
+        }
+        if !tr.file.as_os_str().is_empty() {
+            bits.push(tr.file.display().to_string());
+        }
+        ui.add(egui::Label::new(RichText::new(bits.join("  ·  ")).font(fonts::mono(11.0)).color(t.dim)).truncate());
 
-        // Bounce it alone.
-        caps(ui, "BOUNCE", t.dim);
+        // One row: the rarer jobs. Group and Merge open a row of their own under it.
+        let group = v.song.group_of(tr);
+        let others: Vec<&Track> = v.song.tracks.iter().filter(|o| o.id != tr.id).collect();
         ui.horizontal(|ui| {
-            let label = if v.bouncing { "Bouncing…" } else { "Bounce this track" };
-            let b = if v.bouncing { widgets::pill_later(ui, t, label) } else { widgets::pill_small(ui, t, label) };
-            if b.clicked() && !v.bouncing {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let label = group.map(|g| format!("Group: {}", g.name)).unwrap_or_else(|| "Group…".to_string());
+            if btn(ui, &label, st.show_group).on_hover_text("Put it in a group or take it out. Or drag its name onto another track or a group.").clicked() {
+                st.show_group = !st.show_group;
+                st.show_merge = false;
+            }
+            if !others.is_empty() && btn(ui, "Merge…", st.show_merge).on_hover_text("Bounce this and other tracks into one new track").clicked() {
+                st.show_merge = !st.show_merge;
+                st.show_group = false;
+            }
+            let b = widgets::fl_button(ui, t, if v.bouncing { "Bouncing…" } else { "Bounce" }, None, if v.bouncing { Face::Off } else { Face::Up }, 24.0);
+            if b.on_hover_text(format!("This track alone, {}", v.bounce_to.as_deref().unwrap_or("asks for a folder first (Mix mode keeps it)"))).clicked() && !v.bouncing {
                 out.push(Action::Bounce(tr.id));
             }
-            dim(ui, t, v.bounce_to.as_deref().unwrap_or("asks for a folder first (Mix mode keeps it)"));
+            if !tr.file.as_os_str().is_empty()
+                && let Some(dir) = v.song_dir
+                && btn(ui, "Show file", false).on_hover_text("Open the folder holding the file").clicked()
+            {
+                out.push(Action::Open(dir.join(&tr.file).parent().map(|p| p.to_path_buf()).unwrap_or_else(|| dir.to_path_buf())));
+            }
+            // Delete, with a second click to confirm.
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let armed_delete = st.confirm_delete.is_some_and(|at| at.elapsed().as_secs_f32() < 4.0);
+                let label = if armed_delete { format!("Click again to delete {}", tr.name) } else { "Delete".to_string() };
+                let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.painter().layout_no_wrap(label.clone(), fonts::bold(11.0), t.rec).size().x + 16.0, 24.0), egui::Sense::click());
+                crate::fl::button(ui.painter(), t, r, 3.0, if armed_delete { Face::Tint(t.rec) } else { Face::Up }, resp.hovered());
+                ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, &label, fonts::bold(11.0), if armed_delete { t.ink } else { t.rec });
+                if resp.on_hover_text("Delete the track (undo brings it back)").clicked() {
+                    if armed_delete {
+                        st.confirm_delete = None;
+                        out.push(Action::Run(Command::DeleteTrack { track: name.clone() }));
+                    } else {
+                        st.confirm_delete = Some(Instant::now());
+                    }
+                }
+                if armed_delete {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+                }
+            });
         });
-        ui.add_space(10.0);
-
-        // Merge with others.
-        caps(ui, "MERGE WITH", t.dim);
-        let others: Vec<&Track> = v.song.tracks.iter().filter(|o| o.id != tr.id).collect();
-        if others.is_empty() {
-            dim(ui, t, "No other tracks.");
-        } else {
+        if st.show_group {
             ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if let Some(g) = group {
+                    if btn(ui, "Open group", false).clicked() {
+                        out.push(Action::ShowGroup(g.id));
+                    }
+                    if btn(ui, "Take out", false).on_hover_text("Out of the group (its level and pan stop applying)").clicked() {
+                        out.push(Action::Run(Command::UngroupTracks { tracks: vec![name.clone()] }));
+                        st.show_group = false;
+                    }
+                } else {
+                    for g in &v.song.groups {
+                        if btn(ui, &format!("+ {}", g.name), false).clicked() {
+                            out.push(Action::Run(Command::GroupTracks { tracks: vec![name.clone()], group: g.name.clone() }));
+                            st.show_group = false;
+                        }
+                    }
+                    if btn(ui, "+ New group", false).clicked() {
+                        out.push(Action::Run(Command::GroupTracks { tracks: vec![name.clone()], group: v.song.new_group_name(&[tr]) }));
+                        st.show_group = false;
+                    }
+                }
+            });
+        }
+        if st.show_merge {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.label(RichText::new("With").font(fonts::ui(12.0)).color(t.dim));
                 for o in &others {
                     let on = st.merge_with.contains(&o.id);
-                    if toggle_chip(ui, t, &o.name, on) {
+                    if widgets::fl_button(ui, t, &o.name, Some(on), if on { Face::On } else { Face::Up }, 24.0).clicked() {
                         if on {
                             st.merge_with.remove(&o.id);
                         } else {
@@ -260,36 +295,20 @@ pub fn card_ui(ui: &mut Ui, v: &View, st: &mut State) -> Vec<Action> {
             });
             if !st.merge_with.is_empty() {
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
                     ui.label(RichText::new("Into").font(fonts::ui(12.0)).color(t.dim));
-                    ui.add(egui::TextEdit::singleline(&mut st.merge_name).desired_width((ui.available_width() - 130.0).max(100.0)));
+                    ui.add(egui::TextEdit::singleline(&mut st.merge_name).desired_width(200.0));
+                    if widgets::fl_button(ui, t, "Keep the originals (muted)", Some(st.keep_originals), if st.keep_originals { Face::On } else { Face::Up }, 24.0).clicked() {
+                        st.keep_originals = !st.keep_originals;
+                    }
                     let n = st.merge_with.len() + 1;
-                    if widgets::pill_accent(ui, t, &format!("Merge {n}")).on_hover_text("Bounces these tracks (clips, levels, pan) into one new track. Undo puts them back.").clicked() {
+                    if widgets::fl_button(ui, t, &format!("Merge {n}"), None, Face::Tint(t.accent), 24.0).on_hover_text("Bounces these tracks (clips, levels, pan) into one new track. Undo puts them back.").clicked() {
                         let mut tracks = vec![name.clone()];
                         tracks.extend(others.iter().filter(|o| st.merge_with.contains(&o.id)).map(|o| o.name.clone()));
                         out.push(Action::RunSlow(Command::MergeTracks { tracks, name: st.merge_name.trim().to_string(), keep_originals: st.keep_originals }, "Merging tracks…"));
                     }
                 });
-                if toggle_chip(ui, t, if st.keep_originals { "✓ Keep the originals (muted)" } else { "Keep the originals (muted)" }, st.keep_originals) {
-                    st.keep_originals = !st.keep_originals;
-                }
             }
-        }
-        ui.add_space(10.0);
-
-        // Delete, with a second click to confirm.
-        let armed_delete = st.confirm_delete.is_some_and(|at| at.elapsed().as_secs_f32() < 4.0);
-        let label = if armed_delete { format!("Click again to delete {}", tr.name) } else { "Delete track".to_string() };
-        let r = ui.add(egui::Button::new(RichText::new(label).font(fonts::semi(12.0)).color(if armed_delete { t.bg } else { t.rec })).fill(if armed_delete { t.rec } else { t.bg }).stroke(egui::Stroke::new(1.0, t.rec)).corner_radius(egui::CornerRadius::same(8)).min_size(Vec2::new(0.0, 28.0)));
-        if r.clicked() {
-            if armed_delete {
-                st.confirm_delete = None;
-                out.push(Action::Run(Command::DeleteTrack { track: name.clone() }));
-            } else {
-                st.confirm_delete = Some(Instant::now());
-            }
-        }
-        if armed_delete {
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
         }
     });
     out
@@ -322,15 +341,16 @@ pub fn group_card_ui(ui: &mut Ui, v: &GroupView, st: &mut GroupState) -> Vec<Act
     let members: Vec<&Track> = v.song.members(g.id).collect();
     card(ui, t, |ui| {
         ui.horizontal(|ui| {
-            let (r, _) = ui.allocate_exact_size(Vec2::new(14.0, 14.0), egui::Sense::hover());
-            ui.painter().rect_stroke(r, egui::CornerRadius::same(4), egui::Stroke::new(2.0, v.color), egui::StrokeKind::Inside);
-            ui.label(RichText::new(&g.name).font(fonts::semi(18.0)).color(t.bright));
+            crate::widgets::card_fold(ui, t, "Group", true);
+            let (r, _) = ui.allocate_exact_size(Vec2::new(10.0, 10.0), egui::Sense::hover());
+            ui.painter().rect_stroke(r, egui::CornerRadius::same(2), egui::Stroke::new(2.0, v.color), egui::StrokeKind::Inside);
+            ui.label(RichText::new(&g.name).font(fonts::bold(13.0)).color(t.bright));
             badge(ui, "GROUP", t.raised, t.dim);
             if g.mute {
                 badge(ui, "MUTED", t.raised, t.orange);
             }
             if g.solo {
-                badge(ui, "SOLO", t.accent, t.bg);
+                badge(ui, "SOLO", t.ok, t.ink);
             }
             if g.folded {
                 badge(ui, "FOLDED", t.raised, t.dim);
@@ -341,6 +361,9 @@ pub fn group_card_ui(ui: &mut Ui, v: &GroupView, st: &mut GroupState) -> Vec<Act
                 }
             });
         });
+        if crate::widgets::folded(ui) {
+            return;
+        }
         ui.add_space(4.0);
         ui.label(RichText::new(format!("{} track{} · level {:+.1} dB · pan {}", members.len(), if members.len() == 1 { "" } else { "s" }, g.gain_db, starfire_model::pan_label(g.pan)).replace('-', "−")).font(fonts::mono(12.0)).color(t.text));
         dim(ui, t, "Its mute, solo, level and pan act on all its tracks, on top of their own.");
@@ -421,7 +444,7 @@ pub fn group_card_ui(ui: &mut Ui, v: &GroupView, st: &mut GroupState) -> Vec<Act
 
         let armed = st.confirm_ungroup.is_some_and(|at| at.elapsed().as_secs_f32() < 4.0);
         let label = if armed { "Click again to ungroup".to_string() } else { "Ungroup".to_string() };
-        let r = ui.add(egui::Button::new(RichText::new(label).font(fonts::semi(12.0)).color(if armed { t.bg } else { t.rec })).fill(if armed { t.rec } else { t.bg }).stroke(egui::Stroke::new(1.0, t.rec)).corner_radius(egui::CornerRadius::same(8)).min_size(Vec2::new(0.0, 28.0)))
+        let r = widgets::danger_button(ui, t, &label, armed)
             .on_hover_text("Removes the group; its tracks stay, with their own settings");
         if r.clicked() {
             if armed {

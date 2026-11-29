@@ -31,6 +31,19 @@ pub struct Resume {
     pub workspace: Option<String>,
     /// When the restart happened (for the "Updated" notice).
     pub at_unix: u64,
+    /// The picked track, and whether the Kit view was open on it (and its picked drum).
+    #[serde(default)]
+    pub selected_track: Option<u32>,
+    #[serde(default)]
+    pub kit_view: bool,
+    #[serde(default)]
+    pub kit_part: usize,
+    /// The drum track whose notes were being edited.
+    #[serde(default)]
+    pub drum_editor: Option<u32>,
+    /// The guitar track whose tab was showing.
+    #[serde(default)]
+    pub tab_view: Option<u32>,
 }
 
 fn resume_path() -> PathBuf {

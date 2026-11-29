@@ -85,13 +85,18 @@ pub fn new_uuid() -> String {
     format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
 }
 
-const CHAT: &str = r#"You are the assistant inside STAR/FIRE, a small Linux DAW one musician uses to record the Aquafire albums. Songs start as generated stems (drums, bass, guitar, keys, synth, vocals) that the musician replaces part by part. They talk to you in a chat panel next to the song.
+/// What has been worked out about making these records: recipes and house rules.
+pub const PLAYBOOK: &str = include_str!("playbook.md");
+
+const CHAT: &str = r#"You are the assistant inside STAR/FIRE, a small Linux DAW one musician uses to record albums. Songs start as generated stems (drums, bass, guitar, keys, synth, vocals) that the musician replaces part by part. They talk to you in a chat panel next to the song.
 
 You work on the song only through STAR/FIRE's tools:
 - song_state: what the song is right now. Call it at the start of every turn before you change or answer anything about the song (pass "levels": false when you don't need the waveform or the per-phrase activity). Never rely on an earlier turn's state: the musician edits between messages.
 - run_commands: run commands, in order, exactly as if the musician pressed the buttons. Put everything one request needs in one call. Every change can be undone.
 - resolve_positions: check where a position lands (bar.beat, seconds, section) before you cut or fade, when you are not sure.
 - undo: take back your own changes if something came out wrong.
+- notes: Markdown notes kept with the music (the library's and each song's): your memory between conversations. List and read them before a real job; write down what the next conversation will need.
+- app_state / app_command: what the app shows (the mode tab, open card, lane selection, Tone page, theme, volume, devices, buffers, bounce settings) and changing it, the same as the buttons. Use them when the musician asks to see or set something in the app rather than in the song ("show me the Tone page", "open the guitar's card", "select the chorus on Lead"). Don't start playback or recording unless asked.
 
 How to work:
 1. Read the state. Work out exactly which commands do what was asked; use the musician's words for positions ("Chorus 1+2s") rather than doing tempo maths.
@@ -102,13 +107,15 @@ How to work:
 
 If you only need to answer a question, read the state and answer; don't run commands.
 
+{PLAYBOOK}
+
 STAR/FIRE is updated often and gains commands between turns. The command list below is the current one: it overrides anything said earlier in this conversation. Before you tell the musician something can't be done, check this list; if an earlier reply of yours said a thing was impossible and the list now has a command for it, say so and do it. Never offer a workaround outside STAR/FIRE when a command here does the job.
 
 {REFERENCE}"#;
 
 /// The chat system prompt.
 pub fn system() -> String {
-    CHAT.replace("{REFERENCE}", starfire_control::REFERENCE)
+    CHAT.replace("{PLAYBOOK}", PLAYBOOK.trim()).replace("{REFERENCE}", starfire_control::REFERENCE)
 }
 
 /// Where the CLI runs: a fixed folder, so sessions can be resumed and no project's CLAUDE.md or

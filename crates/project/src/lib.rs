@@ -1,9 +1,9 @@
 //! Albums, songs and stem import.
 //!
-//! On disk an album is a folder (`~/Music/Aquafire/`) holding one folder per song:
+//! On disk an album is a folder (`~/Music/STARFIRE/`) holding one folder per song:
 //!
 //! ```text
-//! ~/Music/Aquafire/The Fellowship/
+//! ~/Music/STARFIRE/First Song/
 //!     song.starfire.json
 //!     audio/Drums.wav  audio/Bass.wav  …
 //! ```
@@ -11,6 +11,7 @@
 //! Import copies the stems out of a stem zip into `audio/`. The zips themselves are never
 //! modified. When a song has two zips, the one with the BPM in its name is used.
 
+pub mod albums;
 pub mod stars;
 pub mod tone3000;
 
@@ -39,21 +40,21 @@ fn io(path: &Path) -> impl FnOnce(std::io::Error) -> Error + '_ {
     move |source| Error::Io { path: path.to_path_buf(), source }
 }
 
-/// The default album folder.
+/// The library folder (see [`starfire_model::folders`]).
 pub fn default_album_dir() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join("Music").join("Aquafire")
+    starfire_model::folders::library()
 }
 
 /// The folder the stem zips live in.
 pub fn default_stems_dir() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join("Documents").join("BSTAR ALBUM").join("STEMS")
+    starfire_model::folders::stems()
 }
 
 /// One stem zip found on disk.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StemZip {
     pub path: PathBuf,
-    /// Song title from the file name: "The Fellowship Stems (121BPM).zip" → "The Fellowship".
+    /// Song title from the file name: "First Song Stems (121BPM).zip" → "First Song".
     pub title: String,
     pub bpm: Option<f64>,
 }
@@ -217,6 +218,10 @@ pub fn import_zip(zip_path: &Path, album_dir: &Path) -> Result<(PathBuf, Song), 
             clips: None,
             takes: Vec::new(),
             group_id: None,
+            midi: None,
+            tab: None,
+            tone: None,
+            eq: Default::default(),
         });
     }
     tracks.sort_by_key(|t| (t.role.order(), t.name.clone()));
@@ -283,7 +288,7 @@ mod tests {
 
     #[test]
     fn titles_and_stem_names() {
-        assert_eq!(title_from_zip_name("The Fellowship Stems (121BPM).zip"), "The Fellowship");
+        assert_eq!(title_from_zip_name("First Song Stems (121BPM).zip"), "First Song");
         assert_eq!(title_from_zip_name("Hyperscore (full) Stems (125.00000000000001BPM).zip"), "Hyperscore (full)");
         assert_eq!(title_from_zip_name("Mark Bowen 2.zip"), "Mark Bowen 2");
         assert_eq!(stem_name("0 Lead Vocals.wav"), "Lead Vocals");

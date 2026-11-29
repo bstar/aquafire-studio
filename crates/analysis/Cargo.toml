@@ -10,3 +10,6 @@ publish.workspace = true
 [dependencies]
 starfire-model.workspace = true
 rustfft.workspace = true
+
+[dev-dependencies]
+hound.workspace = true

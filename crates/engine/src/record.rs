@@ -17,6 +17,11 @@ use std::time::Duration;
 /// "No song position here" (stopped, counting in, slowed).
 pub const NONE: u64 = u64::MAX;
 
+/// Set on a position that is a take's lead-in: the click before a pass, where nothing of the
+/// song plays but what is played (a slide into the first note) belongs to the take. The rest of
+/// the bits are the song frame it stands for, just before where the pass starts.
+pub const LEAD: u64 = 1 << 62;
+
 /// Passes shorter than this are dropped (a stop just after a loop wrap).
 const MIN_TAKE_S: f64 = 0.5;
 
@@ -59,6 +64,8 @@ impl Capture {
             self.delay[self.w % DELAY] = pos[i];
             let p = self.delay[(self.w + DELAY - lat) % DELAY];
             self.w = (self.w + 1) % DELAY;
+            // A lead-in is recorded like the song after it.
+            let p = if p == NONE { NONE } else { p & !LEAD };
             if self.tx.push(Frame { pos: p, di: di[i], l: l[i], r: r[i] }).is_err() {
                 lost += 1;
             }
@@ -360,6 +367,35 @@ mod tests {
         let back = starfire_project::read_wav(&dir.join(&takes[1].di)).unwrap();
         assert_eq!(back.frames(), 1000);
         assert_eq!(back.channels[0][0], 500.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn a_lead_in_before_each_pass_is_part_of_its_take() {
+        let dir = std::env::temp_dir().join(format!("starfire-rec-lead-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (rec, mut cap) = Recorder::new();
+        rec.start(Session { track: 7, song_dir: dir.clone(), rel_dir: "audio/Gtr".into(), next_number: 1, group: 1, sample_rate: 1000 });
+        // A count-in whose last 200 frames are lead-in, then a loop 500..1500 twice with a
+        // 200-frame gap (all lead-in) between the passes.
+        let mut pos = vec![NONE; 100];
+        for _ in 0..2 {
+            pos.extend((300..500u64).map(|p| p | LEAD));
+            pos.extend(500..1500u64);
+        }
+        pos.extend(std::iter::repeat_n(NONE, 50));
+        let di: Vec<f32> = pos.iter().map(|p| if *p == NONE { -1.0 } else { (*p & !LEAD) as f32 }).collect();
+        for c in (0..pos.len()).step_by(64) {
+            let e = (c + 64).min(pos.len());
+            cap.push_block(&pos[c..e], &di[c..e], &di[c..e], &di[c..e], 0);
+        }
+        let takes = wait_for(&rec, 2);
+        assert_eq!(takes.len(), 2);
+        for t in &takes {
+            assert_eq!((t.start_frame, t.frames), (300, 1200), "the take starts with its lead-in");
+            assert_eq!(t.audio.channels[0][0], 300.0);
+            assert_eq!(t.audio.channels[0][200], 500.0);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

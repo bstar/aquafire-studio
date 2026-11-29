@@ -50,6 +50,38 @@ impl Coefs {
         Coefs::norm((1.0 - c) / 2.0, 1.0 - c, (1.0 - c) / 2.0, 1.0 + a, -2.0 * c, 1.0 - a)
     }
 
+    pub fn notch(sr: f32, f: f32, q: f32) -> Coefs {
+        let (c, s) = Coefs::w(sr, f);
+        let a = s / (2.0 * q);
+        Coefs::norm(1.0, -2.0 * c, 1.0, 1.0 + a, -2.0 * c, 1.0 - a)
+    }
+
+    /// A shelf with a chosen Q (0.71 is the plain one; higher overshoots at the corner).
+    pub fn shelf_q(sr: f32, f: f32, q: f32, db: f32, high: bool) -> Coefs {
+        if db.abs() < 0.01 {
+            return Coefs::IDENTITY;
+        }
+        let (c, s) = Coefs::w(sr, f);
+        let a = 10f32.powf(db / 40.0);
+        let al = s / (2.0 * q);
+        let k = 2.0 * a.sqrt() * al;
+        if high {
+            Coefs::norm(a * ((a + 1.0) + (a - 1.0) * c + k), -2.0 * a * ((a - 1.0) + (a + 1.0) * c), a * ((a + 1.0) + (a - 1.0) * c - k), (a + 1.0) - (a - 1.0) * c + k, 2.0 * ((a - 1.0) - (a + 1.0) * c), (a + 1.0) - (a - 1.0) * c - k)
+        } else {
+            Coefs::norm(a * ((a + 1.0) - (a - 1.0) * c + k), 2.0 * a * ((a - 1.0) - (a + 1.0) * c), a * ((a + 1.0) - (a - 1.0) * c - k), (a + 1.0) + (a - 1.0) * c + k, -2.0 * ((a - 1.0) + (a + 1.0) * c), (a + 1.0) + (a - 1.0) * c - k)
+        }
+    }
+
+    /// How much the filter raises or lowers a frequency, dB.
+    pub fn response_db(&self, sr: f32, f: f32) -> f32 {
+        let w = 2.0 * std::f64::consts::PI * (f as f64) / sr as f64;
+        let (c1, s1, c2, s2) = (w.cos(), w.sin(), (2.0 * w).cos(), (2.0 * w).sin());
+        let (b0, b1, b2, a1, a2) = (self.b0 as f64, self.b1 as f64, self.b2 as f64, self.a1 as f64, self.a2 as f64);
+        let (nr, ni) = (b0 + b1 * c1 + b2 * c2, -(b1 * s1 + b2 * s2));
+        let (dr, di) = (1.0 + a1 * c1 + a2 * c2, -(a1 * s1 + a2 * s2));
+        (10.0 * ((nr * nr + ni * ni).max(1e-20) / (dr * dr + di * di).max(1e-20)).log10()) as f32
+    }
+
     pub fn peaking(sr: f32, f: f32, q: f32, db: f32) -> Coefs {
         if db.abs() < 0.01 {
             return Coefs::IDENTITY;
@@ -238,5 +270,66 @@ mod tests {
         let mut buf = vec![0.5f32; 48_000];
         d.process(dc_coef(48_000.0), &mut buf);
         assert!(buf[47_999].abs() < 1e-3);
+    }
+}
+
+/// A track's parametric EQ as filters, one per band that changes the sound.
+pub fn eq_coefs(eq: &starfire_model::Eq, sr: f32) -> Vec<Coefs> {
+    use starfire_model::BandKind as K;
+    eq.active_bands()
+        .map(|b| match b.kind {
+            K::LowCut => Coefs::highpass(sr, b.hz, b.q),
+            K::HighCut => Coefs::lowpass(sr, b.hz, b.q),
+            K::Bell => Coefs::peaking(sr, b.hz, b.q, b.db),
+            K::Notch => Coefs::notch(sr, b.hz, b.q),
+            K::LowShelf => Coefs::shelf_q(sr, b.hz, b.q, b.db, false),
+            K::HighShelf => Coefs::shelf_q(sr, b.hz, b.q, b.db, true),
+        })
+        .collect()
+}
+
+/// Runs a whole channel through the filters in place.
+pub fn eq_run(coefs: &[Coefs], io: &mut [f32]) {
+    for c in coefs {
+        Biquad::default().process(c, io);
+    }
+}
+
+#[cfg(test)]
+mod eq_tests {
+    use super::*;
+    use starfire_model::{BandKind, Eq, EqBand};
+
+    fn level_db(x: &[f32]) -> f32 {
+        gain_to_db((x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt() * std::f32::consts::SQRT_2)
+    }
+
+    fn sine(hz: f32) -> Vec<f32> {
+        (0..48_000).map(|i| (2.0 * PI * hz * i as f32 / 48_000.0).sin()).collect()
+    }
+
+    #[test]
+    fn each_kind_of_band_does_what_it_says() {
+        let sr = 48_000.0;
+        let eq = |b: EqBand| Eq { on: true, bands: vec![b] };
+        let at = |e: &Eq, hz: f32| eq_coefs(e, sr).iter().map(|c| c.response_db(sr, hz)).sum::<f32>();
+        let bell = eq(EqBand { q: 2.0, ..EqBand::new(BandKind::Bell, 1000.0, 6.0) });
+        assert!((at(&bell, 1000.0) - 6.0).abs() < 0.05 && at(&bell, 100.0).abs() < 0.3 && at(&bell, 10_000.0).abs() < 0.3);
+        let ls = eq(EqBand::new(BandKind::LowShelf, 200.0, -8.0));
+        assert!((at(&ls, 30.0) + 8.0).abs() < 0.3 && at(&ls, 5000.0).abs() < 0.1);
+        let hs = eq(EqBand::new(BandKind::HighShelf, 4000.0, 5.0));
+        assert!((at(&hs, 18_000.0) - 5.0).abs() < 0.3 && at(&hs, 200.0).abs() < 0.1);
+        let lc = eq(EqBand::new(BandKind::LowCut, 100.0, 0.0));
+        assert!(at(&lc, 25.0) < -22.0 && at(&lc, 1000.0).abs() < 0.1);
+        let hc = eq(EqBand::new(BandKind::HighCut, 5000.0, 0.0));
+        assert!(at(&hc, 20_000.0) < -20.0 && at(&hc, 500.0).abs() < 0.1);
+        let no = eq(EqBand { q: 8.0, ..EqBand::new(BandKind::Notch, 60.0, 0.0) });
+        assert!(at(&no, 60.0) < -40.0 && at(&no, 120.0).abs() < 0.5);
+        // What the curve says is what the filter does to sound.
+        let mut x = sine(1000.0);
+        eq_run(&eq_coefs(&bell, sr), &mut x);
+        assert!((level_db(&x[4800..]) - 6.0).abs() < 0.1);
+        // Off, or flat: no filters at all.
+        assert!(eq_coefs(&Eq { on: false, ..bell.clone() }, sr).is_empty());
     }
 }

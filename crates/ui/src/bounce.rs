@@ -5,7 +5,7 @@
 use crate::fonts;
 use crate::theme::Theme;
 use crate::tone::{caps, dim, toggle_chip};
-use crate::widgets::{self, badge, card, card_title};
+use crate::widgets::{self, badge, card};
 use eframe::egui::{self, CornerRadius, Rect, RichText, Sense, Ui, Vec2};
 use starfire_engine::bounce::{Container, Format, Options, Range, Report};
 use std::path::{Path, PathBuf};
@@ -53,11 +53,14 @@ pub fn card_ui(ui: &mut Ui, v: &View) -> Vec<Action> {
     let mut o = v.opts.clone();
     card(ui, t, |ui| {
         ui.horizontal(|ui| {
-            card_title(ui, t, "Bounce");
+            crate::widgets::card_fold(ui, t, "Bounce", true);
             if let Some(f) = v.running {
-                badge(ui, &format!("BOUNCING {:.0}%", f * 100.0), t.accent, t.bg);
+                badge(ui, &format!("BOUNCING {:.0}%", f * 100.0), t.accent, t.ink);
             }
         });
+        if crate::widgets::folded(ui) {
+            return;
+        }
         ui.add_space(6.0);
 
         // Where it goes.
@@ -150,7 +153,7 @@ pub fn card_ui(ui: &mut Ui, v: &View) -> Vec<Action> {
         // Go.
         ui.horizontal(|ui| {
             let busy = v.running.is_some();
-            let go = if busy { widgets::pill_later(ui, t, "Bouncing…") } else { widgets::pill_accent(ui, t, "Bounce") };
+            let go = if busy { widgets::pill_later(ui, t, "Bouncing…") } else { widgets::pill_accent(ui, t, if o.stems { "Bounce every track" } else { "Bounce the whole mix" }).on_hover_text("Every track that is not muted (only the soloed ones, if any are)") };
             if go.clicked() && !busy {
                 out.push(if o.folder.is_none() { Action::Choose { then_bounce: true } } else { Action::Bounce });
             }

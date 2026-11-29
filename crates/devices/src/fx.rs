@@ -1,4 +1,5 @@
-//! Time effects after the cab: a tempo-synced echo and a Freeverb-style room.
+//! Effects after the cab: an analog-style stereo spreader, a tempo-synced echo and a
+//! Freeverb-style room.
 
 use crate::dsp::{Biquad, Coefs};
 
@@ -48,6 +49,106 @@ impl Delay {
             let wet = y * p.mix;
             l[i] += wet;
             r[i] += wet;
+        }
+    }
+}
+
+/// The right voice's delay, as a multiple of the left one's.
+const SPREAD_RATIO: f32 = 1.6;
+/// The voices' drift rates, Hz: unrelated, so the two never move together.
+const SPREAD_RATES: [f32; 2] = [0.37, 0.53];
+/// Pitch drift at full: this much delay swing, seconds.
+const SPREAD_SWING_S: f32 = 0.0015;
+/// Room in the delay lines, seconds.
+const SPREAD_MAX_S: f32 = 0.12;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SpreadParams {
+    pub on: bool,
+    pub width: f32,
+    /// The two voices' delays and their swing, samples.
+    pub delay: [f32; 2],
+    pub swing: f32,
+    /// LFO step per sample, radians.
+    pub step: [f32; 2],
+    pub tone: Coefs,
+}
+
+impl SpreadParams {
+    pub fn from(s: &starfire_model::tone::Spread, sr: f32) -> SpreadParams {
+        let time = s.time_ms.clamp(5.0, 40.0) * 0.001 * sr;
+        SpreadParams {
+            on: s.on,
+            width: s.width.clamp(0.0, 1.0),
+            delay: [time, time * SPREAD_RATIO],
+            swing: s.drift.clamp(0.0, 1.0) * SPREAD_SWING_S * sr,
+            step: SPREAD_RATES.map(|hz| std::f32::consts::TAU * hz / sr),
+            tone: Coefs::lowpass(sr, s.tone_hz.clamp(1500.0, 12_000.0), 0.707),
+        }
+    }
+}
+
+/// Makes one guitar fill both speakers. Two analog-delay voices of the guitar (each a
+/// bucket-brigade line as it sounds: the top filtered off going in and coming out, a soft squash,
+/// and a delay time that drifts so its pitch does) are added on the left and taken away on the
+/// right. Neither side comes first, so the guitar does not lean to one speaker; the two sides
+/// just stop being the same. Summed to mono the voices cancel and the plain guitar is left.
+pub struct Spreader {
+    buf: [Vec<f32>; 2],
+    write: usize,
+    phase: [f32; 2],
+    now: [f32; 2],
+    pre: [Biquad; 2],
+    post: [Biquad; 2],
+    /// The width in use, gliding to the setting so switching it is not a click.
+    width: f32,
+}
+
+impl Spreader {
+    pub fn new(sr: f32) -> Spreader {
+        let n = (sr * SPREAD_MAX_S) as usize + 4;
+        Spreader { buf: [vec![0.0; n], vec![0.0; n]], write: 0, phase: [0.0, 2.1], now: [0.0; 2], pre: Default::default(), post: Default::default(), width: 0.0 }
+    }
+
+    /// Makes `l` and `r` from the mono guitar `x`. Off (and faded out) it leaves them alone.
+    pub fn process(&mut self, p: &SpreadParams, x: &[f32], l: &mut [f32], r: &mut [f32]) {
+        let target = if p.on { p.width } else { 0.0 };
+        if target == 0.0 && self.width < 1e-4 {
+            self.width = 0.0;
+            return;
+        }
+        let len = self.buf[0].len();
+        for i in 0..x.len() {
+            self.width += (target - self.width) * 0.001;
+            let mut voice = [0.0f32; 2];
+            for v in 0..2 {
+                // Into the line: band-limited and gently squashed, as the chips do.
+                let s = self.pre[v].run(&p.tone, x[i]);
+                self.buf[v][self.write] = (s * 1.5).tanh() / 1.5;
+                self.phase[v] += p.step[v];
+                if self.phase[v] > std::f32::consts::TAU {
+                    self.phase[v] -= std::f32::consts::TAU;
+                }
+                let want = (p.delay[v] + p.swing * self.phase[v].sin()).clamp(2.0, (len - 3) as f32);
+                if self.now[v] == 0.0 {
+                    self.now[v] = want;
+                }
+                self.now[v] += (want - self.now[v]) * 0.002;
+                let pos = self.write as f32 - self.now[v] + len as f32;
+                let i0 = pos.floor() as usize % len;
+                let frac = pos.fract();
+                let y = self.buf[v][i0] * (1.0 - frac) + self.buf[v][(i0 + 1) % len] * frac;
+                voice[v] = self.post[v].run(&p.tone, y);
+            }
+            self.write = (self.write + 1) % len;
+            // The difference of the voices is the side signal: nothing at the very bottom, so
+            // the low end stays in the middle. Equal power; at full width left and right have
+            // as much apart as in common, which is as wide as two speakers go without a hole.
+            let side = (voice[0] - voice[1]) * std::f32::consts::FRAC_1_SQRT_2;
+            let a = self.width * std::f32::consts::FRAC_PI_4;
+            let (dry, wet) = (a.cos(), a.sin());
+            l[i] = l[i] * dry + side * wet;
+            r[i] = r[i] * dry - side * wet;
         }
     }
 }

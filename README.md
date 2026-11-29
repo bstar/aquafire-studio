@@ -1,6 +1,6 @@
 # Starfire
 
-A personal Linux DAW for recording the Aquafire albums.
+A personal Linux DAW for recording albums one part at a time.
 
 ## Development environment
 
@@ -18,3 +18,41 @@ The shell provides:
 - **Python sidecars**: `uv` for the analysis tools (beat tracking, drum transcription).
 - **Test plugins** from Nixpkgs (LSP, Dragonfly, x42, DrumGizmo, Surge XT, setBfree, Ratatouille,
   NAM LV2, zam). They are exposed through `LV2_PATH`, `CLAP_PATH` and `VST3_PATH`.
+
+## Where your music lives
+
+The app has no music of its own. Songs, kits, amps, kit profiles and notes live in a library
+folder, and stem zips are looked for in a stems folder. Each is a path written in a one-line
+file:
+
+```
+~/.config/starfire/library    # default ~/Music/STARFIRE
+~/.config/starfire/stems      # default ~/Music/STARFIRE/stems
+```
+
+## Driving the app from the command line
+
+Everything the app does can also be done with `starfire-cli ctl` while STAR/FIRE is running:
+
+```sh
+starfire-cli ctl help            # every command
+starfire-cli ctl state           # what the app shows now (JSON)
+starfire-cli ctl mode tone
+starfire-cli ctl select_track Guitar
+starfire-cli ctl run '{"cmd":"set_tempo","bpm":121}'
+starfire-cli ctl run '{"cmd":"set_tone","path":"spread.on","value":true}'   # analog spreader; also spread.width, time_ms, drift, tone_hz
+starfire-cli ctl run '{"cmd":"track_tone","track":"Rhythm L"}'   # tone changes now stay on that track (picking it in the app does the same)
+starfire-cli ctl drum_editor open=true track=Kit grid=1/16 bar=17
+starfire-cli ctl run '{"cmd":"edit_notes","track":"Kit","add":[{"bar":17.5,"key":38,"vel":40}]}'
+starfire-cli ctl run '{"cmd":"set_feel","track":"Kit","preset":"live"}'
+starfire-cli ctl run '{"cmd":"set_eq","track":"Bass","band":1,"kind":"low_cut","hz":40}'   # parametric EQ on any track; band 2, 3… add more (bell, shelves, cuts, notch)
+starfire-cli ctl tab_view open=true track=Guitar bar=17
+starfire-cli ctl run '{"cmd":"set_loop_gap","beats":2}'   # 2 beats of click between loop passes, to get ready
+starfire-cli ctl run '{"cmd":"move_track","track":"Bass","before":"Drums"}'   # move a track; no "before" = to the end
+starfire-cli ctl run '{"cmd":"loop_section","name":"Verse 1","to":"Chorus 1"}'   # loop several sections as one run
+starfire-cli ctl tuner open=true      # then `ctl state` gives the note and cents under "tuner"
+starfire-cli ctl run '{"cmd":"set_tab","track":"Guitar","key":"C major","chords":[{"bar":1,"name":"C5"}],"parts":[{"name":"Rhythm","notes":[{"bar":1,"string":5,"fret":3,"beats":1}]}]}'
+```
+
+The rule: every new feature gets a `ctl` command. See [Control](docs/design/BASELINE.md#control).
+

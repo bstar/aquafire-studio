@@ -9,6 +9,45 @@ use starfire_devices::{self as dev, CaptureInfo, Loaded, Swap, ToneHost, TonePar
 use starfire_model::tone::{self as mt, AMPS_DIR, CABS_DIR, Rig, Tone};
 use std::path::{Path, PathBuf};
 
+/// Bump to render every take again (the chain's sound changed).
+const REAMP_VERSION: u32 = 1;
+
+/// What a take sounds like through `tone` at `bpm` and `level_db`: equal keys, equal sound.
+/// The name, star and notes are not part of it.
+pub fn reamp_key(tone: &Tone, bpm: f64, level_db: f32) -> String {
+    let plain = Tone { name: String::new(), favourite: false, notes: String::new(), ..tone.clone() };
+    let text = format!("{REAMP_VERSION}|{bpm:.4}|{level_db:.2}|{}", serde_json::to_string(&plain).expect("tone serializes"));
+    // FNV-1a: the same on every run and build.
+    let h = text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3));
+    format!("{h:016x}")
+}
+
+/// The clean guitar `di` played through `tone`: what recording it through that tone would
+/// have given, as stereo. Runs a chain of its own, so it can be called from any thread.
+pub fn reamp(album: &Path, rig: &Rig, tone: &Tone, bpm: f64, level_db: f32, di: &[f32], sample_rate: u32) -> Result<[Vec<f32>; 2], String> {
+    if sample_rate != DEVICE_RATE {
+        return Err(format!("the clean guitar is at {sample_rate} Hz, the tone runs at {DEVICE_RATE}"));
+    }
+    let (rig, mut chain) = ToneRig::offline(album, rig.clone(), tone, bpm, level_db);
+    if let Some(p) = rig.problems.first() {
+        return Err(p.clone());
+    }
+    const BLOCK: usize = 512;
+    let (mut l, mut r) = (vec![0.0f32; di.len()], vec![0.0f32; di.len()]);
+    // Silence first, so the chain's fades and gate are where they are mid-song.
+    let (mut sl, mut sr) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
+    for _ in 0..(DEVICE_RATE as usize / 2 / BLOCK) {
+        chain.process(&[0.0; BLOCK], &mut sl, &mut sr);
+    }
+    let mut at = 0;
+    while at < di.len() {
+        let n = BLOCK.min(di.len() - at);
+        chain.process(&di[at..at + n], &mut l[at..at + n], &mut r[at..at + n]);
+        at += n;
+    }
+    Ok([l, r])
+}
+
 /// The engine runs at the interface's rate; captures and IRs are built for it.
 pub const DEVICE_RATE: u32 = 48_000;
 
@@ -26,6 +65,11 @@ pub struct ToneRig {
     pub problems: Vec<String>,
     bpm: f64,
     pub(crate) autosave: bool,
+    /// The tone in use belongs to a track: the engine keeps it in the song, and the album's
+    /// saved tone of the same name is left alone.
+    pub(crate) own: bool,
+    /// The shared tone, kept while a track's own is in use.
+    kept: Option<Tone>,
 }
 
 /// The current tone as the assistant sees it.
@@ -117,7 +161,7 @@ impl ToneRig {
             .unwrap_or_else(|| Tone { name: DEFAULT_TONE.into(), ..Default::default() });
         let mut rig = rig;
         rig.tone = Some(tone.name.clone());
-        let mut r = ToneRig { album, host, processor: Some(processor), tone, rig, pedal: None, amp: None, cab_a: false, cab_b: false, problems: Vec::new(), bpm: 120.0, autosave };
+        let mut r = ToneRig { album, host, processor: Some(processor), tone, rig, pedal: None, amp: None, cab_a: false, cab_b: false, problems: Vec::new(), bpm: 120.0, autosave, own: false, kept: None };
         r.load_gear();
         r.publish();
         r
@@ -157,13 +201,51 @@ impl ToneRig {
     }
 
     fn save(&mut self) -> Result<(), crate::Error> {
-        // So the next start opens this tone again.
-        self.rig.tone = Some(self.tone.name.clone());
+        if !self.own {
+            // So the next start opens this tone again.
+            self.rig.tone = Some(self.tone.name.clone());
+        }
         if self.autosave {
-            self.tone.save(&self.album)?;
+            if !self.own {
+                self.tone.save(&self.album)?;
+            }
             self.rig.save();
         }
         Ok(())
+    }
+
+    /// Puts `tone` in use: a track's own (`own`) or the shared one. Captures and IRs are only
+    /// loaded again when they differ from what is loaded.
+    pub(crate) fn adopt(&mut self, tone: Tone, own: bool) {
+        let gear = |t: &Tone| (t.pedal.model.clone(), t.amp.model.clone(), t.cab.ir.clone(), t.cab.ir_b.clone());
+        let reload = gear(&tone) != gear(&self.tone);
+        if own && !self.own {
+            self.kept = Some(self.tone.clone());
+        }
+        self.tone = tone;
+        self.own = own;
+        if reload {
+            self.load_gear();
+        }
+        self.publish();
+    }
+
+    /// A rig of its own for rendering off the audio thread: this tone, heard at `level_db`.
+    pub(crate) fn offline(album: &Path, mut rig: Rig, tone: &Tone, bpm: f64, level_db: f32) -> (ToneRig, ToneProcessor) {
+        let (host, processor) = dev::tone_chain(DEVICE_RATE as f32);
+        rig.monitor = true;
+        rig.monitor_db = level_db;
+        let mut r = ToneRig { album: album.to_path_buf(), host, processor: None, tone: tone.clone(), rig, pedal: None, amp: None, cab_a: false, cab_b: false, problems: Vec::new(), bpm, autosave: false, own: true, kept: None };
+        r.load_gear();
+        r.publish();
+        (r, processor)
+    }
+
+    /// Back to the shared tone: the album's saved tone last in use.
+    pub(crate) fn shared(&mut self) {
+        let saved = || self.rig.tone.as_deref().and_then(|n| Tone::load(&Tone::path_in(&self.album, n)).ok());
+        let tone = if self.own { self.kept.clone().or_else(saved) } else { None }.unwrap_or_else(|| self.tone.clone());
+        self.adopt(tone, false);
     }
 
     fn send(&mut self, s: Swap) {
@@ -313,7 +395,6 @@ impl ToneRig {
     pub fn open(&mut self, name: &str) -> Result<String, crate::Error> {
         let found = Tone::list(&self.album).into_iter().find(|t| t.name.eq_ignore_ascii_case(name)).ok_or_else(|| crate::Error::Invalid(format!("no tone named “{name}”")))?;
         self.tone = found;
-        self.rig.tone = Some(self.tone.name.clone());
         self.load_gear();
         self.publish();
         self.save()?;
@@ -329,11 +410,14 @@ impl ToneRig {
             return Err(crate::Error::Invalid(format!("there is already a tone named “{name}”")));
         }
         self.tone = if copy { Tone { name: name.into(), favourite: false, ..self.tone.clone() } } else { Tone { name: name.into(), ..Default::default() } };
-        self.rig.tone = Some(self.tone.name.clone());
         if !copy {
             self.load_gear();
         }
         self.publish();
+        // "Save as" from a track's own tone still writes the album's saved tone.
+        if self.own && self.autosave {
+            self.tone.save(&self.album)?;
+        }
         self.save()?;
         Ok(format!("New tone: {name}"))
     }
@@ -345,8 +429,11 @@ impl ToneRig {
         }
         let old = Tone::path_in(&self.album, &self.tone.name);
         let was = std::mem::replace(&mut self.tone.name, name.into());
-        self.rig.tone = Some(name.into());
         self.save()?;
+        if self.own {
+            // A track's own tone: only its name changes; the saved tone it came from stays.
+            return Ok(format!("Tone “{was}” renamed “{name}”"));
+        }
         if self.autosave && old != Tone::path_in(&self.album, name) {
             let _ = std::fs::remove_file(old);
         }
@@ -363,6 +450,13 @@ impl ToneRig {
         self.publish();
         self.save()?;
         Ok(if self.rig.monitor { format!("Monitoring on at {:+.1} dB", self.rig.monitor_db) } else { "Monitoring off".into() })
+    }
+
+    /// Which capture port the guitar comes in on (a regex over JACK port names), kept for the
+    /// next start. The audio side reconnects it live.
+    pub fn set_input(&mut self, pattern: &str) -> Result<(), crate::Error> {
+        self.rig.input = pattern.to_string();
+        self.save()
     }
 
     pub fn set_interface_level(&mut self, dbu: Option<f32>) -> Result<String, crate::Error> {
@@ -460,6 +554,10 @@ fn clamp(t: &mut Tone) {
         *g = g.clamp(-12.0, 12.0);
     }
     t.cab.blend = t.cab.blend.clamp(0.0, 1.0);
+    t.spread.width = t.spread.width.clamp(0.0, 1.0);
+    t.spread.time_ms = t.spread.time_ms.clamp(5.0, 40.0);
+    t.spread.drift = t.spread.drift.clamp(0.0, 1.0);
+    t.spread.tone_hz = t.spread.tone_hz.clamp(1500.0, 12_000.0);
     t.delay.beats = t.delay.beats.clamp(0.0625, 4.0);
     t.delay.feedback = t.delay.feedback.clamp(0.0, 0.95);
     t.delay.mix = t.delay.mix.clamp(0.0, 1.0);
@@ -479,6 +577,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         (ToneRig::new(dir.clone(), false), dir)
+    }
+
+    #[test]
+    fn a_clean_guitar_is_played_through_a_tone_off_the_audio_thread() {
+        let album = std::env::temp_dir().join("starfire-no-album");
+        let di: Vec<f32> = (0..48_000).map(|i| 0.2 * (i as f32 * 0.03).sin()).collect();
+        let mut tone = Tone::default();
+        tone.amp.on = false;
+        tone.gate.on = false;
+        let rig = Rig::default();
+        let [l, r] = reamp(&album, &rig, &tone, 120.0, 0.0, &di, DEVICE_RATE).unwrap();
+        assert_eq!((l.len(), r.len()), (di.len(), di.len()));
+        let peak = |v: &[f32]| v.iter().fold(0f32, |a, x| a.max(x.abs()));
+        assert!(peak(&l) > 0.05 && l.iter().all(|v| v.is_finite()));
+        // It starts at full level (no fade at the top of the take) and mono stays mono.
+        assert!(peak(&l[..2000]) > 0.05);
+        assert_eq!(l, r);
+        // Heard 6 dB lower, it is 6 dB lower; with the spreader on, the sides differ.
+        let [low, _] = reamp(&album, &rig, &tone, 120.0, -6.0, &di, DEVICE_RATE).unwrap();
+        assert!((peak(&low) / peak(&l) - 0.501).abs() < 0.02);
+        tone.spread.on = true;
+        let [l2, r2] = reamp(&album, &rig, &tone, 120.0, 0.0, &di, DEVICE_RATE).unwrap();
+        assert_ne!(l2, r2);
+        assert!(reamp(&album, &rig, &tone, 120.0, 0.0, &di, 44_100).is_err());
+        // The key follows the sound, not the name.
+        let named = Tone { name: "Other".into(), favourite: true, ..tone.clone() };
+        assert_eq!(reamp_key(&tone, 120.0, 0.0), reamp_key(&named, 120.0, 0.0));
+        let mut wider = tone.clone();
+        wider.spread.width = 0.9;
+        assert_ne!(reamp_key(&tone, 120.0, 0.0), reamp_key(&wider, 120.0, 0.0));
+        assert_ne!(reamp_key(&tone, 120.0, 0.0), reamp_key(&tone, 121.0, 0.0));
+        assert_ne!(reamp_key(&tone, 120.0, 0.0), reamp_key(&tone, 120.0, -6.0));
     }
 
     #[test]

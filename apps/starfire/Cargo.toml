@@ -1,6 +1,6 @@
 [package]
 name = "starfire"
-description = "STAR/FIRE: a personal Linux DAW for the Aquafire albums"
+description = "STAR/FIRE: a personal Linux DAW for recording albums"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

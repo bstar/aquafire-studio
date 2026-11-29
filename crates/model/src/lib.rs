@@ -120,6 +120,506 @@ pub struct Track {
     /// The [`Group`] this track is in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_id: Option<u32>,
+    /// A MIDI track: notes played by an instrument instead of audio.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub midi: Option<Midi>,
+    /// Tablature for what this track plays ([`Tab`]), written by the assistant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab: Option<Tab>,
+    /// This track's own guitar tone: a whole copy of the settings, changed without touching
+    /// the album's saved tones or any other track. `None` plays the shared tone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone: Option<tone::Tone>,
+    /// The track's parametric EQ, after everything else it does and before its fader.
+    #[serde(default, skip_serializing_if = "Eq::is_unset")]
+    pub eq: Eq,
+}
+
+/// The notes of a MIDI track and what plays them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Midi {
+    pub instrument: Instrument,
+    /// In time order.
+    #[serde(default)]
+    pub notes: Vec<Note>,
+    /// The musician's level and EQ per drum, on top of the kit's built-in mix.
+    #[serde(default, skip_serializing_if = "KitMix::is_flat")]
+    pub mix: KitMix,
+    /// The kit profile last opened or saved here ([`KitProfile`]), by name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// How the written notes are played ([`Feel`]): never written into them.
+    #[serde(default, skip_serializing_if = "Feel::is_off")]
+    pub feel: Feel,
+}
+
+/// The drums a kit's mix has controls for, in [`KitMix::parts`] order.
+pub const KIT_PARTS: [&str; 6] = ["Kick", "Snare", "Toms", "Cymbals", "Overheads", "Room"];
+
+/// Level and three-band EQ for one drum, all in dB (0 = as the kit's mix has it).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct PartMix {
+    #[serde(default)]
+    pub level: f32,
+    #[serde(default)]
+    pub low: f32,
+    #[serde(default)]
+    pub mid: f32,
+    #[serde(default)]
+    pub high: f32,
+}
+
+impl PartMix {
+    pub fn values(&self) -> [f32; 4] {
+        [self.level, self.low, self.mid, self.high]
+    }
+}
+
+/// The kind of space a drum reverb makes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReverbKind {
+    /// A small live room: strong early reflections, short and dense.
+    Room,
+    /// A bright, smooth plate (the classic snare reverb).
+    #[default]
+    Plate,
+    /// A big hall: long and wide.
+    Hall,
+    /// An echo chamber: between a room and a hall, bright.
+    Chamber,
+    /// A big room cut off by a gate (the 80s snare); `decay_s` is how long the gate stays open.
+    Gated,
+}
+
+impl ReverbKind {
+    pub const ALL: [ReverbKind; 5] = [ReverbKind::Room, ReverbKind::Plate, ReverbKind::Hall, ReverbKind::Chamber, ReverbKind::Gated];
+    pub fn label(self) -> &'static str {
+        match self {
+            ReverbKind::Room => "Room",
+            ReverbKind::Plate => "Plate",
+            ReverbKind::Hall => "Hall",
+            ReverbKind::Chamber => "Chamber",
+            ReverbKind::Gated => "Gated",
+        }
+    }
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|k| *k == self).unwrap_or(1)
+    }
+    /// A good decay (or gate time) and pre-delay to start from when picked.
+    pub fn defaults(self) -> (f32, f32) {
+        match self {
+            ReverbKind::Room => (0.8, 5.0),
+            ReverbKind::Plate => (1.6, 15.0),
+            ReverbKind::Hall => (2.8, 25.0),
+            ReverbKind::Chamber => (1.3, 10.0),
+            ReverbKind::Gated => (0.3, 0.0),
+        }
+    }
+    pub fn parse(s: &str) -> Option<ReverbKind> {
+        let n = s.trim().to_lowercase();
+        Self::ALL.into_iter().find(|k| k.label().to_lowercase() == n || (n.starts_with("gate") && *k == ReverbKind::Gated))
+    }
+}
+
+/// A reverb on the kit, fed mostly by the snare and toms.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DrumReverb {
+    pub kind: ReverbKind,
+    /// 0 off … 1 a lot.
+    pub amount: f32,
+    /// The tail's decay (for Gated: how long the gate stays open).
+    pub decay_s: f32,
+    pub predelay_ms: f32,
+    /// 0 dark … 1 bright.
+    pub tone: f32,
+}
+
+impl Default for DrumReverb {
+    fn default() -> DrumReverb {
+        DrumReverb { kind: ReverbKind::Plate, amount: 0.0, decay_s: 1.6, predelay_ms: 15.0, tone: 0.5 }
+    }
+}
+
+impl DrumReverb {
+    /// [amount, decay, pre-delay, tone, kind index], as the kit's mix takes them.
+    pub fn values(&self) -> [f32; 5] {
+        [self.amount, self.decay_s, self.predelay_ms, self.tone, self.kind.index() as f32]
+    }
+}
+
+/// How one drum's hits are shaped, on top of its level and EQ.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DrumShape {
+    /// The front of each hit, dB: up for more crack, down to soften (−12…+12).
+    pub attack: f32,
+    /// The ring after each hit, dB: up for a longer, fatter drum, down for a tight one (−12…+12).
+    pub sustain: f32,
+    /// A narrow band to cut a ring (or bring out a tone): its frequency in Hz (60…12000)…
+    pub ring_hz: f32,
+    /// …and its cut or boost in dB (−24…+12).
+    pub ring_db: f32,
+    /// How much more or less of it goes to the reverb, dB (0 = the kit's own balance).
+    pub send: f32,
+    /// A gate on its mics, 0 off … 1 shut tight between hits: keeps the other drums out.
+    pub gate: f32,
+    /// A compressor on the drum, 0 off … 1 hard: evens its hits out and brings up their body
+    /// (its level is made up, so it gets denser, not quieter).
+    pub squeeze: f32,
+}
+
+impl Default for DrumShape {
+    fn default() -> DrumShape {
+        DrumShape { attack: 0.0, sustain: 0.0, ring_hz: 400.0, ring_db: 0.0, send: 0.0, gate: 0.0, squeeze: 0.0 }
+    }
+}
+
+impl DrumShape {
+    pub fn values(&self) -> [f32; 7] {
+        [self.attack, self.sustain, self.ring_hz, self.ring_db, self.send, self.gate, self.squeeze]
+    }
+}
+
+/// One of the kit's microphones in the mix.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MicMix {
+    /// dB on top of the kit's own balance (−60…+12).
+    pub level: f32,
+    pub mute: bool,
+    pub solo: bool,
+    /// Polarity flipped against the kit's own.
+    pub flip: bool,
+    /// Where it sits, −1 left … +1 right; none is the kit's own place.
+    pub pan: Option<f32>,
+    /// The microphone it sounds like; none is the kit's own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<MicModel>,
+    /// How far it stands from its drum: −1 as near as it goes … 0 the kit's own … +1 as far
+    /// (an overhead's height). See [`MicMix::metres`].
+    pub distance: f32,
+    /// Where on the drum it points: −1 the middle of the head … 0 the kit's own … +1 its edge.
+    pub position: f32,
+}
+
+/// What kind of mic a channel is, for where it can stand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MicKind {
+    Close,
+    Overhead,
+    Room,
+}
+
+impl MicKind {
+    /// The kind of the mic channel called `name` ("SnareTop", "OHLeft", "AmbRight"…).
+    pub fn of(name: &str) -> MicKind {
+        let n = name.to_lowercase();
+        if n.contains("amb") || n.contains("room") {
+            MicKind::Room
+        } else if n.starts_with("oh") || n.contains("overhead") {
+            MicKind::Overhead
+        } else {
+            MicKind::Close
+        }
+    }
+}
+
+impl MicMix {
+    /// A distance setting (−1…1) in metres: a close mic 2 cm … 8 cm … 40 cm from the head, an
+    /// overhead 0.6 m … 1.2 m … 2 m above the kit.
+    pub fn metres(kind: MicKind, distance: f32) -> f32 {
+        let d = distance.clamp(-1.0, 1.0);
+        match kind {
+            MicKind::Close => 0.08 * if d < 0.0 { 4f32.powf(d) } else { 5f32.powf(d) },
+            MicKind::Overhead => 1.2 * if d < 0.0 { 2f32.powf(d) } else { (5.0f32 / 3.0).powf(d) },
+            MicKind::Room => 0.0,
+        }
+    }
+    /// The distance setting for `metres` (the inverse of [`MicMix::metres`]).
+    pub fn distance_of(kind: MicKind, metres: f32) -> f32 {
+        let (own, near, far): (f32, f32, f32) = match kind {
+            MicKind::Close => (0.08, 4.0, 5.0),
+            MicKind::Overhead => (1.2, 2.0, 5.0 / 3.0),
+            MicKind::Room => return 0.0,
+        };
+        let r = (metres.max(1e-4) / own).ln();
+        (if r < 0.0 { r / near.ln() } else { r / far.ln() }).clamp(-1.0, 1.0)
+    }
+    /// Where it stands and points, in words ("3 cm, edge"); empty at the kit's own place.
+    pub fn place_text(&self, kind: MicKind) -> String {
+        let mut w = Vec::new();
+        if self.distance != 0.0 {
+            let m = MicMix::metres(kind, self.distance);
+            w.push(match kind {
+                MicKind::Close => format!("{:.0} cm", m * 100.0),
+                MicKind::Overhead => format!("{m:.1} m up"),
+                MicKind::Room => String::new(),
+            });
+        }
+        if kind == MicKind::Close && self.position != 0.0 {
+            w.push(if self.position < -0.6 { "middle" } else if self.position < 0.0 { "toward the middle" } else if self.position > 0.6 { "edge" } else { "toward the edge" }.to_string());
+        }
+        w.retain(|x| !x.is_empty());
+        w.join(", ")
+    }
+}
+
+/// The room around the room mics.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoomSize {
+    /// The room the kit was recorded in, as it is.
+    #[default]
+    Own,
+    Small,
+    Medium,
+    Large,
+}
+
+impl RoomSize {
+    pub const ALL: [RoomSize; 4] = [RoomSize::Own, RoomSize::Small, RoomSize::Medium, RoomSize::Large];
+    pub fn id(self) -> &'static str {
+        ["own", "small", "medium", "large"][self as usize]
+    }
+    pub fn name(self) -> &'static str {
+        ["Kit's own", "Small", "Medium", "Large"][self as usize]
+    }
+    pub fn find(s: &str) -> Option<RoomSize> {
+        let k = s.trim().to_lowercase();
+        RoomSize::ALL.into_iter().find(|r| r.id() == k || r.name().to_lowercase() == k).or(matches!(k.as_str(), "kit" | "none" | "off").then_some(RoomSize::Own))
+    }
+}
+
+/// What a mic sounds like: a famous microphone's voice laid over the kit's recording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MicModel {
+    Sm57,
+    Md421,
+    E604,
+    Beta52,
+    D112,
+    Re20,
+    U47Fet,
+    U87,
+    C414,
+    Km184,
+    C451,
+    R121,
+    Coles4038,
+}
+
+/// How a microphone looks on the stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MicBody {
+    /// A slim dynamic (SM57).
+    Dynamic,
+    /// A fat dynamic or clip-on (MD 421, e604).
+    BigDynamic,
+    /// A kick mic: a ball or a fat can.
+    Kick,
+    /// A large-diaphragm condenser.
+    Large,
+    /// A pencil condenser.
+    Pencil,
+    /// A ribbon.
+    Ribbon,
+}
+
+impl MicModel {
+    pub const ALL: [MicModel; 13] = [
+        MicModel::Sm57,
+        MicModel::Md421,
+        MicModel::E604,
+        MicModel::Beta52,
+        MicModel::D112,
+        MicModel::Re20,
+        MicModel::U47Fet,
+        MicModel::U87,
+        MicModel::C414,
+        MicModel::Km184,
+        MicModel::C451,
+        MicModel::R121,
+        MicModel::Coles4038,
+    ];
+    /// Its index in [`MicModel::ALL`].
+    pub fn index(self) -> usize {
+        MicModel::ALL.iter().position(|m| *m == self).unwrap_or(0)
+    }
+    /// Its id, as commands and song files spell it ("sm57").
+    pub fn id(self) -> &'static str {
+        self.info().0
+    }
+    /// Its full name.
+    pub fn name(self) -> &'static str {
+        self.info().1
+    }
+    /// A short name for a narrow label.
+    pub fn short(self) -> &'static str {
+        self.info().2
+    }
+    /// What it does to the sound, in a line.
+    pub fn about(self) -> &'static str {
+        self.info().3
+    }
+    pub fn body(self) -> MicBody {
+        self.info().4
+    }
+    fn info(self) -> (&'static str, &'static str, &'static str, &'static str, MicBody) {
+        use MicBody::*;
+        match self {
+            MicModel::Sm57 => ("sm57", "Shure SM57", "SM57", "Dynamic: tight lows, a bright bite at 5–6 kHz. The snare and guitar-cab classic.", Dynamic),
+            MicModel::Md421 => ("md421", "Sennheiser MD 421", "MD421", "Dynamic: full lows and a clear top. Toms' favourite.", BigDynamic),
+            MicModel::E604 => ("e604", "Sennheiser e604", "e604", "Clip-on dynamic: punchy, the boxy mids pulled back.", BigDynamic),
+            MicModel::Beta52 => ("beta52", "Shure Beta 52A", "Beta52", "Kick: a big low thump and a sharp click at 4 kHz.", Kick),
+            MicModel::D112 => ("d112", "AKG D112", "D112", "Kick: round boom, the box scooped, beater snap on top.", Kick),
+            MicModel::Re20 => ("re20", "Electro-Voice RE20", "RE20", "Big dynamic: even and natural, a little dark.", Kick),
+            MicModel::U47Fet => ("u47fet", "Neumann U 47 fet", "U47", "Large condenser: deep, smooth lows. Outside the kick, or in the room.", Large),
+            MicModel::U87 => ("u87", "Neumann U 87", "U87", "Large condenser: open, with a soft lift around 10 kHz.", Large),
+            MicModel::C414 => ("c414", "AKG C414", "C414", "Large condenser: detailed and bright. Overheads and rooms.", Large),
+            MicModel::Km184 => ("km184", "Neumann KM 184", "KM184", "Pencil condenser: clean and accurate, airy top.", Pencil),
+            MicModel::C451 => ("c451", "AKG C451", "C451", "Pencil condenser: crisp and bright. Hi-hats and cymbals.", Pencil),
+            MicModel::R121 => ("r121", "Royer R-121", "R121", "Ribbon: warm and dark, smooth cymbals.", Ribbon),
+            MicModel::Coles4038 => ("coles4038", "Coles 4038", "4038", "Ribbon: very dark and vintage. Classic overheads.", Ribbon),
+        }
+    }
+    /// The model whose id or name is `s` ("sm57", "SM 57", "Shure SM57"…).
+    pub fn find(s: &str) -> Option<MicModel> {
+        let k = |x: &str| x.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase();
+        let want = k(s);
+        MicModel::ALL.into_iter().find(|m| k(m.id()) == want || k(m.name()) == want || k(m.short()) == want)
+    }
+}
+
+/// The most microphones a kit's mix has (DrumGizmo's 16 outputs).
+pub const KIT_MICS: usize = 16;
+
+/// The whole kit's sound after the mics are mixed.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KitBus {
+    /// Saturation drive, dB on top of the kit's own (−12 clean … +6 crushed).
+    pub drive: f32,
+    /// The parallel smash under the kit, dB on top of the kit's own (−24…+12).
+    pub smash: f32,
+    /// How far back the room mics are, metres (0…12): later and roomier.
+    pub room_m: f32,
+    /// The overheads' width, 0 mono … 1 as recorded.
+    pub width: f32,
+    /// The room the room mics stand in: the kit's own, or a small, medium or large one added
+    /// around them.
+    pub room_size: RoomSize,
+}
+
+impl Default for KitBus {
+    fn default() -> KitBus {
+        KitBus { drive: 0.0, smash: 0.0, room_m: 0.0, width: 1.0, room_size: RoomSize::Own }
+    }
+}
+
+impl KitBus {
+    pub fn values(&self) -> [f32; 5] {
+        [self.drive, self.smash, self.room_m, self.width, self.room_size as usize as f32]
+    }
+}
+
+/// The musician's tweaks to a kit's mix: per drum (see [`KIT_PARTS`]), per microphone (in the
+/// kit's channel order), the whole kit, and its reverb.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct KitMix {
+    #[serde(default)]
+    pub parts: [PartMix; 6],
+    #[serde(default)]
+    pub reverb: DrumReverb,
+    #[serde(default)]
+    pub shape: [DrumShape; 6],
+    #[serde(default)]
+    pub mics: [MicMix; KIT_MICS],
+    #[serde(default)]
+    pub bus: KitBus,
+}
+
+impl KitMix {
+    pub fn is_flat(&self) -> bool {
+        *self == KitMix::default()
+    }
+    /// The part called `name` ("kick", "Snare"…), by index.
+    pub fn part_index(name: &str) -> Option<usize> {
+        let n = name.trim().to_lowercase();
+        KIT_PARTS.iter().position(|p| p.to_lowercase() == n || p.to_lowercase().trim_end_matches('s') == n.trim_end_matches('s'))
+    }
+    pub fn values(&self) -> [[f32; 4]; 6] {
+        self.parts.map(|p| p.values())
+    }
+    /// Each mic as the mix takes it: [level dB, 1 heard / 0 silent, 1 flipped, pan −1…1 or
+    /// 2 for the kit's own, model (0 the kit's own, else 1 + its index in [`MicModel::ALL`]),
+    /// distance and position (−1…1 around the kit's own)]. A soloed mic silences the others.
+    pub fn mic_values(&self) -> [[f32; 7]; KIT_MICS] {
+        let solo = self.mics.iter().any(|m| m.solo);
+        self.mics.map(|m| [m.level, if m.mute || (solo && !m.solo) { 0.0 } else { 1.0 }, if m.flip { 1.0 } else { 0.0 }, m.pan.map_or(2.0, |p| p.clamp(-1.0, 1.0)), m.model.map_or(0.0, |x| x.index() as f32 + 1.0), m.distance.clamp(-1.0, 1.0), m.position.clamp(-1.0, 1.0)])
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Instrument {
+    /// A DrumGizmo kit: its drumkit XML file (the MIDI map next to it is used).
+    #[serde(rename = "drumgizmo")]
+    DrumGizmo { kit: PathBuf },
+}
+
+impl Instrument {
+    /// The kit's folder name, for display ("CrocellKit").
+    pub fn label(&self) -> String {
+        match self {
+            Instrument::DrumGizmo { kit } => kit.parent().and_then(|p| p.file_name()).or(kit.file_stem()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "no kit".into()),
+        }
+    }
+}
+
+/// One MIDI note. A drum rings out when `len_s` is 0; with a length, a hand stops it that long
+/// after the hit (a grabbed crash).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Note {
+    /// Song time of the hit, seconds.
+    pub t_s: f64,
+    pub key: u8,
+    /// 1–127.
+    pub vel: u8,
+    #[serde(default)]
+    pub len_s: f64,
+    /// A hand-placed offset from `t_s`, ms: the note is written at `t_s` and sounds this much
+    /// later (or earlier). See [`feel`].
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub nudge_ms: f32,
+}
+
+pub(crate) fn is_zero(v: &f32) -> bool {
+    *v == 0.0
+}
+
+/// General MIDI drum names (channel 10), for showing notes.
+pub fn gm_drum_name(key: u8) -> Option<&'static str> {
+    Some(match key {
+        35 | 36 => "Kick",
+        37 => "Side stick",
+        38 | 40 => "Snare",
+        39 => "Clap",
+        41 | 43 => "Floor tom",
+        42 => "Hi-hat closed",
+        44 => "Hi-hat pedal",
+        45 | 47 => "Low tom",
+        46 => "Hi-hat open",
+        48 | 50 => "High tom",
+        49 | 57 => "Crash",
+        51 | 59 => "Ride",
+        52 => "China",
+        53 => "Ride bell",
+        55 => "Splash",
+        _ => return None,
+    })
 }
 
 /// A folder of tracks that sit side by side, with its own mute, solo, level and pan on top of
@@ -144,6 +644,12 @@ pub struct Group {
 }
 
 impl Track {
+    pub fn is_midi(&self) -> bool {
+        self.midi.is_some()
+    }
+    pub fn notes(&self) -> &[Note] {
+        self.midi.as_ref().map_or(&[], |m| &m.notes)
+    }
     pub fn clips(&self) -> &[Clip] {
         self.clips.as_deref().unwrap_or(&[])
     }
@@ -181,6 +687,16 @@ pub struct Take {
     /// The tone it was recorded with.
     #[serde(default)]
     pub tone: String,
+    /// What `file` sounds like, as a key of the tone settings and level it was recorded
+    /// through ([`Take::level_db`]). While the track's tone still has this key, `file` is
+    /// played; once it differs, the clean guitar (`di`) is played through the track's tone
+    /// instead. `None`: recorded before tracks had tones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone_key: Option<String>,
+    /// The listening level it was recorded at, dB: a take is as loud as it was heard, and
+    /// stays so when its tone changes. `None` until it is first needed (an older take).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level_db: Option<f32>,
     /// Loudest sample, dBFS.
     #[serde(default)]
     pub peak_db: f32,
@@ -239,6 +755,19 @@ impl Clip {
 /// Edits on a track's clip list. Each keeps the list sorted and free of overlaps, and returns
 /// how many clips it changed (0 means nothing was there to edit).
 pub mod tone;
+pub mod kit_changes;
+pub use kit_changes::{KitChange, KitSetup, mic_title};
+pub mod kit_profile;
+pub use kit_profile::KitProfile;
+pub mod feel;
+pub mod eq;
+pub mod folders;
+pub use eq::{BandKind, Eq, EqBand};
+pub use feel::{FEEL_DRUMS, FEEL_PRESETS, Feel, Grid, SwingOn};
+pub mod pattern;
+pub use pattern::{Pattern, PatternNote};
+pub mod tab;
+pub use tab::{Tab, TabChord, TabNote, TabPart};
 
 pub mod clip_edit {
     use super::Clip;
@@ -577,7 +1106,7 @@ pub struct Song {
     #[serde(default)]
     pub notes: Vec<String>,
     /// Master level in dB. Imported stems sum to a mastered mix that peaks above 0 dBFS
-    /// (The Fellowship: +2.7 dB), so the master starts with 6 dB of headroom.
+    /// (one song measured +2.7 dB), so the master starts with 6 dB of headroom.
     #[serde(default = "default_master_db")]
     pub master_db: f32,
     /// Practice settings (they apply only in Practice mode).
@@ -601,6 +1130,9 @@ pub struct Practice {
     pub count_in_bars: u32,
     /// Count in again before every pass of the loop, not only the first.
     pub count_in_each_pass: bool,
+    /// Beats of click between passes of a loop, to get ready for the next one (0 = none).
+    /// A count-in before every pass takes its place.
+    pub loop_gap_beats: f64,
     /// The track you are learning or replacing.
     pub part: Option<u32>,
     /// Its level while practising, in dB relative to its mix level ([`PART_OFF_DB`] or lower =
@@ -616,7 +1148,7 @@ pub const SPEED_MIN: f64 = 0.5;
 
 impl Default for Practice {
     fn default() -> Self {
-        Practice { count_in_bars: 1, count_in_each_pass: false, part: None, part_db: PART_OFF_DB, speed: 1.0 }
+        Practice { count_in_bars: 1, count_in_each_pass: true, loop_gap_beats: 0.0, part: None, part_db: PART_OFF_DB, speed: 1.0 }
     }
 }
 
@@ -714,6 +1246,29 @@ impl Song {
         }
         (if base == "Group" { 1 } else { 2 }..).map(|n| format!("{base} {n}")).find(|n| !taken(n)).unwrap()
     }
+    /// Moves a track to just before `before` (None: to the end). Groups stay whole: a grouped
+    /// track only changes place inside its group, and an ungrouped one never lands inside a
+    /// group (it goes in front of it). False if nothing moved.
+    pub fn move_track(&mut self, id: u32, before: Option<u32>) -> bool {
+        let Some(from) = self.tracks.iter().position(|t| t.id == id) else { return false };
+        let order: Vec<u32> = self.tracks.iter().map(|t| t.id).collect();
+        let t = self.tracks.remove(from);
+        let mut at = before.and_then(|b| self.tracks.iter().position(|x| x.id == b)).unwrap_or(self.tracks.len());
+        let run = |tracks: &[Track], g: u32| {
+            let a = tracks.iter().position(|x| x.group_id == Some(g));
+            a.map(|a| (a, tracks.iter().rposition(|x| x.group_id == Some(g)).unwrap() + 1))
+        };
+        match t.group_id.and_then(|g| run(&self.tracks, g)) {
+            Some((a, z)) => at = at.clamp(a, z),
+            None => {
+                if at > 0 && at < self.tracks.len() && self.tracks[at].group_id.is_some() && self.tracks[at - 1].group_id == self.tracks[at].group_id {
+                    at = run(&self.tracks, self.tracks[at].group_id.unwrap()).map_or(at, |r| r.0);
+                }
+            }
+        }
+        self.tracks.insert(at, t);
+        self.tracks.iter().map(|t| t.id).ne(order)
+    }
     /// Keeps groups tidy after an edit: drops groups with no tracks and links to missing groups,
     /// puts each group's tracks side by side (where its first track is), and lists the groups in
     /// track order.
@@ -801,10 +1356,10 @@ mod tests {
 
     #[test]
     fn bpm_from_zip_names() {
-        assert_eq!(bpm_from_name("The Fellowship Stems (121BPM).zip"), Some(121.0));
+        assert_eq!(bpm_from_name("First Song Stems (121BPM).zip"), Some(121.0));
         assert_eq!(bpm_from_name("Desert Journey Stems (110.99999999999999BPM).zip"), Some(111.0));
         assert_eq!(bpm_from_name("Hyperscore (full) Stems (125.00000000000001BPM).zip"), Some(125.0));
-        assert_eq!(bpm_from_name("The Fellowship Stems.zip"), None);
+        assert_eq!(bpm_from_name("First Song Stems.zip"), None);
         assert_eq!(bpm_from_name("Mark Bowen (Cover) Stems (74BPM).zip"), Some(74.0));
     }
 

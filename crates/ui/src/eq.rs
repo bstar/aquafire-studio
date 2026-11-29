@@ -1,0 +1,309 @@
+//! The inspector's EQ card (BASELINE › Inspector › EQ card): a track's parametric EQ, drawn
+//! as its curve with a point per band to drag.
+
+use crate::fonts;
+use crate::theme::Theme;
+use crate::tone::knob;
+use crate::widgets::{self, card};
+use eframe::egui::{self, Color32, Pos2, RichText, Sense, Stroke, Ui, Vec2};
+use starfire_devices::dsp;
+use starfire_engine::Command;
+use starfire_model::eq::{EQ_MAX_DB, EQ_MAX_HZ, EQ_MAX_Q, EQ_MIN_HZ, EQ_MIN_Q, MAX_BANDS};
+use starfire_model::{BandKind, Eq, EqBand, Track};
+
+/// What the card remembers while one track is shown.
+#[derive(Default)]
+pub struct State {
+    track: Option<u32>,
+    /// The band whose controls show (0-based).
+    sel: usize,
+    /// The band being dragged in the graph.
+    drag: Option<usize>,
+}
+
+const GRAPH_H: f32 = 150.0;
+const GRID_HZ: [f32; 10] = [20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10_000.0, 20_000.0];
+
+fn set(track: &str) -> Command {
+    Command::SetEq { track: track.to_string(), on: None, bands: None, band: None, kind: None, hz: None, db: None, q: None, band_on: None, remove: false, clear: false }
+}
+
+fn hz_text(hz: f32) -> String {
+    if hz >= 10_000.0 {
+        format!("{:.1} kHz", hz / 1000.0)
+    } else if hz >= 1000.0 {
+        format!("{:.2} kHz", hz / 1000.0)
+    } else {
+        format!("{hz:.0} Hz")
+    }
+}
+
+/// The curve of `eq` at `hz`, in dB.
+fn curve_db(coefs: &[dsp::Coefs], sr: f32, hz: f32) -> f32 {
+    coefs.iter().map(|c| c.response_db(sr, hz)).sum()
+}
+
+pub fn card_ui(ui: &mut Ui, t: &Theme, tr: &Track, color: Color32, sample_rate: u32, st: &mut State) -> Vec<Command> {
+    if st.track != Some(tr.id) {
+        *st = State { track: Some(tr.id), ..State::default() };
+    }
+    let mut out = Vec::new();
+    let eq = &tr.eq;
+    let name = tr.name.clone();
+    st.sel = st.sel.min(eq.bands.len().saturating_sub(1));
+    card(ui, t, |ui| {
+        ui.horizontal(|ui| {
+            widgets::card_fold(ui, t, "EQ", true);
+            ui.label(RichText::new(eq.summary()).font(fonts::ui(12.0)).color(t.dim));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if !eq.bands.is_empty() {
+                    if widgets::fl_button(ui, t, "Flat", None, crate::fl::Face::Up, 22.0).on_hover_text("Remove every band (undo brings them back)").clicked() {
+                        let mut c = set(&name);
+                        if let Command::SetEq { clear, .. } = &mut c {
+                            *clear = true;
+                        }
+                        out.push(c);
+                    }
+                    if widgets::fl_button(ui, t, "On", Some(eq.on), if eq.on { crate::fl::Face::On } else { crate::fl::Face::Up }, 22.0).on_hover_text("Hear the track with or without its EQ").clicked() {
+                        let mut c = set(&name);
+                        if let Command::SetEq { on, .. } = &mut c {
+                            *on = Some(!eq.on);
+                        }
+                        out.push(c);
+                    }
+                }
+            });
+        });
+        if widgets::folded(ui) {
+            return;
+        }
+        graph(ui, t, eq, &name, color, sample_rate as f32, st, &mut out);
+        // The bands, and the one picked.
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for i in 0..eq.bands.len() {
+                let on = i == st.sel;
+                if widgets::fl_button(ui, t, &(i + 1).to_string(), Some(eq.bands[i].on), if on { crate::fl::Face::On } else { crate::fl::Face::Up }, 22.0).on_hover_text(band_text(&eq.bands[i])).clicked() {
+                    st.sel = i;
+                }
+            }
+            if eq.bands.len() < MAX_BANDS && widgets::fl_button(ui, t, "+ Band", None, crate::fl::Face::Up, 22.0).on_hover_text("Add a band (or double-click in the graph)").clicked() {
+                // A new band lands where there is room: between the ones there are.
+                let hz = [1000.0, 250.0, 4000.0, 100.0, 8000.0, 500.0, 2000.0, 60.0][eq.bands.len() % 8];
+                out.push(add(&name, eq.bands.len(), BandKind::Bell, hz, 0.0));
+                st.sel = eq.bands.len();
+            }
+        });
+        let Some(b) = eq.bands.get(st.sel).copied() else {
+            ui.label(RichText::new("No bands yet: double-click in the graph where you want one, then drag it.").font(fonts::ui(12.0)).color(t.dim));
+            return;
+        };
+        let n = st.sel + 1;
+        let one = |f: &dyn Fn(&mut Command)| {
+            let mut c = set(&name);
+            if let Command::SetEq { band, .. } = &mut c {
+                *band = Some(n);
+            }
+            f(&mut c);
+            c
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for k in BandKind::ALL {
+                let on = b.kind == k;
+                if widgets::fl_button(ui, t, k.label(), None, if on { crate::fl::Face::On } else { crate::fl::Face::Up }, 22.0).clicked() && !on {
+                    out.push(one(&|c| {
+                        if let Command::SetEq { kind, .. } = c {
+                            *kind = Some(format!("{k:?}"));
+                        }
+                    }));
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            let (lo, hi) = (EQ_MIN_HZ.ln(), EQ_MAX_HZ.ln());
+            if let Some(v) = knob(ui, t, "Freq", b.hz.ln(), lo, hi, 1000f32.ln(), &hz_text(b.hz), color) {
+                out.push(one(&|c| {
+                    if let Command::SetEq { hz, .. } = c {
+                        *hz = Some(v.exp());
+                    }
+                }));
+            }
+            if b.kind.has_gain()
+                && let Some(v) = knob(ui, t, "Gain", b.db, -EQ_MAX_DB, EQ_MAX_DB, 0.0, &format!("{:+.1} dB", b.db), color)
+            {
+                out.push(one(&|c| {
+                    if let Command::SetEq { db, .. } = c {
+                        *db = Some(v);
+                    }
+                }));
+            }
+            let label = if matches!(b.kind, BandKind::Bell | BandKind::Notch) { "Width (Q)" } else { "Slope (Q)" };
+            if let Some(v) = knob(ui, t, label, b.q.ln(), EQ_MIN_Q.ln(), EQ_MAX_Q.ln(), if matches!(b.kind, BandKind::Bell | BandKind::Notch) { 0.0 } else { 0.707f32.ln() }, &format!("{:.2}", b.q), color) {
+                out.push(one(&|c| {
+                    if let Command::SetEq { q, .. } = c {
+                        *q = Some(v.exp());
+                    }
+                }));
+            }
+            ui.vertical(|ui| {
+                ui.add_space(22.0);
+                if widgets::fl_button(ui, t, "Band on", Some(b.on), if b.on { crate::fl::Face::On } else { crate::fl::Face::Up }, 24.0).on_hover_text("Hear the track with or without this band").clicked() {
+                    out.push(one(&|c| {
+                        if let Command::SetEq { band_on, .. } = c {
+                            *band_on = Some(!b.on);
+                        }
+                    }));
+                }
+                if widgets::fl_button(ui, t, "Remove", None, crate::fl::Face::Up, 24.0).clicked() {
+                    out.push(one(&|c| {
+                        if let Command::SetEq { remove, .. } = c {
+                            *remove = true;
+                        }
+                    }));
+                }
+            });
+        });
+        ui.label(RichText::new("Drag a point · wheel on it for width · double-click adds · right-click removes. Heard a moment after each move.").font(fonts::ui(11.0)).color(t.dim));
+    });
+    out
+}
+
+fn band_text(b: &EqBand) -> String {
+    let db = if b.kind.has_gain() { format!(" {:+.1} dB", b.db) } else { String::new() };
+    format!("{} · {}{db} · Q {:.2}{}", b.kind.label(), hz_text(b.hz), b.q, if b.on { "" } else { " · off" })
+}
+
+/// The command that adds band number `at + 1`.
+fn add(track: &str, at: usize, k: BandKind, f: f32, gain: f32) -> Command {
+    let mut c = set(track);
+    if let Command::SetEq { band, kind, hz, db, .. } = &mut c {
+        (*band, *kind, *hz, *db) = (Some(at + 1), Some(format!("{k:?}")), Some(f), Some(gain));
+    }
+    c
+}
+
+#[allow(clippy::too_many_arguments)]
+fn graph(ui: &mut Ui, t: &Theme, eq: &Eq, name: &str, color: Color32, sr: f32, st: &mut State, out: &mut Vec<Command>) {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), GRAPH_H), Sense::click_and_drag());
+    let p = ui.painter_at(rect);
+    crate::fl::well_at(&p, t, rect);
+    let inner = rect.shrink2(Vec2::new(6.0, 8.0));
+    let (lo, hi) = (EQ_MIN_HZ.ln(), EQ_MAX_HZ.ln());
+    let x_of = |hz: f32| inner.left() + (hz.ln() - lo) / (hi - lo) * inner.width();
+    let y_of = |db: f32| inner.center().y - db / EQ_MAX_DB * inner.height() / 2.0;
+    let hz_at = |x: f32| (lo + (x - inner.left()) / inner.width() * (hi - lo)).exp().clamp(EQ_MIN_HZ, EQ_MAX_HZ);
+    let db_at = |y: f32| ((inner.center().y - y) / (inner.height() / 2.0) * EQ_MAX_DB).clamp(-EQ_MAX_DB, EQ_MAX_DB);
+    // The grid: decades and their 2s and 5s, 0 and ±12 dB.
+    let faint = t.line.gamma_multiply(0.5);
+    for hz in GRID_HZ {
+        let main = hz == 100.0 || hz == 1000.0 || hz == 10_000.0;
+        p.line_segment([Pos2::new(x_of(hz), inner.top()), Pos2::new(x_of(hz), inner.bottom())], Stroke::new(1.0, if main { t.line } else { faint }));
+        if main {
+            let text = if hz >= 1000.0 { format!("{}k", hz as u32 / 1000) } else { format!("{}", hz as u32) };
+            p.text(Pos2::new(x_of(hz) + 3.0, inner.bottom()), egui::Align2::LEFT_BOTTOM, text, fonts::mono(9.0), t.dim);
+        }
+    }
+    for db in [-12.0, 0.0, 12.0f32] {
+        p.line_segment([Pos2::new(inner.left(), y_of(db)), Pos2::new(inner.right(), y_of(db))], Stroke::new(1.0, if db == 0.0 { t.line } else { faint }));
+        if db != 0.0 {
+            p.text(Pos2::new(inner.left() + 2.0, y_of(db) - 1.0), egui::Align2::LEFT_BOTTOM, format!("{db:+.0}"), fonts::mono(9.0), t.dim);
+        }
+    }
+    // The curve: what the bands that are on add up to (dimmed while the EQ is off).
+    let shown = Eq { on: true, bands: eq.bands.clone() };
+    let coefs = dsp::eq_coefs(&shown, sr);
+    let ink = if eq.on { color } else { t.dim };
+    let steps = inner.width().max(2.0) as usize / 2;
+    let pts: Vec<Pos2> = (0..=steps)
+        .map(|i| {
+            let x = inner.left() + inner.width() * i as f32 / steps as f32;
+            Pos2::new(x, y_of(curve_db(&coefs, sr, hz_at(x)).clamp(-EQ_MAX_DB * 1.1, EQ_MAX_DB * 1.1)))
+        })
+        .collect();
+    let zero = y_of(0.0);
+    for w in pts.windows(2) {
+        p.add(egui::Shape::convex_polygon(vec![w[0], w[1], Pos2::new(w[1].x, zero), Pos2::new(w[0].x, zero)], ink.gamma_multiply(0.12), Stroke::NONE));
+    }
+    p.add(egui::Shape::line(pts, Stroke::new(2.0, ink)));
+    // A point per band: on the curve's own gain for a bell or shelf, on the 0 line otherwise.
+    let node = |b: &EqBand| Pos2::new(x_of(b.hz), y_of(if b.kind.has_gain() { b.db } else { 0.0 }));
+    let pointer = resp.hover_pos().or_else(|| resp.interact_pointer_pos());
+    let near = pointer.and_then(|m| eq.bands.iter().enumerate().map(|(i, b)| (i, node(b).distance(m))).filter(|(_, d)| *d < 14.0).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i));
+    for (i, b) in eq.bands.iter().enumerate() {
+        let c = node(b);
+        let on = b.on && eq.on;
+        let hot = st.drag == Some(i) || (st.drag.is_none() && near == Some(i));
+        let fill = if i == st.sel { if on { color } else { t.dim } } else { t.well };
+        p.circle(c, if hot { 9.0 } else { 8.0 }, fill, Stroke::new(1.5, if on { color } else { t.dim }));
+        p.text(c, egui::Align2::CENTER_CENTER, (i + 1).to_string(), fonts::semi(10.0), if i == st.sel { t.ink } else if on { t.bright } else { t.dim });
+    }
+    // The mouse.
+    if resp.drag_started() {
+        st.drag = near;
+        if let Some(i) = near {
+            st.sel = i;
+        }
+    }
+    if let (Some(i), Some(m), true) = (st.drag, resp.interact_pointer_pos(), resp.dragged())
+        && let Some(b) = eq.bands.get(i)
+    {
+        let (f, g) = (hz_at(m.x), db_at(m.y));
+        if (f / b.hz - 1.0).abs() > 0.002 || (b.kind.has_gain() && (g - b.db).abs() > 0.05) {
+            let mut c = set(name);
+            if let Command::SetEq { band, hz, db, .. } = &mut c {
+                (*band, *hz) = (Some(i + 1), Some(f));
+                *db = b.kind.has_gain().then_some(g);
+            }
+            out.push(c);
+        }
+    }
+    if resp.drag_stopped() {
+        st.drag = None;
+    }
+    if resp.clicked()
+        && let Some(i) = near
+    {
+        st.sel = i;
+    }
+    if resp.double_clicked()
+        && near.is_none()
+        && eq.bands.len() < MAX_BANDS
+        && let Some(m) = resp.interact_pointer_pos()
+    {
+        // Far left or right makes a cut; the rest a bell at the gain pointed at.
+        let f = hz_at(m.x);
+        let (k, g) = if f < 50.0 { (BandKind::LowCut, 0.0) } else if f > 14_000.0 { (BandKind::HighCut, 0.0) } else { (BandKind::Bell, db_at(m.y)) };
+        out.push(add(name, eq.bands.len(), k, f, g));
+        st.sel = eq.bands.len();
+    }
+    if resp.secondary_clicked()
+        && let Some(i) = near
+    {
+        let mut c = set(name);
+        if let Command::SetEq { band, remove, .. } = &mut c {
+            (*band, *remove) = (Some(i + 1), true);
+        }
+        out.push(c);
+    }
+    // The wheel on a point is its width; the card does not scroll under it.
+    if let Some(i) = near.filter(|_| resp.hovered())
+        && let Some(b) = eq.bands.get(i)
+    {
+        let dy = ui.input(|i| i.smooth_scroll_delta.y);
+        if dy != 0.0 {
+            ui.input_mut(|i| i.smooth_scroll_delta.y = 0.0);
+            let q = (b.q * (-dy * 0.004).exp()).clamp(EQ_MIN_Q, EQ_MAX_Q);
+            if (q - b.q).abs() > 0.001 {
+                let mut c = set(name);
+                if let Command::SetEq { band, q: cq, .. } = &mut c {
+                    (*band, *cq) = (Some(i + 1), Some(q));
+                }
+                out.push(c);
+                st.sel = i;
+            }
+        }
+        resp.clone().on_hover_text(band_text(b));
+    }
+}

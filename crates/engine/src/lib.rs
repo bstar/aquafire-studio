@@ -9,15 +9,23 @@
 //! atomically after each change) and the lock-free [`render::Transport`].
 
 pub mod bounce;
+mod eq;
+pub mod focus;
+pub mod instrument;
+pub mod live;
+pub use project::albums;
+pub mod midi;
 pub mod record;
 pub mod render;
 pub mod tone;
+mod reamp;
 
 use arc_swap::ArcSwap;
 use render::{RenderState, RenderTrack, Transport};
 use serde::{Deserialize, Serialize};
 use starfire_analysis as an;
-use starfire_model::{Clip, Role, Section, Snap, Song, Source, SyncMode, SyncReport, Take, Track, clip_edit, fmt_position, same_line};
+use an::drums;
+use starfire_model::{Clip, Midi, Note, Role, Section, Snap, Song, Source, SyncMode, SyncReport, Take, Track, clip_edit, fmt_position, same_line};
 use starfire_project::{self as project, Audio};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -60,6 +68,11 @@ impl From<f64> for Pos {
     fn from(bar: f64) -> Pos {
         Pos::Bar(bar)
     }
+}
+
+/// Whether a place to go to is "bar 0": the song's first sample, wherever bar 1 is.
+fn is_very_start(pos: &Pos) -> bool {
+    matches!(pos, Pos::Bar(b) if *b == 0.0)
 }
 
 /// Song time (seconds) of a position. Text is a base and any number of `+`/`-` offsets.
@@ -174,14 +187,67 @@ pub enum SectionGap {
     CloseGap,
 }
 
+/// A written drum hit, by where it is: bar position (1-based, fractional) and drum.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct NoteAt {
+    pub bar: f64,
+    pub key: u8,
+}
+
+/// A drum hit to write.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct NoteIn {
+    pub bar: f64,
+    pub key: u8,
+    #[serde(default = "default_vel")]
+    pub vel: u8,
+    #[serde(default)]
+    pub nudge_ms: f32,
+    /// Seconds after the hit that a hand stops the drum; 0 lets it ring.
+    #[serde(default)]
+    pub stop_s: f64,
+}
+
+fn default_vel() -> u8 {
+    100
+}
+
+/// Two written hits closer than this are the same place (seconds).
+const SAME_NOTE_S: f64 = 0.002;
+
 /// Everything that can be done to a song. The doc comments are shown to the assistant.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Command {
-    /// Import a stem zip into the album (replaces the open song). `path` must be one of the listed zips.
-    ImportZip { path: PathBuf },
-    /// Open a song folder from the album.
+    /// Import a stem zip as a new song and open it. `path` must be one of the listed zips;
+    /// `album` is the album it joins (the open song's album when left out). A song that is
+    /// already in the library is not imported again: open it.
+    ImportZip {
+        path: PathBuf,
+        #[serde(default)]
+        album: Option<String>,
+    },
+    /// Open a song: its folder, or its name ("Second Song").
     OpenSong { path: PathBuf },
+    /// Open the next song on the open song's album.
+    NextSong,
+    /// Open the song before the open one on its album.
+    PreviousSong,
+    /// Start a new, empty album.
+    NewAlbum { name: String },
+    /// Give an album another name.
+    RenameAlbum { album: String, name: String },
+    /// Remove an album that holds no songs.
+    DeleteAlbum { album: String },
+    /// Put a song on an album (its own when left out) at a place in it (1 is first; the end
+    /// when left out). Nothing moves on disk.
+    MoveSong {
+        song: String,
+        #[serde(default)]
+        album: Option<String>,
+        #[serde(default)]
+        position: Option<usize>,
+    },
     /// Re-run the drum analysis: measure the grid, set bar 1, mark sections.
     AnalyzeSync,
     /// Set the song tempo in BPM (fixed tempo).
@@ -194,6 +260,34 @@ pub enum Command {
     SetGain { track: String, db: f32 },
     /// Set a track's left/right position: −1 hard left, 0 centre, +1 hard right.
     SetPan { track: String, pan: f32 },
+    /// A track's parametric EQ (any kind of track), after everything else the track does and
+    /// before its fader. Up to 8 bands. `on` switches the whole EQ. `bands` replaces them all.
+    /// Or one band: `band` is its number (1-based; one past the last adds a band), with any of
+    /// `kind` (low_cut, low_shelf, bell, high_shelf, high_cut, notch), `hz` 20–20000, `db` ±24,
+    /// `q` 0.1–20, `band_on`; `remove` takes it out. `clear` removes every band.
+    SetEq {
+        track: String,
+        #[serde(default)]
+        on: Option<bool>,
+        #[serde(default)]
+        bands: Option<Vec<starfire_model::EqBand>>,
+        #[serde(default)]
+        band: Option<usize>,
+        #[serde(default)]
+        kind: Option<String>,
+        #[serde(default)]
+        hz: Option<f32>,
+        #[serde(default)]
+        db: Option<f32>,
+        #[serde(default)]
+        q: Option<f32>,
+        #[serde(default)]
+        band_on: Option<bool>,
+        #[serde(default)]
+        remove: bool,
+        #[serde(default)]
+        clear: bool,
+    },
     SetMute { track: String, on: bool },
     SetSolo { track: String, on: bool },
     /// Replace all sections. Bars are 1-based; `end_bar` is exclusive; sections must not overlap.
@@ -218,8 +312,13 @@ pub enum Command {
     /// Loop `start_bar..end_bar` (end exclusive; fractional bars are beats, 16.75 = beat 4 of
     /// bar 16 in 4/4) during playback.
     SetLoop { start_bar: f64, end_bar: f64 },
-    /// Loop the named section.
-    LoopSection { name: String },
+    /// Loop the named section, or with `to` every section from it through that one (either
+    /// order; the loop is the one unbroken run that holds both).
+    LoopSection {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<String>,
+    },
     ClearLoop,
     /// Move the playhead. Every position below is a [`Pos`]: a bar or text like "Chorus 1+2s".
     Locate { bar: Pos },
@@ -272,8 +371,8 @@ pub enum Command {
     DeleteClip { track: String, at_bar: Pos },
     /// Undo all clip edits on a track: the whole file plays again. `track` may be "all".
     RestoreTrack { track: String },
-    /// Record: adds an empty track at the right and arms it. `kind` is guitar (default), bass
-    /// or vocal.
+    /// Record: adds an empty track at the right and arms it. `kind` is guitar (default), bass,
+    /// vocal or drums (a MIDI track played by a DrumGizmo kit).
     AddTrack { name: String, #[serde(default)] kind: Option<String> },
     /// Rename a track.
     RenameTrack { track: String, name: String },
@@ -292,6 +391,13 @@ pub enum Command {
     /// tracks), making the group if there is none of that name. Grouped tracks sit side by side;
     /// added ones go after the group's last track. A track moves out of any group it was in.
     GroupTracks { tracks: Vec<String>, group: String },
+    /// Move a track to just before another (no `before`: to the end). Groups are left as they
+    /// are: a grouped track only changes place inside its group.
+    MoveTrack {
+        track: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<String>,
+    },
     /// Take tracks out of their group (an emptied group goes away).
     UngroupTracks { tracks: Vec<String> },
     /// Change a group: any of its name, level (dB, added to each track's), pan (a balance,
@@ -313,6 +419,325 @@ pub enum Command {
     },
     /// Remove a group; its tracks stay, ungrouped, with their own settings.
     DeleteGroup { group: String },
+    /// Drums: the kit a drum track plays, by name ("CrocellKit") or drumkit XML path. Kits live
+    /// in ~/Music/STARFIRE/kits.
+    SetKit { track: String, kit: String },
+    /// Drums: save a drum track's kit (with its version) and mix as a kit profile called
+    /// `name`, shared by the album's songs. A name already saved is overwritten.
+    SaveKitProfile { track: String, name: String },
+    /// Drums: a saved kit profile's kit and mix onto a drum track (one undo step).
+    OpenKitProfile { track: String, name: String },
+    /// Drums: give a saved kit profile a new name (drum tracks in this song that use it follow).
+    RenameKitProfile { from: String, to: String },
+    /// Drums: one drum's level and EQ on a drum track, in dB (0 = as the kit's mix has it,
+    /// −24…+24). `part` is kick, snare, toms, cymbals, overheads or room; give only what changes.
+    /// Drums: the reverb on a drum track's kit (fed mostly by the snare and toms): kind room,
+    /// plate, hall, chamber or gated (picking one also sets its usual decay and pre-delay unless
+    /// given), amount 0 off … 1, decay in seconds (gated: the gate's time), pre-delay in ms,
+    /// tone 0 dark … 1 bright. Give only what changes.
+    SetDrumReverb {
+        track: String,
+        #[serde(default)]
+        kind: Option<String>,
+        #[serde(default)]
+        amount: Option<f32>,
+        #[serde(default)]
+        decay_s: Option<f32>,
+        #[serde(default)]
+        predelay_ms: Option<f32>,
+        #[serde(default)]
+        tone: Option<f32>,
+    },
+    /// Drums: how one drum's hits are shaped on a drum track. `part` as for `set_drum_mix`.
+    /// attack and sustain in dB (−12…+12: the front of each hit, and the ring after it), a
+    /// narrow ring band (ring_hz 60…12000, ring_db −24…+12) to cut a ring or bring out a tone,
+    /// and send in dB (how much more or less of it goes to the reverb). `squeeze` is a compressor
+    /// on the drum, 0 off … 1 hard. Give only what changes.
+    SetDrumShape {
+        track: String,
+        part: String,
+        #[serde(default)]
+        attack: Option<f32>,
+        #[serde(default)]
+        sustain: Option<f32>,
+        #[serde(default)]
+        ring_hz: Option<f32>,
+        #[serde(default)]
+        ring_db: Option<f32>,
+        #[serde(default)]
+        send: Option<f32>,
+        /// A gate on the drum's mics, 0 off … 1 shut tight between its hits.
+        #[serde(default)]
+        gate: Option<f32>,
+        /// A compressor on the drum, 0 off … 1 hard.
+        #[serde(default)]
+        squeeze: Option<f32>,
+    },
+    /// Drums: one of the kit's microphones, by its channel name ("SnareTop", "OHLeft"…): level
+    /// in dB on top of the kit's own balance (−60…+12), mute, solo, and flip (its polarity).
+    SetKitMic {
+        track: String,
+        mic: String,
+        #[serde(default)]
+        level: Option<f32>,
+        #[serde(default)]
+        mute: Option<bool>,
+        #[serde(default)]
+        solo: Option<bool>,
+        #[serde(default)]
+        flip: Option<bool>,
+        /// −1 left … +1 right; anything outside that puts it back at the kit's own place.
+        #[serde(default)]
+        pan: Option<f32>,
+        /// The microphone it sounds like ("sm57", "md421", "u47fet"…); "kit" for the kit's own.
+        #[serde(default)]
+        model: Option<String>,
+        /// How far it stands from its drum: −1 as near as it goes … 0 the kit's own … +1 as
+        /// far (an overhead's height). The room mics stand where `set_kit_bus` `room_m` says.
+        #[serde(default)]
+        distance: Option<f32>,
+        /// Where on the drum it points: −1 the middle of the head … 0 the kit's own … +1 the edge.
+        #[serde(default)]
+        position: Option<f32>,
+    },
+    /// Drums: the whole kit after the mics are mixed: drive (saturation, dB on top of the
+    /// kit's own, −12 clean … +6), smash (the parallel compression under the kit, −24…+12 dB),
+    /// room_m (how far back the room mics are, 0…12 m) and width (the overheads, 0 mono … 1).
+    SetKitBus {
+        track: String,
+        #[serde(default)]
+        drive: Option<f32>,
+        #[serde(default)]
+        smash: Option<f32>,
+        #[serde(default)]
+        room_m: Option<f32>,
+        #[serde(default)]
+        width: Option<f32>,
+        /// The room around the room mics: "own" (the kit's), "small", "medium" or "large".
+        #[serde(default)]
+        room_size: Option<String>,
+    },
+    /// Drums: puts a drum track's kit mix back as the kit has it: one drum's level, EQ and
+    /// shape with `part`, one change with `change` (a key of the state's kit changes, as for
+    /// `compare_kit`), or everything (drums, mics, bus; the reverb stays) with neither.
+    ResetKitMix {
+        track: String,
+        #[serde(default)]
+        part: Option<String>,
+        #[serde(default)]
+        change: Option<String>,
+    },
+    SetDrumMix {
+        track: String,
+        part: String,
+        #[serde(default)]
+        level: Option<f32>,
+        #[serde(default)]
+        low: Option<f32>,
+        #[serde(default)]
+        mid: Option<f32>,
+        #[serde(default)]
+        high: Option<f32>,
+    },
+    /// Drums: reads a MIDI file's notes onto a drum track, on the song's beat grid (the file's
+    /// beats become the song's beats from `at_bar`, default 1, whatever tempo the file has).
+    /// `replace` clears the notes in that span first (default true).
+    ImportMidi {
+        track: String,
+        path: String,
+        #[serde(default)]
+        at_bar: Option<f64>,
+        #[serde(default)]
+        replace: Option<bool>,
+    },
+    /// Drums: listens to a drum recording (an audio track, `from`) and writes what it hears onto
+    /// a drum track as notes: kick, snare and floor tom timed as they were played, hats, ride
+    /// and crashes on the sixteenths. `ride`: the bars where the cymbal is the ride, as
+    /// [first, last] pairs (left out: decided from how the cymbals ring; [] for hats
+    /// throughout). `humanize` (default true) lets the cymbals follow the kick and snare's
+    /// timing and gives flat velocities a played shape; `even` (default true) takes the slow
+    /// drift out of each drum's level. `from_bar`..`to_bar` redoes only those bars. The notes
+    /// in that span are replaced.
+    TranscribeDrums {
+        from: String,
+        track: String,
+        #[serde(default)]
+        ride: Option<Vec<(i64, i64)>>,
+        #[serde(default)]
+        humanize: Option<bool>,
+        #[serde(default)]
+        even: Option<bool>,
+        #[serde(default)]
+        from_bar: Option<f64>,
+        #[serde(default)]
+        to_bar: Option<f64>,
+    },
+    /// Drums: a drum track's notes in bars `from_bar`..`to_bar` (at most 32 bars) as text, one
+    /// row per kind of drum and one column per sixteenth. With `recording` (an audio track),
+    /// what is heard in that recording is shown under each bar, to compare.
+    DrumChart {
+        track: String,
+        from_bar: f64,
+        #[serde(default)]
+        to_bar: Option<f64>,
+        #[serde(default)]
+        recording: Option<String>,
+    },
+    /// Drums: measures a drum track's kit, as it sounds through its mix now, against a drum
+    /// recording of the same part (an audio track): each drum's level, shape, spectrum and
+    /// place on clean hits, and the whole kit's loudness, peaks, density, spectrum and width.
+    /// Bars `from_bar`..`to_bar` only, if given. Changes nothing.
+    MatchKit {
+        track: String,
+        recording: String,
+        #[serde(default)]
+        from_bar: Option<f64>,
+        #[serde(default)]
+        to_bar: Option<f64>,
+    },
+    /// Drums: removes a drum track's notes in bars `from_bar`..`to_bar` (all of them if neither
+    /// is given).
+    ClearNotes {
+        track: String,
+        #[serde(default)]
+        from_bar: Option<f64>,
+        #[serde(default)]
+        to_bar: Option<f64>,
+    },
+    /// Tab: writes a guitar track's tablature (key, tuning, chords, fretted notes per part).
+    /// Only what is given changes. With `from_bar`/`to_bar`, the chords and the notes of the
+    /// parts given are replaced in those bars only, so a tab can be written a section at a
+    /// time; without them the chords and the parts given replace what was there.
+    SetTab {
+        track: String,
+        #[serde(default)]
+        key: Option<String>,
+        /// Open strings, lowest first, as note names ("E2").
+        #[serde(default)]
+        tuning: Option<Vec<String>>,
+        #[serde(default)]
+        capo: Option<u8>,
+        #[serde(default)]
+        summary: Option<String>,
+        #[serde(default)]
+        chords: Option<Vec<starfire_model::TabChord>>,
+        #[serde(default)]
+        parts: Option<Vec<starfire_model::TabPart>>,
+        #[serde(default)]
+        from_bar: Option<f64>,
+        #[serde(default)]
+        to_bar: Option<f64>,
+    },
+    /// Tab: removes a track's tablature.
+    ClearTab {
+        track: String,
+    },
+    /// Drums: edits a drum track's written notes in one undo step: every hit in `remove` goes,
+    /// then every hit in `add` is written. A hit is named by its bar position (1-based, with
+    /// fractions: 17.25 is beat 2 of bar 17 in 4/4) and its drum (General MIDI key: 36 kick,
+    /// 38 snare, 42 closed hat, 46 open hat, 49 crash, 51 ride…). Moving a hit is removing it
+    /// and adding it elsewhere. `stroke` joins the commands of one drag into one undo step.
+    EditNotes {
+        track: String,
+        #[serde(default)]
+        remove: Vec<NoteAt>,
+        #[serde(default)]
+        add: Vec<NoteIn>,
+        #[serde(default)]
+        stroke: Option<u32>,
+    },
+    /// Drums: how hard hits are played. `vel` sets it (1–127); `by` adds to it.
+    SetVelocity {
+        track: String,
+        notes: Vec<NoteAt>,
+        #[serde(default)]
+        vel: Option<u8>,
+        #[serde(default)]
+        by: Option<i32>,
+    },
+    /// Drums: moves the notes in bars `from_bar`..`to_bar` (all if neither is given) onto the
+    /// grid and keeps what was left over as each note's nudge, so nothing sounds different.
+    /// `grid`: "auto" (default: sixteenths, or a thirty-second or triplet where a note is
+    /// closer to one), "1/8", "1/16", "1/32".
+    Straighten {
+        track: String,
+        #[serde(default)]
+        grid: Option<String>,
+        #[serde(default)]
+        from_bar: Option<f64>,
+        #[serde(default)]
+        to_bar: Option<f64>,
+    },
+    /// Drums: removes the nudges of the notes in bars `from_bar`..`to_bar` (all if neither is
+    /// given), so they sit exactly where they are written.
+    ClearNudges {
+        track: String,
+        #[serde(default)]
+        from_bar: Option<f64>,
+        #[serde(default)]
+        to_bar: Option<f64>,
+    },
+    /// Drums: how the written notes are played. `preset`: machine (exactly as written), tight,
+    /// live, laid_back, shuffle. Or set parts of it: `amount` 0–1 (how much of the whole feel),
+    /// `swing` 0–1 on `swing_on` "eighth" or "sixteenth", `wander_ms` (the kit drifting around
+    /// the beat), `loose_ms` (each hit's scatter), `dynamics` 0–1, and how far each drum sits
+    /// behind (+) or ahead of (−) the beat: `kick_ms`, `snare_ms`, `hats_ms`, `toms_ms`,
+    /// `cymbals_ms`. `seed` picks another take of the same feel. The notes are not changed.
+    SetFeel {
+        track: String,
+        #[serde(default)]
+        preset: Option<String>,
+        #[serde(default)]
+        amount: Option<f32>,
+        #[serde(default)]
+        swing: Option<f32>,
+        #[serde(default)]
+        swing_on: Option<starfire_model::SwingOn>,
+        #[serde(default)]
+        wander_ms: Option<f32>,
+        #[serde(default)]
+        loose_ms: Option<f32>,
+        #[serde(default)]
+        dynamics: Option<f32>,
+        #[serde(default)]
+        kick_ms: Option<f32>,
+        #[serde(default)]
+        snare_ms: Option<f32>,
+        #[serde(default)]
+        hats_ms: Option<f32>,
+        #[serde(default)]
+        toms_ms: Option<f32>,
+        #[serde(default)]
+        cymbals_ms: Option<f32>,
+        #[serde(default)]
+        seed: Option<u32>,
+    },
+    /// Drums: saves the notes written in `bars` bars from `from_bar` as a pattern for the whole
+    /// album (replacing one of the same name).
+    SavePattern { track: String, name: String, from_bar: f64, bars: u32 },
+    /// Drums: writes a saved pattern onto a drum track from `at_bar`, `times` over (default
+    /// 1). `replace` (default true) clears the notes it covers first.
+    StampPattern {
+        track: String,
+        name: String,
+        at_bar: f64,
+        #[serde(default)]
+        times: Option<u32>,
+        #[serde(default)]
+        replace: Option<bool>,
+    },
+    /// Drums: deletes a saved pattern.
+    DeletePattern { name: String },
+    /// Drums: saves a drum track's written notes (no nudges, no feel) as a MIDI file. A
+    /// relative `path` is inside the song folder.
+    ExportMidi {
+        track: String,
+        path: String,
+        #[serde(default)]
+        from_bar: Option<f64>,
+        #[serde(default)]
+        to_bar: Option<f64>,
+    },
     /// Record: arms a track (one at a time) so Record records onto it; null disarms.
     Arm { track: Option<String> },
     /// Record: starts recording on the armed track, after the count-in. With a loop it starts at
@@ -328,6 +753,9 @@ pub enum Command {
     /// Practice: bars of click (0–4) before playback starts; `each_pass` also counts in before
     /// every pass of the loop. Practice settings apply only in Practice mode and are not undone.
     SetCountIn { bars: u32, #[serde(default)] each_pass: Option<bool> },
+    /// Beats of click between the passes of a loop (0–16, 0 = none), so there is a moment to
+    /// get ready before it comes round again. Practice and Record.
+    SetLoopGap { beats: f64 },
     /// Practice: the track being learnt or replaced ("none" for no part).
     SetPracticePart { track: String },
     /// Practice: the part's level while practising, in dB (-60 or lower is silent; 0 is as mixed).
@@ -336,12 +764,58 @@ pub enum Command {
     SetSpeed { percent: f64 },
     /// Practice A/B: `on` plays the part at its mix level to compare; `off` dims it again.
     ComparePart { on: bool },
+    /// Kit A/B: `on` plays every drum track's kit untouched (none of the Kit view's levels, EQ,
+    /// shapes, mic models, room, drive or reverb), `off` plays your kit sound again. With
+    /// `without` only that one change is taken out while it is on ("mic:SnareTop", "part:Kick",
+    /// "room", "overheads", "bus", "reverb": the keys of the state's kit changes), to hear what
+    /// it does. Not saved.
+    /// With `before` it is the mix as it was when Focus started (or at the last `kit_mark`).
+    CompareKit {
+        on: bool,
+        #[serde(default)]
+        without: Option<String>,
+        #[serde(default)]
+        before: bool,
+    },
+    /// Kit view's Focus: with the song stopped, one drum loops alone on the same hits every
+    /// time, so a change to its mics can be heard and compared. Name a `part` ("Kick", "Snare",
+    /// "Toms", "Cymbals", "Overheads", "Room") or a `mic` (its part is taken); `track` is the
+    /// drum track (the first one when left out). `solo` plays only that part's mics. Starting
+    /// it keeps the mix as it is now as "before". `on: false` (or Play) ends it. Not saved.
+    KitFocus {
+        #[serde(default)]
+        track: Option<String>,
+        #[serde(default)]
+        part: Option<String>,
+        #[serde(default)]
+        mic: Option<String>,
+        #[serde(default = "yes")]
+        on: bool,
+        #[serde(default)]
+        solo: Option<bool>,
+    },
+    /// Focus: what the loop plays: `to` "before", "now" or "difference" (only what the change
+    /// adds or takes away); `match` plays now as loud as before, so louder is not mistaken
+    /// for better.
+    KitListen {
+        #[serde(default)]
+        to: Option<String>,
+        #[serde(default, rename = "match")]
+        matched: Option<bool>,
+    },
+    /// Focus: the mix as it is now becomes "before".
+    KitMark,
+    /// Drums: a whole-kit setup onto a drum track: mics, where they stand, the room and the
+    /// balance in one step ("tight_dry", "modern_metal", "big_room", "garage", "three_mics").
+    /// The kit's reverb stays.
+    KitSetup { track: String, setup: String },
     /// Tone: change one setting of the current guitar tone. `path` names it: `input_db`,
     /// `output_db`, `gate.on|threshold_db|hold_ms|release_ms`, `compressor.on|threshold_db|ratio|attack_ms|release_ms|level_db|blend`,
     /// `boost.on|level_db|tight_hz|mid_db`, `phaser.on|rate_hz|depth|feedback|mix`,
     /// `pedal.on|input_db|output_db|level`, `amp.on|input_db|output_db|level` (level is
     /// `raw`, `normalized` or `calibrated`), `eq.on|low_cut_hz|bass_db|mid_db|mid_hz|treble_db|high_cut_hz`,
-    /// `cab.on|blend` (0 = IR A, 1 = IR B), `delay.on|beats|feedback|mix|high_cut_hz` (beats:
+    /// `cab.on|blend` (0 = IR A, 1 = IR B), `spread.on|width|time_ms|drift|tone_hz` (the analog
+    /// spreader: width 0..1, time 5..40 ms, drift 0..1), `delay.on|beats|feedback|mix|high_cut_hz` (beats:
     /// 0.75 is a dotted eighth), `reverb.on|size|damping|mix`, `favourite`, `notes`. Tone
     /// changes are saved at once and are not undo steps.
     SetTone { path: String, value: serde_json::Value },
@@ -356,6 +830,13 @@ pub enum Command {
     /// Tone: start a new tone; `copy` starts it from the current one instead of defaults.
     NewTone { name: String, #[serde(default)] copy: bool },
     RenameTone { name: String },
+    /// Tone: whose tone the guitar plays through and tone changes go to. A track made in
+    /// STAR/FIRE keeps its own tone: from the first change made while it is the one, the
+    /// settings are saved on the track and no other track or saved tone changes. null goes
+    /// back to the shared tone. Picking or arming such a track in the app does this.
+    TrackTone { track: Option<String> },
+    /// Tone: drops a track's own tone, so it plays the shared one again.
+    ClearTrackTone { track: String },
     /// Hear the guitar through the tone (`on`), at `db` (0 is unity).
     SetMonitor { #[serde(default)] on: Option<bool>, #[serde(default)] db: Option<f32> },
     /// The interface's level at 0 dBFS in dBu (the Scarlett's instrument input at minimum gain
@@ -379,10 +860,14 @@ pub enum Command {
     },
 }
 
+fn yes() -> bool {
+    true
+}
+
 impl Command {
     /// Transport and loop commands are not song edits: no undo entry.
     fn is_edit(&self) -> bool {
-        !matches!(self, Command::Locate { .. } | Command::Play | Command::Stop | Command::Arm { .. } | Command::Record | Command::ListenTake { .. } | Command::SetLoop { .. } | Command::LoopSection { .. } | Command::ClearLoop | Command::OpenSong { .. } | Command::ComparePart { .. } | Command::Bounce { .. }) && !self.is_setting() && !self.is_tone()
+        !matches!(self, Command::Locate { .. } | Command::Play | Command::Stop | Command::Arm { .. } | Command::Record | Command::ListenTake { .. } | Command::SetLoop { .. } | Command::LoopSection { .. } | Command::ClearLoop | Command::OpenSong { .. } | Command::NextSong | Command::PreviousSong | Command::NewAlbum { .. } | Command::RenameAlbum { .. } | Command::DeleteAlbum { .. } | Command::MoveSong { .. } | Command::ComparePart { .. } | Command::CompareKit { .. } | Command::KitFocus { .. } | Command::KitListen { .. } | Command::KitMark | Command::Bounce { .. } | Command::DrumChart { .. } | Command::MatchKit { .. }) && !self.is_setting() && !self.is_tone()
     }
     /// Guitar tone and rig commands: they need no song and are saved to the tone, not undone.
     pub fn is_tone(&self) -> bool {
@@ -390,7 +875,7 @@ impl Command {
     }
     /// Practice settings: saved with the song but not undo steps.
     fn is_setting(&self) -> bool {
-        matches!(self, Command::SetCountIn { .. } | Command::SetPracticePart { .. } | Command::SetPartLevel { .. } | Command::SetSpeed { .. })
+        matches!(self, Command::SetCountIn { .. } | Command::SetLoopGap { .. } | Command::SetPracticePart { .. } | Command::SetPartLevel { .. } | Command::SetSpeed { .. } | Command::TrackTone { .. } | Command::ClearTrackTone { .. })
     }
 }
 
@@ -431,6 +916,9 @@ pub struct Summary {
     pub activity: Vec<String>,
     pub loop_bars: Option<(f64, f64)>,
     pub practice: PracticeSummary,
+    /// Saved kit profiles (when the song has a drum track).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub kit_profiles: Vec<String>,
 }
 
 /// Practice settings as the assistant sees them.
@@ -440,6 +928,7 @@ pub struct PracticeSummary {
     pub active: bool,
     pub count_in_bars: u32,
     pub count_in_each_pass: bool,
+    pub loop_gap_beats: f64,
     pub part: Option<String>,
     pub part_db: f32,
     pub speed_percent: f64,
@@ -456,6 +945,17 @@ pub struct LevelMap {
 }
 
 pub const LEVEL_LEGEND: &str = "One character per beat, a space between bars. '.' is silence (below -54 dBFS RMS); 1-9 rise in 6 dB steps (1 = -54..-48 dBFS, 9 = -6 dBFS or louder). A run of dots is a gap; a jump from '.' to a high digit is an entry or a hit.";
+
+/// What is still loading (see [`Engine::loading`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize)]
+pub struct Loading {
+    /// Drum kits of tracks with notes still loading their samples; Play waits for them.
+    pub kits: usize,
+    /// A drum part being rendered ahead, 0–1 (the live kit plays it meanwhile).
+    pub rendering: Option<f32>,
+    /// Play was pressed while a kit loaded: it starts by itself once they are in.
+    pub play_waiting: bool,
+}
 
 pub struct Engine {
     album_dir: PathBuf,
@@ -484,11 +984,88 @@ pub struct Engine {
     takes: HashMap<(u32, u32), Arc<Audio>>,
     /// The track Record records onto.
     armed: Option<u32>,
+    /// The track whose tone is in use ([`Command::TrackTone`]).
+    tone_track: Option<u32>,
+    /// Takes played through their track's tone ([`reamp`]).
+    reamp: reamp::Reamp,
+    /// Tracks' audio through their EQ.
+    eq: std::sync::Mutex<eq::EqCache>,
     recorder: Option<record::Recorder>,
     rec: Option<Recording>,
     /// Record mode is showing: the count-in applies there too.
     record_mode: bool,
     audition: Option<Audition>,
+    /// MIDI tracks' live instruments, by track id.
+    players: HashMap<u32, Arc<instrument::Player>>,
+    /// Tracks' own tone chains for playing their takes while the tone changes (see [`live`]).
+    live_tones: HashMap<u32, live::ToneLive>,
+    /// Drum parts' raw mics mixed live while the kit mix changes.
+    live_drums: HashMap<u32, Arc<live::LiveDrums>>,
+    /// Play was asked for while a drum kit was still loading: it starts once they are in.
+    play_waiting: bool,
+    /// Kit A/B ([`Command::CompareKit`]): the kits play untouched, live.
+    kit_untouched: bool,
+    /// One change taken out of the kits while it is held ([`Command::CompareKit`] `without`):
+    /// its key, and each drum track's mix without it.
+    kit_without: Option<(String, Vec<(u32, starfire_model::KitMix)>)>,
+    /// MIDI tracks' parts rendered ahead, by track id (see [`instrument::Frozen`]).
+    frozen: HashMap<u32, instrument::Frozen>,
+    frozen_done: (std::sync::mpsc::Sender<instrument::Rendered>, std::sync::mpsc::Receiver<instrument::Rendered>),
+    /// When a drum's level or EQ last changed: the part renders ahead again once the knob has
+    /// rested a moment (the live kit plays the change at once).
+    drum_mix_at: Option<std::time::Instant>,
+    /// Each drum track's focus clip (its kit's raw mics for the focus phrases), by track id,
+    /// with the kit it was made from.
+    focus_clips: HashMap<u32, (PathBuf, focus::Slot)>,
+    focus_made: (std::sync::mpsc::Sender<focus::Made>, std::sync::mpsc::Receiver<focus::Made>),
+    /// Kit view's Focus, while it is on.
+    focus: Option<Focus>,
+    /// Each drum track's mix as it was when Focus started or at the last Mark: "before".
+    kit_before: HashMap<u32, starfire_model::KitMix>,
+    kit_measured: (std::sync::mpsc::Sender<focus::Analysis>, std::sync::mpsc::Receiver<focus::Analysis>),
+    kit_measuring: bool,
+    /// What is waiting to be measured (its key and since when), and what was measured last.
+    kit_measure: Option<(u64, std::time::Instant)>,
+    kit_measured_key: u64,
+    /// The measured drum track and each of its mics' share of its drum's sound, dB.
+    kit_shares: Option<(u32, [f32; starfire_model::KIT_MICS])>,
+    kit_report: Option<focus::Report>,
+    /// Notes played on the keyboard (song frame, key, velocity) while recording a MIDI track.
+    midi_in: Option<rtrb::Consumer<(u64, u8, u8)>>,
+    /// The notes of the MIDI recording in progress, filed into the track when it ends.
+    midi_take: Vec<Note>,
+}
+
+/// Kit view's Focus: a drum's phrase looping through the mix before and the mix now.
+struct Focus {
+    track: u32,
+    part: usize,
+    mic: Option<usize>,
+    solo: bool,
+    listen: focus::Listen,
+    matched: bool,
+    /// Now's gain to be as loud as before, from the last measurement.
+    match_gain: f32,
+    /// Only its own mics: how far they are raised to be heard, from the last measurement.
+    lift: f32,
+    play: Arc<focus::Play>,
+}
+
+/// Focus as the screen and the assistant see it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct KitFocus {
+    pub track: String,
+    pub part: String,
+    pub mic: Option<String>,
+    pub solo: bool,
+    /// "before", "now" or "difference".
+    pub listen: focus::Listen,
+    #[serde(rename = "match")]
+    pub matched: bool,
+    /// How far through its phrase the loop is, 0–1.
+    pub progress: f32,
+    /// With only its own mics: how many dB they are raised by so they can be heard.
+    pub raised_db: f32,
 }
 
 /// A recording run in progress.
@@ -536,11 +1113,138 @@ impl Engine {
             comparing: false,
             takes: HashMap::new(),
             armed: None,
+            tone_track: None,
+            reamp: reamp::Reamp::new(),
+            eq: Default::default(),
             recorder: None,
             rec: None,
             record_mode: false,
             audition: None,
+            players: HashMap::new(),
+            live_tones: HashMap::new(),
+            live_drums: HashMap::new(),
+            play_waiting: false,
+            kit_untouched: false,
+            kit_without: None,
+            frozen: HashMap::new(),
+            frozen_done: std::sync::mpsc::channel(),
+            drum_mix_at: None,
+            focus_clips: HashMap::new(),
+            focus_made: std::sync::mpsc::channel(),
+            focus: None,
+            kit_before: HashMap::new(),
+            kit_measured: std::sync::mpsc::channel(),
+            kit_measuring: false,
+            kit_measure: None,
+            kit_measured_key: 0,
+            kit_shares: None,
+            kit_report: None,
+            midi_in: None,
+            midi_take: Vec::new(),
         }
+    }
+
+    /// Files the notes of a MIDI recording into its track (one undo step).
+    fn file_midi_take(&mut self, track: u32) -> String {
+        let mut notes = std::mem::take(&mut self.midi_take);
+        let name = self.track_name(track);
+        if notes.is_empty() {
+            return format!("{name}: nothing played");
+        }
+        notes.sort_by(|a, b| a.t_s.total_cmp(&b.t_s));
+        let (a, b) = (notes[0].t_s, notes[notes.len() - 1].t_s);
+        let n = notes.len();
+        let label = format!("{name}: {n} notes recorded (bars {}–{})", self.bar_of(a), self.bar_of(b));
+        let before = self.song.clone();
+        let r = self.edit(|song| {
+            let m = song.track_mut(track).and_then(|t| t.midi.as_mut()).ok_or(Error::NoTrack(track.to_string()))?;
+            m.notes.extend(notes);
+            m.notes.sort_by(|x, y| x.t_s.total_cmp(&y.t_s));
+            Ok(())
+        });
+        match (r, before) {
+            (Ok(()), Some(before)) => match self.commit(Who::You, &label, before) {
+                Ok(()) => label,
+                Err(e) => format!("Recording: {e}"),
+            },
+            (Err(e), _) => format!("Recording: {e}"),
+            _ => label,
+        }
+    }
+
+    /// The audio thread's side of MIDI recording: it pushes (song frame, key, velocity) for
+    /// each note played while recording.
+    pub fn midi_capture(&mut self) -> rtrb::Producer<(u64, u8, u8)> {
+        let (tx, rx) = rtrb::RingBuffer::new(4096);
+        self.midi_in = Some(rx);
+        tx
+    }
+
+    /// A MIDI track's live instrument (loading, ready or failed).
+    pub fn player(&self, track: u32) -> Option<&Arc<instrument::Player>> {
+        self.players.get(&track)
+    }
+
+    /// Plays a drum (a pad on the screen) on a MIDI track now.
+    pub fn hit(&self, track: u32, key: u8, vel: u8) {
+        if let Some(p) = self.players.get(&track) {
+            p.hit(key, vel);
+        }
+    }
+
+    /// The kit a drum track plays.
+    pub fn kit_of(&self, track: u32) -> Option<starfire_plugins::Kit> {
+        let t = self.song.as_ref()?.track(track)?;
+        let starfire_model::Instrument::DrumGizmo { kit } = &t.midi.as_ref()?.instrument;
+        let folder = kit.parent()?;
+        starfire_plugins::kit::kits_in(folder).into_iter().find(|k| &k.file == kit)
+    }
+
+    /// The drum track called `track`, by id.
+    fn drum_track(&self, track: &str) -> Result<u32, Error> {
+        let s = self.song.as_ref().ok_or(Error::NoSong)?;
+        let id = Self::find_track(s, track)?;
+        if !s.track(id).is_some_and(|t| t.is_midi()) {
+            return Err(Error::Invalid(format!("{} is not a drum track", self.track_name(id))));
+        }
+        Ok(id)
+    }
+
+    /// The mic channels of the kit a drum track plays, in order.
+    fn kit_mics(&self, id: u32) -> Vec<String> {
+        let file = self.song.as_ref().and_then(|s| s.track(id)).and_then(|t| t.midi.as_ref()).map(|m| {
+            let starfire_model::Instrument::DrumGizmo { kit } = &m.instrument;
+            kit.clone()
+        });
+        file.and_then(|f| starfire_plugins::find_kits(&starfire_plugins::kits_dir()).into_iter().find(|k| k.file == f)).map(|k| k.channels.into_iter().take(starfire_model::KIT_MICS).collect()).unwrap_or_default()
+    }
+
+    /// Finds a kit by name or path ("CrocellKit", "crocell", a drumkit XML file); with no name,
+    /// the preferred installed kit (CrocellKit when it is there).
+    pub fn find_kit(name: Option<&str>) -> Result<starfire_plugins::Kit, Error> {
+        let dir = starfire_plugins::kits_dir();
+        if let Some(n) = name.map(str::trim).filter(|n| !n.is_empty()) {
+            let p = PathBuf::from(n);
+            if p.is_file() {
+                return starfire_plugins::kit::kits_in(p.parent().unwrap_or(&dir)).into_iter().find(|k| k.file == p).ok_or_else(|| Error::Invalid(format!("{n} is not a DrumGizmo kit with a MIDI map")));
+            }
+            let kits = starfire_plugins::find_kits(&dir);
+            let l = n.to_lowercase();
+            let folder = |k: &starfire_plugins::Kit| k.file.parent().and_then(|p| p.file_name()).map(|f| f.to_string_lossy().to_lowercase()).unwrap_or_default();
+            return kits
+                .iter()
+                .find(|k| k.name.to_lowercase() == l || folder(k) == l)
+                .or_else(|| kits.iter().find(|k| k.name.to_lowercase().contains(&l) || folder(k).contains(&l)))
+                .cloned()
+                .ok_or_else(|| Error::Invalid(format!("no kit called {n} in {} (kits: {})", dir.display(), kits.iter().map(|k| k.name.as_str()).collect::<Vec<_>>().join(", "))));
+        }
+        let kits = starfire_plugins::find_kits(&dir);
+        kits.iter()
+            .find(|k| k.file.to_string_lossy().to_lowercase().contains("crocellkit_default"))
+            .or(kits.iter().find(|k| k.file.to_string_lossy().to_lowercase().contains("crocell")))
+            .or(kits.iter().find(|k| k.midimap.is_some()))
+            .cloned()
+            .ok_or_else(|| Error::Invalid(format!("no DrumGizmo kits yet: unzip one into {}", dir.display())))
     }
 
     /// Connects the recorder (its capture side goes to the audio thread).
@@ -556,6 +1260,84 @@ impl Engine {
     }
     pub fn armed(&self) -> Option<u32> {
         self.armed
+    }
+    /// The track whose tone is in use, and whether it has settings of its own yet.
+    pub fn tone_track(&self) -> Option<(u32, bool)> {
+        let id = self.tone_track?;
+        let t = self.song.as_ref()?.track(id)?;
+        Some((id, t.tone.is_some()))
+    }
+
+    /// Makes `id`'s tone the one in use (`None`: the shared tone).
+    fn follow_tone(&mut self, id: Option<u32>) {
+        if id == self.tone_track {
+            return;
+        }
+        self.tone_track = id;
+        let own = id.and_then(|id| self.song.as_ref()?.track(id)?.tone.clone());
+        match (id, own) {
+            (Some(_), Some(tone)) => self.tone.adopt(tone, true),
+            // No settings of its own yet: the shared tone, until something is changed.
+            (Some(_), None) => {
+                self.tone.shared();
+                let same = self.tone.tone.clone();
+                self.tone.adopt(same, true);
+            }
+            (None, _) => self.tone.shared(),
+        }
+    }
+
+    /// A track that can have a tone: made here, and not a MIDI track.
+    fn takes_a_tone(t: &Track) -> bool {
+        t.source == Source::Recorded && t.midi.is_none()
+    }
+
+    /// Works out which takes should play through their track's tone and starts what is missing.
+    fn reamp_check(&mut self) {
+        let (Some(s), Some(dir)) = (self.song.clone(), self.song_dir.clone()) else { return };
+        // An older take does not say how loud it was heard: the listening level now, kept.
+        let level = self.tone.rig.monitor_db;
+        let unset = s.tracks.iter().any(|t| t.tone.is_some() && t.takes.iter().any(|k| k.di.is_some() && k.level_db.is_none()));
+        if unset {
+            let _ = self.edit(|song| {
+                for t in song.tracks.iter_mut().filter(|t| t.tone.is_some()) {
+                    for k in t.takes.iter_mut().filter(|k| k.di.is_some() && k.level_db.is_none()) {
+                        k.level_db = Some(level);
+                    }
+                }
+                Ok(())
+            });
+            if let (Some(s), true) = (&self.song, self.autosave)
+                && let Err(e) = s.save(&dir)
+            {
+                log::error!("saving take levels: {e}");
+            }
+        }
+        let s = self.song.clone().unwrap();
+        self.reamp.check(&s, &dir, &self.album_dir, &self.tone.rig);
+    }
+
+    /// After a tone change: keeps it on the track whose tone is in use.
+    fn keep_track_tone(&mut self) -> Result<(), Error> {
+        let Some(id) = self.tone_track else { return Ok(()) };
+        if self.song.as_ref().and_then(|s| s.track(id)).is_none() {
+            self.tone_track = None;
+            self.tone.shared();
+            return Ok(());
+        }
+        let tone = self.tone.tone.clone();
+        self.edit(|s| {
+            if let Some(t) = s.track_mut(id) {
+                t.tone = Some(tone);
+            }
+            Ok(())
+        })?;
+        self.reamp.touch(true);
+        if let (Some(s), Some(dir), true) = (&self.song, &self.song_dir, self.autosave) {
+            s.save(dir)?;
+        }
+        self.publish();
+        Ok(())
     }
     /// The track being recorded onto now (from Record until the tail is in).
     pub fn recording(&self) -> Option<u32> {
@@ -573,10 +1355,275 @@ impl Engine {
         self.audition.map(|a| (a.track, a.take))
     }
 
+    /// Drum kits of tracks with notes that are still loading their samples.
+    fn kits_loading(&self) -> usize {
+        let Some(s) = &self.song else { return 0 };
+        s.tracks
+            .iter()
+            .filter(|t| !t.notes().is_empty())
+            .filter(|t| self.players.get(&t.id).is_some_and(|p| p.status() == instrument::Status::Loading))
+            .count()
+    }
+
+    /// Kit A/B is on: the kits play untouched ([`Command::CompareKit`]).
+    pub fn kit_untouched(&self) -> bool {
+        self.kit_untouched
+    }
+
+    /// The one kit change taken out right now ([`Command::CompareKit`] `without`), if any.
+    pub fn kit_without(&self) -> Option<&str> {
+        self.kit_without.as_ref().map(|(k, _)| k.as_str())
+    }
+
+    /// Drum tracks whose part is being rendered ahead, and how far through the song each is
+    /// (0–1, from the start).
+    pub fn rendering_tracks(&self) -> Vec<(u32, f32)> {
+        let mut v: Vec<(u32, f32)> = self.frozen.iter().filter(|(_, f)| f.audio.is_none()).map(|(id, f)| (*id, f.progress())).collect();
+        v.extend(self.reamp.busy_tracks().into_iter().map(|id| (id, 0.5)));
+        v
+    }
+    /// Tracks that play live right now: a recorded track through its changed tone, a drum
+    /// part through its changed kit mix (see [`live`]). Their background render is on its way.
+    pub fn live_tracks(&self) -> Vec<u32> {
+        let (Some(s), state) = (&self.song, self.render.load()) else { return Vec::new() };
+        let mut v: Vec<u32> = state.live_tones.iter().map(|t| t.owner).chain(state.live_drums.iter().map(|t| t.owner)).filter_map(|o| s.tracks.get(o).map(|t| t.id)).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    /// Tracks whose takes are being made again through a changed tone (they play through it
+    /// live meanwhile, or as they were where that cannot be done).
+    pub fn reamping_tracks(&self) -> Vec<u32> {
+        self.reamp.busy_tracks()
+    }
+
+    /// What is still loading, for a loading indicator.
+    pub fn loading(&self) -> Loading {
+        let rendering = self.frozen.values().filter(|f| f.audio.is_none()).map(|f| f.progress()).reduce(f32::min);
+        Loading { kits: self.kits_loading(), rendering, play_waiting: self.play_waiting }
+    }
+
+    /// Focus, while it is on ([`Command::KitFocus`]).
+    pub fn kit_focus(&self) -> Option<KitFocus> {
+        let f = self.focus.as_ref()?;
+        Some(KitFocus {
+            track: self.track_name(f.track),
+            part: starfire_model::KIT_PARTS[f.part].to_string(),
+            mic: f.mic.and_then(|i| f.play.clip.channels.get(i).cloned()),
+            solo: f.solo,
+            listen: f.listen,
+            matched: f.matched,
+            progress: f.play.progress(),
+            raised_db: 20.0 * f.lift.max(1e-6).log10(),
+        })
+    }
+
+    /// What the last change did to the focused drum, measured.
+    pub fn kit_report(&self) -> Option<&focus::Report> {
+        self.kit_report.as_ref().filter(|_| self.focus.is_some())
+    }
+
+    /// Each mic's share of its drum's sound on a drum track, dB (−120: silent), once measured.
+    pub fn kit_shares(&self, track: u32) -> Option<&[f32; starfire_model::KIT_MICS]> {
+        self.kit_shares.as_ref().filter(|(id, _)| *id == track).map(|(_, s)| s)
+    }
+
+    /// Whether a drum track's focus loop is there to play: "ready", "making" or why not.
+    pub fn kit_focus_status(&self, track: u32) -> String {
+        match self.focus_clips.get(&track) {
+            Some((_, focus::Slot::Ready(..))) => "ready".into(),
+            Some((_, focus::Slot::Failed(_, e))) => e.clone(),
+            _ => "making".into(),
+        }
+    }
+
+    /// A measurement is on its way: the screen should keep looking.
+    pub fn kit_busy(&self) -> bool {
+        self.kit_measuring || self.kit_measure.is_some() || self.focus_clips.values().any(|(_, s)| matches!(s, focus::Slot::Making(_)))
+    }
+
+    /// Whether a mix was kept as "before" for any drum track ([`Command::KitMark`]).
+    pub fn kit_has_before(&self) -> bool {
+        !self.kit_before.is_empty()
+    }
+
+    fn focus_clip(&self, track: u32) -> Option<Arc<focus::Clip>> {
+        match self.focus_clips.get(&track) {
+            Some((_, focus::Slot::Ready(_, c))) => Some(c.clone()),
+            _ => None,
+        }
+    }
+
+    /// The before and now mixes as Focus plays them (only the part's mics when soloed).
+    fn focus_mixes(&self, f: &Focus) -> Option<(instrument::Mix, instrument::Mix)> {
+        let now = self.song.as_ref()?.track(f.track)?.midi.as_ref()?.mix;
+        let before = self.kit_before.get(&f.track).copied().unwrap_or(now);
+        let only = |k: &starfire_model::KitMix| {
+            let m = instrument::mix_of(k);
+            // Alone: the one mic Focus is on, or else its part's own mics.
+            match (f.solo, f.mic) {
+                (true, Some(i)) => focus::only_mic(i, &m),
+                (true, None) => focus::only(&f.play.clip, f.part, &m),
+                _ => m,
+            }
+        };
+        Some((only(&before), only(&now)))
+    }
+
+    /// Ends Focus. Its loop is let go of a moment later, off the audio thread.
+    fn end_focus(&mut self) {
+        if let Some(f) = self.focus.take() {
+            let _ = std::thread::Builder::new().name("focus-drop".into()).spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                drop(f.play);
+            });
+        }
+        self.kit_report = None;
+    }
+
+    /// Makes focus clips for kits that have loaded, and measures the kit mix once a change
+    /// has rested a moment. True when what plays has to be published again.
+    fn poll_focus(&mut self) -> bool {
+        let mut publish = false;
+        if self.focus.is_some() && self.transport.playing() {
+            self.end_focus();
+            publish = true;
+        }
+        while let Ok((id, key, r)) = self.focus_made.1.try_recv() {
+            if let Some((_, slot)) = self.focus_clips.get_mut(&id).filter(|(_, s)| s.key() == key) {
+                *slot = match r {
+                    Ok(c) => focus::Slot::Ready(key, Arc::new(c)),
+                    Err(e) => {
+                        log::warn!("focus clip: {e}");
+                        focus::Slot::Failed(key, e)
+                    }
+                };
+            }
+        }
+        let Some(s) = self.song.clone() else {
+            self.focus_clips.clear();
+            return publish;
+        };
+        self.focus_clips.retain(|id, (kit, _)| self.players.get(id).is_some_and(|p| p.kit == *kit));
+        let missing: Vec<(u32, PathBuf)> = self.players.iter().filter(|(id, p)| p.status() == instrument::Status::Ready && !self.focus_clips.contains_key(id)).map(|(id, p)| (*id, p.kit.clone())).collect();
+        for (id, file) in missing {
+            let folder = file.parent().map(Path::to_path_buf).unwrap_or_default();
+            let kit = starfire_plugins::kit::kits_in(&folder).into_iter().find(|k| k.file == file).map(Ok).unwrap_or_else(|| starfire_plugins::read_kit(&file, None));
+            let slot = match kit {
+                Ok(kit) => {
+                    let notes = s.track(id).map(|t| t.notes()).unwrap_or_default();
+                    let ph = focus::phrases(&kit, &|n| notes.iter().filter(|x| x.key == n).count(), s.sample_rate);
+                    let key = ph.key(&file, s.sample_rate);
+                    focus::make(id, key, file.clone(), s.sample_rate, ph, self.focus_made.0.clone());
+                    focus::Slot::Making(key)
+                }
+                Err(e) => focus::Slot::Failed(0, e),
+            };
+            self.focus_clips.insert(id, (file, slot));
+        }
+        while let Ok(a) = self.kit_measured.1.try_recv() {
+            self.kit_measuring = false;
+            self.kit_measured_key = a.key;
+            self.kit_shares = Some((a.track, a.shares));
+            if let Some(f) = &mut self.focus
+                && f.track == a.track
+                && a.report.as_ref().is_some_and(|r| r.part == starfire_model::KIT_PARTS[f.part])
+            {
+                f.match_gain = a.match_gain;
+                f.play.set_match(if f.matched { a.match_gain } else { 1.0 });
+                if f.lift != a.lift {
+                    f.lift = a.lift;
+                    publish = true;
+                }
+                self.kit_report = a.report;
+            }
+        }
+        // Measure the focused track, or else the first drum track with a clip.
+        let track = self.focus.as_ref().map(|f| f.track).or_else(|| s.tracks.iter().find(|t| self.focus_clip(t.id).is_some()).map(|t| t.id));
+        let job = track.and_then(|id| {
+            let clip = self.focus_clip(id)?;
+            let mix = instrument::mix_of(&s.track(id)?.midi.as_ref()?.mix);
+            let focus = self.focus.as_ref().and_then(|f| self.focus_mixes(f).map(|(a, b)| (a, b, f.part, f.mic)));
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            let solo = self.focus.as_ref().is_some_and(|f| f.solo);
+            (id, Arc::as_ptr(&clip) as usize, format!("{mix:?}"), focus.as_ref().map(|f| format!("{f:?}")), solo).hash(&mut h);
+            Some(focus::Job { track: id, clip, mix, focus, solo, key: h.finish() | 1 })
+        });
+        match job {
+            Some(job) if job.key == self.kit_measured_key => self.kit_measure = None,
+            Some(job) => {
+                let since = match self.kit_measure {
+                    Some((k, t)) if k == job.key => t,
+                    _ => std::time::Instant::now(),
+                };
+                self.kit_measure = Some((job.key, since));
+                if !self.kit_measuring && since.elapsed().as_secs_f32() > KIT_MEASURE_SETTLE_S {
+                    self.kit_measuring = true;
+                    let done = self.kit_measured.0.clone();
+                    let spawned = std::thread::Builder::new().name("kit-measure".into()).spawn(move || {
+                        let _ = done.send(focus::analyse(&job));
+                    });
+                    if spawned.is_err() {
+                        self.kit_measuring = false;
+                    }
+                }
+            }
+            None => self.kit_measure = None,
+        }
+        publish
+    }
+
     /// Call often (every UI frame): files finished takes into the song, ends a recording once its
     /// tail is in and a Listen once its take is over. Returns messages for the status line.
     pub fn poll(&mut self) -> Vec<String> {
         let mut out = Vec::new();
+        if self.play_waiting && (self.song.is_none() || self.kits_loading() == 0) {
+            self.play_waiting = false;
+            if self.song.is_some() {
+                self.transport.set_playing(true);
+                out.push("Drums loaded: playing".into());
+            }
+        }
+        // The buffer changed (Record/Tone mode vs playback): reload kits for the new length.
+        let block = self.transport.block();
+        let mut rendered = block != 0 && self.players.values().any(|p| p.block != block);
+        while let Ok((id, key, r)) = self.frozen_done.1.try_recv() {
+            match (self.frozen.get_mut(&id), r) {
+                (Some(f), Ok(a)) if f.key == key => {
+                    f.audio = Some(Arc::new(a));
+                    rendered = true;
+                }
+                (_, Err(e)) => log::warn!("drum part render: {e} (it plays live)"),
+                _ => {}
+            }
+        }
+        if self.drum_mix_at.is_some_and(|t| t.elapsed().as_secs_f32() > DRUM_MIX_SETTLE_S) {
+            self.drum_mix_at = None;
+            rendered = true;
+        }
+        if self.poll_focus() {
+            rendered = true;
+        }
+        if self.eq.lock().unwrap().poll() {
+            rendered = true;
+        }
+        for (id, audio) in self.reamp.finished() {
+            self.takes.insert(id, audio);
+            rendered = true;
+        }
+        for l in self.live_tones.values_mut() {
+            if l.building() && l.poll() {
+                rendered = true;
+            }
+        }
+        if self.reamp.due() {
+            self.reamp_check();
+        }
+        if rendered {
+            self.publish();
+        }
         let events = self.recorder.as_ref().map(|r| r.poll()).unwrap_or_default();
         for e in events {
             match e {
@@ -587,6 +1634,15 @@ impl Engine {
                 record::Event::Error(e) => out.push(format!("Recording: {e}")),
             }
         }
+        if let Some(rx) = self.midi_in.as_mut() {
+            let sr = self.song.as_ref().map_or(48_000.0, |s| s.sample_rate as f64);
+            let midi_rec = self.rec.is_some_and(|r| self.song.as_ref().and_then(|s| s.track(r.track)).is_some_and(|t| t.is_midi()));
+            while let Ok((f, key, vel)) = rx.pop() {
+                if midi_rec {
+                    self.midi_take.push(Note { t_s: f as f64 / sr, key, vel, len_s: 0.0, nudge_ms: 0.0 });
+                }
+            }
+        }
         if let Some(r) = &mut self.rec {
             if self.transport.playing() {
                 r.stopped_at = None;
@@ -595,10 +1651,15 @@ impl Engine {
                 // A round trip plus the writer's poll: well under this.
                 if t0.elapsed() > std::time::Duration::from_millis(250) {
                     self.transport.set_recording(false);
-                    if let Some(rc) = &self.recorder {
+                    let track = r.track;
+                    let midi = self.song.as_ref().and_then(|s| s.track(track)).is_some_and(|t| t.is_midi());
+                    if !midi && let Some(rc) = &self.recorder {
                         rc.stop();
                     }
                     self.rec = None;
+                    if midi {
+                        out.push(self.file_midi_take(track));
+                    }
                     self.publish();
                 }
             }
@@ -627,9 +1688,14 @@ impl Engine {
             di: Some(d.di),
             start_s: d.start_frame as f64 / sr,
             len_s: d.frames as f64 / sr,
-            tone: self.tone.rig.tone.clone().unwrap_or_default(),
+            tone: self.tone.tone.name.clone(),
+            // With monitoring off nothing was heard, so the file is silent: no key, and the
+            // clean guitar is played through the tone instead.
+            tone_key: self.tone.rig.monitor.then(|| tone::reamp_key(&self.tone.tone, s.bpm, self.tone.rig.monitor_db)),
+            level_db: Some(self.tone.rig.monitor_db),
             peak_db: d.peak_db,
         };
+        let heard = self.tone.tone.clone();
         let longest = t.group(d.group).map(|k| k.len_s).fold(take.len_s, f64::max);
         let pick = take.len_s >= longest * 0.9;
         let (a, b) = (self.bar_of(take.start_s), self.bar_of(take.end_s()));
@@ -646,6 +1712,10 @@ impl Engine {
                 clip_edit::place(t.clips.get_or_insert_with(Vec::new), Clip::of_take(&take));
             }
             t.takes.push(take);
+            // The track's sound from here on is what it was just recorded through.
+            if t.tone.is_none() && t.midi.is_none() {
+                t.tone = Some(heard);
+            }
             Ok(())
         })?;
         self.commit(Who::You, &label, before)?;
@@ -750,11 +1820,19 @@ impl Engine {
     /// Runs one command. Edits are saved to disk and get an undo entry labelled for Recent changes.
     pub fn execute(&mut self, cmd: Command, who: Who) -> Result<String, Error> {
         if cmd.is_tone() {
-            return self.apply_tone(&cmd);
+            let said = self.apply_tone(&cmd)?;
+            if !matches!(cmd, Command::SetMonitor { .. } | Command::SetInterfaceLevel { .. }) {
+                self.keep_track_tone()?;
+                // The track's takes play through the tone as it is now, from the next block.
+                if self.tone_track.is_some() {
+                    self.publish();
+                }
+            }
+            return Ok(said);
         }
         let before = self.song.clone();
         let label = self.apply(&cmd)?;
-        if cmd.is_setting() || matches!(cmd, Command::ComparePart { .. }) {
+        if cmd.is_setting() || matches!(cmd, Command::ComparePart { .. } | Command::CompareKit { .. } | Command::KitFocus { .. } | Command::KitListen { .. } | Command::KitMark) {
             if let (Some(s), Some(dir), true, true) = (&self.song, &self.song_dir, self.autosave, cmd.is_setting()) {
                 s.save(dir)?;
             }
@@ -768,11 +1846,21 @@ impl Engine {
                         s.save(dir)?;
                     }
                     // Loading a song is not undoable (its audio changed too); edits are.
-                    let loads_song = matches!(cmd, Command::ImportZip { .. } | Command::OpenSong { .. });
+                    let loads_song = matches!(cmd, Command::ImportZip { .. } | Command::OpenSong { .. } | Command::NextSong | Command::PreviousSong);
                     if let (Some(b), false) = (before, loads_song) {
                         let gain_of = match &cmd {
                             Command::SetGain { track, .. } => Some(format!("gain:{}", track.to_lowercase())),
                             Command::SetPan { track, .. } => Some(format!("pan:{}", track.to_lowercase())),
+                            Command::SetEq { track, on: None, bands: None, band: Some(b), kind: None, band_on: None, remove: false, clear: false, .. } => Some(format!("eq:{}:{b}", track.to_lowercase())),
+                            Command::SetDrumReverb { track, kind: None, amount, decay_s, predelay_ms, tone } => Some(format!("dverb:{}:{}{}{}{}", track.to_lowercase(), amount.is_some(), decay_s.is_some(), predelay_ms.is_some(), tone.is_some())),
+                            Command::SetDrumShape { track, part, attack, sustain, ring_hz, ring_db, send, gate, squeeze } => Some(format!("dshape:{}:{}:{}{}{}{}{}{}{}", track.to_lowercase(), part.to_lowercase(), attack.is_some(), sustain.is_some(), ring_hz.is_some(), ring_db.is_some(), send.is_some(), gate.is_some(), squeeze.is_some())),
+                            Command::SetKitMic { track, mic, level, mute: None, solo: None, flip: None, pan, model: None, distance: None, position: None } if level.is_some() != pan.is_some() => Some(format!("dmic:{}:{}:{}", track.to_lowercase(), mic.to_lowercase(), pan.is_some())),
+                            Command::SetKitMic { track, mic, level: None, mute: None, solo: None, flip: None, pan: None, model: None, distance, position } if distance.is_some() || position.is_some() => Some(format!("dmic:{}:{}:place", track.to_lowercase(), mic.to_lowercase())),
+                            Command::SetKitBus { track, drive, smash, room_m, width, room_size: None } => Some(format!("dbus:{}:{}{}{}{}", track.to_lowercase(), drive.is_some(), smash.is_some(), room_m.is_some(), width.is_some())),
+                            Command::SetDrumMix { track, part, level, low, mid, high } => Some(format!("dmix:{}:{}:{}{}{}{}", track.to_lowercase(), part.to_lowercase(), level.is_some(), low.is_some(), mid.is_some(), high.is_some())),
+                            Command::EditNotes { track, stroke: Some(k), .. } => Some(format!("notes:{}:{k}", track.to_lowercase())),
+                            Command::SetVelocity { track, .. } => Some(format!("vel:{}", track.to_lowercase())),
+                            Command::SetFeel { track, preset: None, .. } => Some(format!("feel:{}", track.to_lowercase())),
                             Command::SetGroup { group, db: Some(_), name: None, pan: None, mute: None, solo: None, folded: None } => Some(format!("gdb:{}", group.to_lowercase())),
                             Command::SetGroup { group, pan: Some(_), name: None, db: None, mute: None, solo: None, folded: None } => Some(format!("gpan:{}", group.to_lowercase())),
                             _ => None,
@@ -800,6 +1888,16 @@ impl Engine {
             && now.practice != before.practice
         {
             Arc::make_mut(&mut before).practice = now.practice.clone();
+        }
+        // Nor are tones: each track keeps the one it has now.
+        if let Some(now) = &self.song
+            && before.tracks.iter().any(|t| now.track(t.id).is_some_and(|n| n.tone != t.tone))
+        {
+            for t in &mut Arc::make_mut(&mut before).tracks {
+                if let Some(n) = now.track(t.id) {
+                    t.tone = n.tone.clone();
+                }
+            }
         }
         self.song = Some(before);
         if let (Some(s), Some(dir)) = (&self.song, &self.song_dir)
@@ -909,18 +2007,74 @@ impl Engine {
 
     fn apply(&mut self, cmd: &Command) -> Result<String, Error> {
         Ok(match cmd {
-            Command::ImportZip { path } => {
-                let (dir, song) = project::import_zip(path, &self.album_dir)?;
+            Command::ImportZip { path, album } => {
+                self.may_leave_song()?;
+                let file = path.file_name().and_then(|f| f.to_str()).unwrap_or("zip").to_string();
+                let title = project::title_from_zip_name(&file);
+                if self.album_dir.join(&title).join(starfire_model::SONG_FILE).is_file() {
+                    return Err(Error::Invalid(format!("{title} is already in the library: open it instead (importing again would replace everything done to it)")));
+                }
+                // Where it goes is settled before anything is copied.
+                let mut lib = self.library();
+                let here = self.song_folder().and_then(|f| lib.album_of(&f).map(|a| a.name.clone()));
+                let to = album.clone().or(here);
+                if let Some(a) = &to {
+                    lib.find(a).map_err(Error::Invalid)?;
+                }
+                let (dir, mut song) = project::import_zip(path, &self.album_dir)?;
+                song.album = lib.add_song(&title, to.as_deref()).map_err(Error::Invalid)?;
+                lib.save(&self.album_dir).map_err(Error::Invalid)?;
                 let n = song.tracks.len();
+                self.leave_song();
                 self.open_loaded(dir, song)?;
                 self.analyze_sync()?;
-                format!("Imported {n} stems from {}", path.file_name().and_then(|f| f.to_str()).unwrap_or("zip"))
+                format!("Imported {n} stems from {file}")
             }
             Command::OpenSong { path } => {
-                let song = Song::load(path)?;
-                let name = song.name.clone();
-                self.open_loaded(path.clone(), song)?;
-                format!("Opened {name}")
+                let dir = if path.join(starfire_model::SONG_FILE).is_file() {
+                    path.clone()
+                } else {
+                    let name = path.to_str().unwrap_or_default();
+                    self.album_dir.join(self.library().song(name).map_err(Error::Invalid)?)
+                };
+                self.open_dir(&dir)?
+            }
+            Command::NextSong | Command::PreviousSong => {
+                let step = if matches!(cmd, Command::NextSong) { 1 } else { -1 };
+                let here = self.song_folder().ok_or(Error::NoSong)?;
+                let lib = self.library();
+                let Some(next) = lib.neighbour(&here, step) else {
+                    let album = lib.album_of(&here).map(|a| a.name.clone()).unwrap_or_default();
+                    return Err(Error::Invalid(format!("{here} is the {} song on {album}", if step > 0 { "last" } else { "first" })));
+                };
+                self.open_dir(&self.album_dir.join(next))?
+            }
+            Command::NewAlbum { name } => {
+                let mut lib = self.library();
+                let name = lib.new_album(name).map_err(Error::Invalid)?;
+                lib.save(&self.album_dir).map_err(Error::Invalid)?;
+                format!("New album: {name}")
+            }
+            Command::RenameAlbum { album, name } => {
+                let mut lib = self.library();
+                let (old, new) = lib.rename_album(album, name).map_err(Error::Invalid)?;
+                lib.save(&self.album_dir).map_err(Error::Invalid)?;
+                self.follow_album()?;
+                format!("Album {old} is now {new}")
+            }
+            Command::DeleteAlbum { album } => {
+                let mut lib = self.library();
+                let name = lib.delete_album(album).map_err(Error::Invalid)?;
+                lib.save(&self.album_dir).map_err(Error::Invalid)?;
+                format!("Removed the empty album {name}")
+            }
+            Command::MoveSong { song, album, position } => {
+                let mut lib = self.library();
+                let song = lib.song(song).map_err(Error::Invalid)?;
+                let (to, n) = lib.move_song(&song, album.as_deref(), *position).map_err(Error::Invalid)?;
+                lib.save(&self.album_dir).map_err(Error::Invalid)?;
+                self.follow_album()?;
+                format!("{song} is song {n} on {to}")
             }
             Command::AnalyzeSync => self.analyze_sync()?,
             Command::SetTempo { bpm } => {
@@ -955,6 +2109,69 @@ impl Engine {
                     Ok(t.name.clone())
                 })?;
                 format!("{name} {db:+.1} dB")
+            }
+            Command::SetEq { track, on, bands, band, kind, hz, db, q, band_on, remove, clear } => {
+                use starfire_model::{BandKind, EqBand, eq::MAX_BANDS};
+                let kind = match kind {
+                    Some(k) => Some(BandKind::parse(k).ok_or_else(|| Error::Invalid(format!("no band kind called {k}: low_cut, low_shelf, bell, high_shelf, high_cut, notch")))?),
+                    None => None,
+                };
+                if bands.as_ref().is_some_and(|b| b.len() > MAX_BANDS) {
+                    return Err(Error::Invalid(format!("an EQ has at most {MAX_BANDS} bands")));
+                }
+                let (name, text) = self.edit(|s| {
+                    let id = Self::find_track(s, track)?;
+                    let t = s.track_mut(id).unwrap();
+                    if *clear {
+                        t.eq.bands.clear();
+                    }
+                    if let Some(b) = bands {
+                        t.eq.bands = b.iter().map(|b| b.clamped()).collect();
+                    }
+                    if let Some(v) = on {
+                        t.eq.on = *v;
+                    }
+                    if let Some(n) = band {
+                        let n = *n;
+                        if n == 0 || n > t.eq.bands.len() + 1 {
+                            return Err(Error::Invalid(format!("{} has {} EQ bands: band is 1 to {}", t.name, t.eq.bands.len(), (t.eq.bands.len() + 1).min(MAX_BANDS))));
+                        }
+                        if *remove {
+                            if n > t.eq.bands.len() {
+                                return Err(Error::Invalid(format!("{} has no EQ band {n}", t.name)));
+                            }
+                            t.eq.bands.remove(n - 1);
+                        } else {
+                            if n > t.eq.bands.len() {
+                                if n > MAX_BANDS {
+                                    return Err(Error::Invalid(format!("an EQ has at most {MAX_BANDS} bands")));
+                                }
+                                t.eq.bands.push(EqBand::new(kind.unwrap_or_default(), hz.unwrap_or(1000.0), 0.0));
+                            }
+                            let b = &mut t.eq.bands[n - 1];
+                            if let Some(k) = kind {
+                                b.kind = k;
+                            }
+                            if let Some(v) = hz.filter(|v| v.is_finite()) {
+                                b.hz = v;
+                            }
+                            if let Some(v) = db.filter(|v| v.is_finite()) {
+                                b.db = v;
+                            }
+                            if let Some(v) = q.filter(|v| v.is_finite()) {
+                                b.q = v;
+                            }
+                            if let Some(v) = band_on {
+                                b.on = *v;
+                            }
+                            *b = b.clamped();
+                        }
+                    } else if kind.is_some() || hz.is_some() || db.is_some() || q.is_some() || band_on.is_some() || *remove {
+                        return Err(Error::Invalid("which band? give band (1 is the first; one past the last adds a band)".into()));
+                    }
+                    Ok((t.name.clone(), t.eq.summary()))
+                })?;
+                format!("{name} EQ: {text}")
             }
             Command::SetPan { track, pan } => {
                 let (name, p) = self.edit(|s| {
@@ -1183,28 +2400,47 @@ impl Engine {
                 let x = Section { name: String::new(), start_bar: *start_bar, end_bar: *end_bar, note: String::new() };
                 format!("Loop {}", x.span(bpb))
             }
-            Command::LoopSection { name } => {
+            Command::LoopSection { name, to } => {
                 let s = self.song.as_ref().ok_or(Error::NoSong)?;
-                let sec = s.sections.iter().find(|x| x.name.eq_ignore_ascii_case(name)).ok_or_else(|| Error::NoSection(name.clone()))?.clone();
+                let find = |n: &String| s.sections.iter().find(|x| x.name.eq_ignore_ascii_case(n)).cloned().ok_or_else(|| Error::NoSection(n.clone()));
+                let sec = find(name)?;
                 let bpb = s.beats_per_bar;
-                self.set_loop(Some((sec.start_bar, sec.end_bar)))?;
-                format!("Loop {} {}", sec.name, sec.span(bpb))
+                match to.as_ref().map(find).transpose()? {
+                    Some(end) => {
+                        let x = Section { name: String::new(), start_bar: sec.start_bar.min(end.start_bar), end_bar: sec.end_bar.max(end.end_bar), note: String::new() };
+                        let (first, last) = if sec.start_bar <= end.start_bar { (&sec.name, &end.name) } else { (&end.name, &sec.name) };
+                        let said = format!("Loop {first} to {last} {}", x.span(bpb));
+                        self.set_loop(Some((x.start_bar, x.end_bar)))?;
+                        said
+                    }
+                    None => {
+                        self.set_loop(Some((sec.start_bar, sec.end_bar)))?;
+                        format!("Loop {} {}", sec.name, sec.span(bpb))
+                    }
+                }
             }
             Command::ClearLoop => {
                 self.set_loop(None)?;
                 "Loop off".into()
             }
             Command::Locate { bar } => {
-                let t = self.pos_s(bar)?;
+                // Bar 0 means the very start, however long the song runs before bar 1 (a bar
+                // back from bar 1 is not the start when the lead-in is longer than a bar).
+                let t = if is_very_start(bar) { 0.0 } else { self.pos_s(bar)? };
                 let s = self.song.as_ref().ok_or(Error::NoSong)?;
                 self.transport.locate((t.max(0.0) * s.sample_rate as f64) as u64);
                 format!("Go to bar {}", self.bar_of(t))
             }
             Command::Play => {
+                if self.kits_loading() > 0 {
+                    self.play_waiting = true;
+                    return Ok("Play: waiting for the drums to load".into());
+                }
                 self.transport.set_playing(true);
                 "Play".into()
             }
             Command::Stop => {
+                self.play_waiting = false;
                 self.transport.set_playing(false);
                 "Stop".into()
             }
@@ -1239,6 +2475,54 @@ impl Engine {
                     _ => format!("Count-in {bars} {unit}"),
                 }
             }
+            Command::TrackTone { track } => match track.as_deref().map(str::trim).filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("none")) {
+                None => {
+                    self.follow_tone(None);
+                    format!("Shared tone: {}", self.tone.tone.name)
+                }
+                Some(name) => {
+                    let s = self.song.as_ref().ok_or(Error::NoSong)?;
+                    let id = Self::find_track(s, name)?;
+                    let t = s.track(id).unwrap();
+                    if !Self::takes_a_tone(t) {
+                        return Err(Error::Invalid(format!("{} is not a track recorded here, so it has no tone", t.name)));
+                    }
+                    let own = t.tone.is_some();
+                    self.follow_tone(Some(id));
+                    format!("{}: {}", self.track_name(id), if own { "its own tone" } else { "the shared tone until something is changed" })
+                }
+            },
+            Command::ClearTrackTone { track } => {
+                let id = Self::find_track(self.song.as_ref().ok_or(Error::NoSong)?, track)?;
+                self.edit(|s| {
+                    let t = s.track_mut(id).unwrap();
+                    if t.tone.take().is_none() {
+                        return Err(Error::Invalid(format!("{} has no tone of its own", t.name)));
+                    }
+                    Ok(())
+                })?;
+                if self.tone_track == Some(id) {
+                    self.tone.shared();
+                    let same = self.tone.tone.clone();
+                    self.tone.adopt(same, true);
+                }
+                format!("{} plays the shared tone again", self.track_name(id))
+            }
+            Command::SetLoopGap { beats } => {
+                if !beats.is_finite() || *beats < 0.0 || *beats > 16.0 {
+                    return Err(Error::Invalid("the gap is 0 to 16 beats".into()));
+                }
+                let beats = (*beats * 4.0).round() / 4.0;
+                self.edit(|s| {
+                    s.practice.loop_gap_beats = beats;
+                    Ok(())
+                })?;
+                match beats {
+                    b if b == 0.0 => "No gap between loop passes".to_string(),
+                    b if b == 1.0 => "1 beat between loop passes".to_string(),
+                    b => format!("{b} beats between loop passes"),
+                }
+            }
             Command::SetPracticePart { track } => {
                 let s = self.song.as_ref().ok_or(Error::NoSong)?;
                 let id = if track.trim().eq_ignore_ascii_case("none") { None } else { Some(Self::find_track(s, track)?) };
@@ -1271,6 +2555,150 @@ impl Engine {
                     Ok(())
                 })?;
                 format!("Speed {:.0}%", sp * 100.0)
+            }
+            Command::CompareKit { on: true, before: true, .. } => {
+                let s = self.song.as_ref().ok_or(Error::NoSong)?;
+                let was: Vec<(u32, starfire_model::KitMix)> = s.tracks.iter().filter_map(|t| self.kit_before.get(&t.id).map(|k| (t.id, *k))).collect();
+                if was.is_empty() {
+                    return Err(Error::Invalid("there is no \"before\" yet: Focus a drum (kit_focus) or keep the mix as it is now (kit_mark) first".into()));
+                }
+                self.kit_untouched = false;
+                self.kit_without = Some(("before".into(), was));
+                "Hearing the kit as it was before".into()
+            }
+            Command::KitFocus { track, part, mic, on, solo } => {
+                if !*on {
+                    let was = self.focus.is_some();
+                    self.end_focus();
+                    return Ok(if was { "Focus off".into() } else { "Focus was off".into() });
+                }
+                let s = self.song.clone().ok_or(Error::NoSong)?;
+                let id = match track {
+                    Some(t) => self.drum_track(t)?,
+                    None => s.tracks.iter().find(|t| t.is_midi()).map(|t| t.id).ok_or_else(|| Error::Invalid("this song has no drum track".into()))?,
+                };
+                if self.transport.playing() {
+                    return Err(Error::Invalid("stop the song first: Focus plays one drum alone".into()));
+                }
+                let clip = match self.focus_clips.get(&id) {
+                    Some((_, focus::Slot::Ready(_, c))) => c.clone(),
+                    Some((_, focus::Slot::Failed(_, e))) => return Err(Error::Invalid(format!("the focus loop could not be made: {e}"))),
+                    _ => return Err(Error::Invalid("the focus loop is still being made (a few seconds after the kit has loaded): try again in a moment".into())),
+                };
+                let mic_at = match mic {
+                    Some(m) => Some(clip.channels.iter().position(|c| c.eq_ignore_ascii_case(m.trim())).ok_or_else(|| Error::Invalid(format!("the kit has no mic called {m} (it has {})", clip.channels.join(", "))))?),
+                    None => None,
+                };
+                let part_at = match (mic_at, part) {
+                    (Some(i), _) => clip.part_of(i),
+                    (None, Some(p)) => starfire_model::KitMix::part_index(p).ok_or_else(|| Error::Invalid(format!("there is no drum part {p} (try {})", starfire_model::KIT_PARTS.join(", "))))?,
+                    (None, None) => self.focus.as_ref().filter(|f| f.track == id).map(|f| f.part).ok_or_else(|| Error::Invalid("name a part (Kick, Snare, Toms, Cymbals, Overheads, Room) or a mic to focus on".into()))?,
+                };
+                let now = s.track(id).and_then(|t| t.midi.as_ref()).map(|m| m.mix).ok_or_else(|| Error::Invalid("not a drum track".into()))?;
+                let fresh = self.focus.as_ref().is_none_or(|f| f.track != id);
+                if fresh {
+                    self.kit_before.insert(id, now);
+                }
+                let level = db_to_gain(s.track(id).map_or(0.0, |t| t.gain_db));
+                let old = self.focus.take();
+                let (listen, matched, match_gain) = old.as_ref().map_or((focus::Listen::Now, true, 1.0), |f| (f.listen, f.matched, f.match_gain));
+                let solo = solo.unwrap_or(old.as_ref().is_some_and(|f| f.solo && f.part == part_at));
+                let lift = old.as_ref().filter(|f| f.track == id && f.part == part_at && f.solo == solo && (!solo || f.mic == mic_at)).map_or(1.0, |f| f.lift);
+                if old.as_ref().is_none_or(|f| f.track != id || f.part != part_at || f.solo != solo || (solo && f.mic != mic_at)) {
+                    self.kit_report = None;
+                }
+                let play = match old {
+                    Some(f) if f.track == id && f.part == part_at => f.play,
+                    other => {
+                        self.focus = other;
+                        self.end_focus();
+                        let m = instrument::mix_of(&now);
+                        focus::Play::new(clip, part_at, &m, &m, level)
+                    }
+                };
+                play.listen(listen);
+                self.focus = Some(Focus { track: id, part: part_at, mic: mic_at, solo, listen, matched, match_gain, lift, play });
+                self.kit_untouched = false;
+                self.kit_without = None;
+                let name = starfire_model::KIT_PARTS[part_at];
+                format!("Focus: {name} loops alone{}{}", match (solo, mic_at) { (true, Some(_)) => ", only this mic", (true, None) => ", only its own mics", _ => "" }, if fresh { " (before = the mix as it is now)" } else { "" })
+            }
+            Command::KitListen { to, matched } => {
+                let to = match to {
+                    Some(t) => Some(focus::Listen::find(t).ok_or_else(|| Error::Invalid(format!("listen to before, now or difference (not {t})")))?),
+                    None => None,
+                };
+                let f = self.focus.as_mut().ok_or_else(|| Error::Invalid("Focus is off: start it with kit_focus first".into()))?;
+                if let Some(t) = to {
+                    f.listen = t;
+                    f.play.listen(t);
+                }
+                if let Some(m) = matched {
+                    f.matched = *m;
+                    f.play.set_match(if *m { f.match_gain } else { 1.0 });
+                }
+                format!("Focus plays {}{}", match f.listen {
+                    focus::Listen::Before => "the mix before",
+                    focus::Listen::Now => "the mix now",
+                    focus::Listen::Difference => "only the difference",
+                }, if f.matched && f.listen != focus::Listen::Difference { ", as loud as before" } else { "" })
+            }
+            Command::KitMark => {
+                let s = self.song.as_ref().ok_or(Error::NoSong)?;
+                let ids: Vec<u32> = match &self.focus {
+                    Some(f) => vec![f.track],
+                    None => s.tracks.iter().filter(|t| t.is_midi()).map(|t| t.id).collect(),
+                };
+                if ids.is_empty() {
+                    return Err(Error::Invalid("this song has no drum track".into()));
+                }
+                for id in ids {
+                    if let Some(m) = s.track(id).and_then(|t| t.midi.as_ref()) {
+                        self.kit_before.insert(id, m.mix);
+                    }
+                }
+                "Marked: the kit mix as it is now is \"before\"".into()
+            }
+            Command::CompareKit { on, without, .. } => {
+                let s = self.song.as_ref().ok_or(Error::NoSong)?;
+                match (on, without) {
+                    (true, Some(key)) => {
+                        let mut less = Vec::new();
+                        for t in &s.tracks {
+                            if let Some(k) = t.midi.as_ref().and_then(|m| m.mix.without(key, &self.kit_mics(t.id))) {
+                                less.push((t.id, k));
+                            }
+                        }
+                        if less.is_empty() {
+                            return Err(Error::Invalid(format!("no kit has a change called {key} (the state's kit changes list them)")));
+                        }
+                        self.kit_untouched = false;
+                        self.kit_without = Some((key.clone(), less));
+                        format!("Hearing the kit without its change to {key}")
+                    }
+                    (true, None) => {
+                        self.kit_untouched = true;
+                        self.kit_without = None;
+                        "Hearing the kit untouched (A/B)".into()
+                    }
+                    (false, _) => {
+                        self.kit_untouched = false;
+                        self.kit_without = None;
+                        "Hearing your kit sound again".into()
+                    }
+                }
+            }
+            Command::KitSetup { track, setup } => {
+                let id = self.drum_track(track)?;
+                let k = starfire_model::KitSetup::find(setup).ok_or_else(|| Error::Invalid(format!("there is no kit setup {setup} (try {})", starfire_model::KitSetup::ALL.map(|k| k.id()).join(", "))))?;
+                let mics = self.kit_mics(id);
+                self.edit(|song| {
+                    let m = song.track_mut(id).and_then(|t| t.midi.as_mut()).ok_or_else(|| Error::Invalid("not a drum track".into()))?;
+                    m.mix = k.mix(&mics, &m.mix);
+                    Ok(())
+                })?;
+                self.drum_mix_at = Some(std::time::Instant::now());
+                format!("{}: {}. {}", self.track_name(id), k.name(), k.about())
             }
             Command::ComparePart { on } => {
                 let s = self.song.as_ref().ok_or(Error::NoSong)?;
@@ -1383,10 +2811,12 @@ impl Engine {
                     None | Some("") | Some("guitar") => Role::Guitar,
                     Some("bass") => Role::Bass,
                     Some("vocal") | Some("vocals") | Some("voice") => Role::LeadVocal,
-                    Some(k) => return Err(Error::Invalid(format!("kind is guitar, bass or vocal, not {k}"))),
+                    Some("drums") | Some("drum") | Some("kit") | Some("midi drums") => Role::Drums,
+                    Some(k) => return Err(Error::Invalid(format!("kind is guitar, bass, vocal or drums, not {k}"))),
                 };
+                let midi = if role == Role::Drums { Some(Midi { instrument: starfire_model::Instrument::DrumGizmo { kit: Self::find_kit(None)?.file }, notes: Vec::new(), mix: Default::default(), profile: None, feel: Default::default() }) } else { None };
                 let id = s.tracks.iter().map(|t| t.id).max().map_or(0, |m| m + 1);
-                let track = Track { id, name: name.to_string(), role, source: Source::Recorded, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(Vec::new()), takes: Vec::new(), group_id: None };
+                let track = Track { id, name: name.to_string(), role, source: Source::Recorded, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(Vec::new()), takes: Vec::new(), group_id: None, midi, tab: None, tone: None, eq: Default::default() };
                 self.edit(|song| {
                     song.tracks.push(track);
                     Ok(())
@@ -1395,6 +2825,7 @@ impl Engine {
                 format!("Added {name} ({}), armed", match role {
                     Role::Bass => "bass",
                     Role::LeadVocal => "vocal",
+                    Role::Drums => "drums, DrumGizmo",
                     _ => "guitar",
                 })
             }
@@ -1483,6 +2914,26 @@ impl Engine {
                     Ok(format!("{names} → group {}", song.group(gid).unwrap().name))
                 })?
             }
+            Command::MoveTrack { track, before } => {
+                let s = self.song.as_ref().ok_or(Error::NoSong)?;
+                let id = Self::find_track(s, track)?;
+                let to = before.as_ref().map(|b| Self::find_track(s, b)).transpose()?;
+                let name = s.track(id).map(|t| t.name.clone()).unwrap_or_default();
+                let mut probe = (**s).clone();
+                if !probe.move_track(id, to) {
+                    return Err(Error::Invalid(format!("{name} is already there")));
+                }
+                let i = probe.tracks.iter().position(|t| t.id == id).unwrap_or(0);
+                let said = match probe.tracks.get(i + 1) {
+                    Some(n) => format!("{name} moved before {}", n.name),
+                    None => format!("{name} moved to the end"),
+                };
+                self.edit(|song| {
+                    song.move_track(id, to);
+                    Ok(())
+                })?;
+                said
+            }
             Command::UngroupTracks { tracks } => {
                 let s = self.song.as_ref().ok_or(Error::NoSong)?;
                 let mut ids = Vec::new();
@@ -1562,6 +3013,676 @@ impl Engine {
                 })?;
                 format!("Group {gname} removed (its tracks stay)")
             }
+            Command::SetKit { track, kit } => {
+                let s = self.song.as_ref().ok_or(Error::NoSong)?;
+                let id = Self::find_track(s, track)?;
+                if !s.track(id).is_some_and(|t| t.is_midi()) {
+                    return Err(Error::Invalid(format!("{} is not a drum track", self.track_name(id))));
+                }
+                let k = Self::find_kit(Some(kit))?;
+                self.edit(|song| {
+                    if let Some(m) = song.track_mut(id).and_then(|t| t.midi.as_mut()) {
+                        m.instrument = starfire_model::Instrument::DrumGizmo { kit: k.file.clone() };
+                    }
+                    Ok(())
+                })?;
+                format!("{} plays {}", self.track_name(id), k.name)
+            }
+            Command::SaveKitProfile { track, name } => {
+                let id = self.drum_track(track)?;
+                let name = name.trim().to_string();
+                if name.is_empty() {
+                    return Err(Error::Invalid("a kit profile needs a name".into()));
+                }
+                let s = self.song.as_ref().ok_or(Error::NoSong)?;
+                let m = s.track(id).and_then(|t| t.midi.as_ref()).ok_or(Error::NoSong)?;
+                let starfire_model::Instrument::DrumGizmo { kit } = &m.instrument;
+                let p = starfire_model::KitProfile { name: name.clone(), kit: kit.clone(), mix: m.mix };
+                p.save(&self.album_dir).map_err(|e| Error::Invalid(e.to_string()))?;
+                if m.profile.as_deref() != Some(name.as_str()) {
+                    self.edit(|song| {
+                        if let Some(m) = song.track_mut(id).and_then(|t| t.midi.as_mut()) {
+                            m.profile = Some(name.clone());
+                        }
+                        Ok(())
+                    })?;
+                }
+                format!("Kit profile “{name}” saved")
+            }
+            Command::OpenKitProfile { track, name } => {
+                let id = self.drum_track(track)?;
+                let p = starfire_model::KitProfile::find(&self.album_dir, name).ok_or_else(|| {
+                    let all: Vec<String> = starfire_model::KitProfile::list(&self.album_dir).into_iter().map(|p| p.name).collect();
+                    Error::Invalid(format!("no kit profile called {name} (saved: {})", if all.is_empty() { "none yet".into() } else { all.join(", ") }))
+                })?;
+                if !p.kit.is_file() {
+                    return Err(Error::Invalid(format!("kit profile {} plays {}, which is no longer there", p.name, p.kit.display())));
+                }
+                self.edit(|song| {
+                    if let Some(m) = song.track_mut(id).and_then(|t| t.midi.as_mut()) {
+                        m.instrument = starfire_model::Instrument::DrumGizmo { kit: p.kit.clone() };
+                        m.mix = p.mix;
+                        m.profile = Some(p.name.clone());
+                    }
+                    Ok(())
+                })?;
+                format!("{} plays kit profile “{}”", self.track_name(id), p.name)
+            }
+            Command::RenameKitProfile { from, to } => {
+                let to = to.trim().to_string();
+                if to.is_empty() {
+                    return Err(Error::Invalid("a kit profile needs a name".into()));
+                }
+                let mut p = starfire_model::KitProfile::find(&self.album_dir, from).ok_or_else(|| Error::Invalid(format!("no kit profile called {from}")))?;
+                if !p.name.eq_ignore_ascii_case(&to) && starfire_model::KitProfile::find(&self.album_dir, &to).is_some() {
+                    return Err(Error::Invalid(format!("there is already a kit profile called {to}")));
+                }
+                let old_name = std::mem::replace(&mut p.name, to.clone());
+                let old = starfire_model::KitProfile::path_in(&self.album_dir, &old_name);
+                let new = p.save(&self.album_dir).map_err(|e| Error::Invalid(e.to_string()))?;
+                if old != new {
+                    let _ = std::fs::remove_file(old);
+                }
+                let users = self.song.as_ref().is_some_and(|s| s.tracks.iter().any(|t| t.midi.as_ref().is_some_and(|m| m.profile.as_deref() == Some(old_name.as_str()))));
+                if users {
+                    self.edit(|song| {
+                        for t in &mut song.tracks {
+                            if let Some(m) = t.midi.as_mut().filter(|m| m.profile.as_deref() == Some(old_name.as_str())) {
+                                m.profile = Some(to.clone());
+                            }
+                        }
+                        Ok(())
+                    })?;
+                }
+                format!("Kit profile “{old_name}” renamed “{to}”")
+            }
+            Command::SetDrumShape { track, part, attack, sustain, ring_hz, ring_db, send, gate, squeeze } => {
+                let id = self.drum_track(track)?;
+                let i = starfire_model::KitMix::part_index(part).ok_or_else(|| Error::Invalid(format!("there is no drum called {part} (try {})", starfire_model::KIT_PARTS.join(", ").to_lowercase())))?;
+                let fix = |v: &Option<f32>, lo: f32, hi: f32| v.filter(|x| x.is_finite()).map(|x| x.clamp(lo, hi));
+                let p = self.edit(|song| {
+                    let m = song.track_mut(id).and_then(|t| t.midi.as_mut()).ok_or_else(|| Error::Invalid("not a drum track".into()))?;
+                    let p = &mut m.mix.shape[i];
+                    if let Some(v) = fix(attack, -12.0, 12.0) { p.attack = v; }
+                    if let Some(v) = fix(sustain, -12.0, 12.0) { p.sustain = v; }
+                    if let Some(v) = fix(ring_hz, 60.0, 12_000.0) { p.ring_hz = v; }
+                    if let Some(v) = fix(ring_db, -24.0, 12.0) { p.ring_db = v; }
+                    if let Some(v) = fix(send, -24.0, 12.0) { p.send = v; }
+                    if let Some(v) = fix(gate, 0.0, 1.0) { p.gate = v; }
+                    if let Some(v) = fix(squeeze, 0.0, 1.0) { p.squeeze = v; }
+                    Ok(*p)
+                })?;
+                self.drum_mix_at = Some(std::time::Instant::now());
+                format!("{} {}: attack {:+.1}, sustain {:+.1}, ring {:.0} Hz {:+.1}, reverb send {:+.1} dB, gate {:.0}%, compression {:.0}%", self.track_name(id), starfire_model::KIT_PARTS[i], p.attack, p.sustain, p.ring_hz, p.ring_db, p.send, p.gate * 100.0, p.squeeze * 100.0)
+            }
+            Command::SetKitMic { track, mic, level, mute, solo, flip, pan, model, distance, position } => {
+                let id = self.drum_track(track)?;
+                let mics = self.kit_mics(id);
+                let want = mic.trim().to_lowercase();
+                let i = mics.iter().position(|n| n.to_lowercase() == want).ok_or_else(|| Error::Invalid(format!("the kit has no mic called {mic} (it has {})", mics.join(", "))))?;
+                let model = match model.as_deref().map(str::trim) {
+                    None => None,
+                    Some("" | "kit" | "own" | "none" | "as recorded") => Some(None),
+                    Some(x) => Some(Some(starfire_model::MicModel::find(x).ok_or_else(|| {
+                        Error::Invalid(format!("there is no mic model {x} (try kit, {})", starfire_model::MicModel::ALL.map(|m| m.id()).join(", ")))
+                    })?)),
+                };
+                let (level, mute, solo, flip) = (level.filter(|x| x.is_finite()).map(|x| x.clamp(-60.0, 12.0)), *mute, *solo, *flip);
+                let m = self.edit(|song| {
+                    let m = song.track_mut(id).and_then(|t| t.midi.as_mut()).ok_or_else(|| Error::Invalid("not a drum track".into()))?;
+                    let m = &mut m.mix.mics[i];
+                    if let Some(v) = level { m.level = v; }
+                    if let Some(v) = mute { m.mute = v; }
+                    if let Some(v) = solo { m.solo = v; }
+                    if let Some(v) = flip { m.flip = v; }
+                    if let Some(v) = pan { m.pan = Some(*v).filter(|p| p.is_finite() && p.abs() <= 1.0); }
+                    if let Some(v) = model { m.model = v; }
+                    // Within a hair of the kit's own place is the kit's own place.
+                    let place = |v: &Option<f32>| v.filter(|x| x.is_finite()).map(|x| if x.abs() < 0.02 { 0.0 } else { x.clamp(-1.0, 1.0) });
+                    if let Some(v) = place(distance) { m.distance = v; }
+                    if let Some(v) = place(position) { m.position = v; }
+                    Ok(*m)
+                })?;
+                self.drum_mix_at = Some(std::time::Instant::now());
+                format!("{} mic {}: {:+.1} dB{}{}{}{}", self.track_name(id), mics[i], m.level, if m.mute { ", muted" } else { "" }, if m.solo { ", solo" } else { "" }, if m.flip { ", polarity flipped" } else { "" }, m.pan.map(|p| format!(", pan {p:+.2}")).unwrap_or_default()) + &m.model.map(|x| format!(", sounds like a {}", x.name())).unwrap_or_default() + &Some(m.place_text(starfire_model::MicKind::of(&mics[i]))).filter(|s| !s.is_empty()).map(|s| format!(", {s}")).unwrap_or_default()
+            }
+            Command::SetKitBus { track, drive, smash, room_m, width, room_size } => {
+                let id = self.drum_track(track)?;
+                let room_size = match room_size.as_deref() {
+                    None => None,
+                    Some(x) => Some(starfire_model::RoomSize::find(x).ok_or_else(|| Error::Invalid(format!("there is no room size {x} (try own, small, medium, large)")))?),
+                };
+                let fix = |v: &Option<f32>, lo: f32, hi: f32| v.filter(|x| x.is_finite()).map(|x| x.clamp(lo, hi));
+                let b = self.edit(|song| {
+                    let m = song.track_mut(id).and_then(|t| t.midi.as_mut()).ok_or_else(|| Error::Invalid("not a drum track".into()))?;
+                    let b = &mut m.mix.bus;
+                    if let Some(v) = fix(drive, -12.0, 6.0) { b.drive = v; }
+                    if let Some(v) = fix(smash, -24.0, 12.0) { b.smash = v; }
+                    if let Some(v) = fix(room_m, 0.0, 12.0) { b.room_m = v; }
+                    if let Some(v) = fix(width, 0.0, 1.0) { b.width = v; }
+                    if let Some(v) = room_size { b.room_size = v; }
+                    Ok(*b)
+                })?;
+                self.drum_mix_at = Some(std::time::Instant::now());
+                format!("{} kit: drive {:+.1} dB, smash {:+.1} dB, rooms {:.1} m back in {} room, overheads {:.0}% wide", self.track_name(id), b.drive, b.smash, b.room_m, match b.room_size { starfire_model::RoomSize::Own => "the kit's own".to_string(), r => format!("a {}", r.id()) }, b.width * 100.0)
+            }
+            Command::ResetKitMix { track, part: None, change: Some(key) } => {
+                let id = self.drum_track(track)?;
+                let mics = self.kit_mics(id);
+                self.edit(|song| {
+                    let m = song.track_mut(id).and_then(|t| t.midi.as_mut()).ok_or_else(|| Error::Invalid("not a drum track".into()))?;
+                    m.mix = m.mix.without(key, &mics).ok_or_else(|| Error::Invalid(format!("the kit has no change called {key} (the state's kit changes list them)")))?;
+                    Ok(())
+                })?;
+                self.drum_mix_at = Some(std::time::Instant::now());
+                format!("{}: {key} is back as the kit has it", self.track_name(id))
+            }
+            Command::ResetKitMix { track, part, .. } => {
+                let id = self.drum_track(track)?;
+                let i = match part {
+                    Some(p) => Some(starfire_model::KitMix::part_index(p).ok_or_else(|| Error::Invalid(format!("there is no drum called {p}")))?),
+                    None => None,
+                };
+                self.edit(|song| {
+                    let m = song.track_mut(id).and_then(|t| t.midi.as_mut()).ok_or_else(|| Error::Invalid("not a drum track".into()))?;
+                    match i {
+                        Some(i) => {
+                            m.mix.parts[i] = Default::default();
+                            m.mix.shape[i] = Default::default();
+                        }
+                        None => m.mix = starfire_model::KitMix { reverb: m.mix.reverb, ..Default::default() },
+                    }
+                    Ok(())
+                })?;
+                self.drum_mix_at = Some(std::time::Instant::now());
+                match i {
+                    Some(i) => format!("{} {}: back to the kit's own sound", self.track_name(id), starfire_model::KIT_PARTS[i]),
+                    None => format!("{}: the kit's mix is back as the kit has it", self.track_name(id)),
+                }
+            }
+            Command::SetDrumMix { track, part, level, low, mid, high } => {
+                let s = self.song.as_ref().ok_or(Error::NoSong)?;
+                let id = Self::find_track(s, track)?;
+                if !s.track(id).is_some_and(|t| t.is_midi()) {
+                    return Err(Error::Invalid(format!("{} is not a drum track", self.track_name(id))));
+                }
+                let i = starfire_model::KitMix::part_index(part).ok_or_else(|| Error::Invalid(format!("there is no drum called {part} (try {})", starfire_model::KIT_PARTS.join(", ").to_lowercase())))?;
+                let fix = |v: &Option<f32>| v.filter(|x| x.is_finite()).map(|x| x.clamp(-24.0, 24.0));
+                let p = self.edit(|song| {
+                    let m = song.track_mut(id).and_then(|t| t.midi.as_mut()).ok_or_else(|| Error::Invalid("not a drum track".into()))?;
+                    let p = &mut m.mix.parts[i];
+                    if let Some(v) = fix(level) { p.level = v; }
+                    if let Some(v) = fix(low) { p.low = v; }
+                    if let Some(v) = fix(mid) { p.mid = v; }
+                    if let Some(v) = fix(high) { p.high = v; }
+                    Ok(*p)
+                })?;
+                self.drum_mix_at = Some(std::time::Instant::now());
+                format!("{} {}: level {:+.1}, low {:+.1}, mid {:+.1}, high {:+.1} dB", self.track_name(id), starfire_model::KIT_PARTS[i], p.level, p.low, p.mid, p.high)
+            }
+            Command::SetDrumReverb { track, kind, amount, decay_s, predelay_ms, tone } => {
+                let kind = match kind {
+                    Some(k) => Some(starfire_model::ReverbKind::parse(k).ok_or_else(|| Error::Invalid(format!("there is no reverb kind {k} (room, plate, hall, chamber or gated)")))?),
+                    None => None,
+                };
+                let s = self.song.as_ref().ok_or(Error::NoSong)?;
+                let id = Self::find_track(s, track)?;
+                if !s.track(id).is_some_and(|t| t.is_midi()) {
+                    return Err(Error::Invalid(format!("{} is not a drum track", self.track_name(id))));
+                }
+                let fix = |v: &Option<f32>, lo: f32, hi: f32| v.filter(|x| x.is_finite()).map(|x| x.clamp(lo, hi));
+                let r = self.edit(|song| {
+                    let m = song.track_mut(id).and_then(|t| t.midi.as_mut()).ok_or_else(|| Error::Invalid("not a drum track".into()))?;
+                    let r = &mut m.mix.reverb;
+                    if let Some(k) = kind.filter(|k| *k != r.kind) {
+                        r.kind = k;
+                        (r.decay_s, r.predelay_ms) = k.defaults();
+                    }
+                    if let Some(v) = fix(amount, 0.0, 1.0) { r.amount = v; }
+                    if let Some(v) = fix(decay_s, if r.kind == starfire_model::ReverbKind::Gated { 0.05 } else { 0.2 }, 8.0) { r.decay_s = v; }
+                    if let Some(v) = fix(predelay_ms, 0.0, 100.0) { r.predelay_ms = v; }
+                    if let Some(v) = fix(tone, 0.0, 1.0) { r.tone = v; }
+                    Ok(*r)
+                })?;
+                self.drum_mix_at = Some(std::time::Instant::now());
+                format!("{} reverb: {}, amount {:.0}%, decay {:.1} s, pre-delay {:.0} ms, tone {:.0}%", self.track_name(id), r.kind.label(), r.amount * 100.0, r.decay_s, r.predelay_ms, r.tone * 100.0)
+            }
+            Command::ImportMidi { track, path, at_bar, replace } => {
+                let s = self.song.clone().ok_or(Error::NoSong)?;
+                let id = Self::find_track(&s, track)?;
+                if !s.track(id).is_some_and(|t| t.is_midi()) {
+                    return Err(Error::Invalid(format!("{} is not a drum track (add one with kind drums)", self.track_name(id))));
+                }
+                let mut p = PathBuf::from(path.trim());
+                if p.is_relative() && let Some(d) = &self.song_dir {
+                    p = d.join(&p);
+                }
+                let file = midi::read_notes(&p).map_err(Error::Invalid)?;
+                if file.is_empty() {
+                    return Err(Error::Invalid(format!("{} has no notes", p.display())));
+                }
+                let bar = at_bar.unwrap_or(1.0);
+                let t0 = s.bar_to_s(bar);
+                let beat = s.beat_s();
+                let notes: Vec<Note> = file.iter().map(|n| Note { t_s: t0 + n.beat * beat, key: n.key, vel: n.vel, len_s: 0.0, nudge_ms: 0.0 }).filter(|n| n.t_s >= 0.0 && n.t_s < s.length_s).collect();
+                let (a, b) = (notes.first().map_or(t0, |n| n.t_s), notes.last().map_or(t0, |n| n.t_s));
+                let span_end = t0 + (file.last().map_or(0.0, |n| n.beat).floor() + 1.0) * beat;
+                let count = notes.len();
+                self.edit(|song| {
+                    let m = song.track_mut(id).and_then(|t| t.midi.as_mut()).unwrap();
+                    if replace.unwrap_or(true) {
+                        m.notes.retain(|n| n.t_s < t0 || n.t_s >= span_end);
+                    }
+                    m.notes.extend(notes);
+                    m.notes.sort_by(|x, y| x.t_s.total_cmp(&y.t_s));
+                    Ok(())
+                })?;
+                let name = p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+                format!("{}: {count} notes from {name} (bars {}–{})", self.track_name(id), self.bar_of(a), self.bar_of(b))
+            }
+            Command::TranscribeDrums { from, track, ride, humanize, even, from_bar, to_bar } => {
+                let s = self.song.clone().ok_or(Error::NoSong)?;
+                let id = self.drum_track(track)?;
+                let (mut hits, report) = self.hear_drums(&s, from, ride.clone())?;
+                let p = drums::Params::new(s.bpm, s.bar1_offset_s, s.beats_per_bar);
+                if humanize.unwrap_or(true) {
+                    drums::humanize(&mut hits, &p);
+                }
+                if even.unwrap_or(true) {
+                    drums::even(&mut hits, &p);
+                }
+                let a = from_bar.map_or(f64::NEG_INFINITY, |b| s.bar_to_s(b));
+                let b = to_bar.map_or(f64::INFINITY, |b| s.bar_to_s(b));
+                let notes: Vec<Note> = hits.iter().filter(|h| h.t >= a && h.t < b && h.t < s.length_s).map(|h| Note { t_s: h.t, key: h.key, vel: h.vel, len_s: 0.0, nudge_ms: 0.0 }).collect();
+                if notes.is_empty() {
+                    return Err(Error::Invalid(format!("no drum hits found in {from} there")));
+                }
+                let mut said = format!("{}: {} notes from {from}", self.track_name(id), notes.len());
+                let names = [(drums::KICK, "kick"), (drums::SNARE, "snare"), (drums::FLOOR_TOM, "floor tom"), (drums::HAT_CLOSED, "closed hat"), (drums::HAT_OPEN, "open hat"), (drums::HAT_PEDAL, "pedal hat"), (drums::RIDE, "ride"), (drums::CRASH_L, "crash L"), (drums::CRASH_R, "crash R")];
+                let counts: Vec<String> = names.iter().map(|&(k, n)| (notes.iter().filter(|x| x.key == k).count(), n)).filter(|c| c.0 > 0).map(|(c, n)| format!("{c} {n}")).collect();
+                said += &format!(" ({}). ", counts.join(", "));
+                said += &format!("Kicks sit {:+.1} ms and snares {:+.1} ms from the grid; {} kicks and {} snares are more than 30 ms off it (fills, flams, or a grid that does not fit). ", report.kick_offset_ms, report.snare_offset_ms, report.kick_off_grid, report.snare_off_grid);
+                said += &match report.ride.is_empty() {
+                    true => "Ride: nowhere (hats throughout). ".to_string(),
+                    false => format!("Ride in bars {}{}. ", report.ride.iter().map(|r| format!("{}–{}", r.0, r.1)).collect::<Vec<_>>().join(", "), if ride.is_some() { "" } else { " (decided from how the cymbals ring)" }),
+                };
+                said += "How the cymbals ring per four bars (level dB / fall after 190 ms dB): ";
+                said += &report.blocks.iter().filter(|b| b.level > -70.0).map(|b| format!("{}–{} {:.0}/{:.0}{}", b.first_bar, b.last_bar, b.level, b.ring, if b.ride { " ride" } else { "" })).collect::<Vec<_>>().join("; ");
+                self.edit(|song| {
+                    let m = song.track_mut(id).and_then(|t| t.midi.as_mut()).unwrap();
+                    m.notes.retain(|n| n.t_s < a || n.t_s >= b);
+                    m.notes.extend(notes);
+                    m.notes.sort_by(|x, y| x.t_s.total_cmp(&y.t_s));
+                    Ok(())
+                })?;
+                said
+            }
+            Command::DrumChart { track, from_bar, to_bar, recording } => {
+                let s = self.song.clone().ok_or(Error::NoSong)?;
+                let id = self.drum_track(track)?;
+                let first = from_bar.floor() as i64;
+                let last = to_bar.map_or(first + 7, |b| (b.ceil() as i64 - 1).max(first)).min(first + 31);
+                let written: Vec<(f64, u8)> = s.track(id).map(|t| t.notes()).unwrap_or_default().iter().map(|n| (n.t_s, n.key)).collect();
+                let heard: Option<Vec<(f64, u8)>> = match recording {
+                    Some(r) => Some(self.hear_drums(&s, r, None)?.0.iter().map(|h| (h.t, h.key)).collect()),
+                    None => None,
+                };
+                let mut out = String::from("C crash, r ride, x closed hat, o open hat, + pedal hat, S snare, T tom, K kick; lower case: off the sixteenth. Columns are sixteenths: 1 e & a 2 e & a …\n");
+                for bar in first..=last {
+                    out += &format!("bar {bar}\n{}", chart_bar(&s, &written, bar, if heard.is_some() { "written " } else { "" }));
+                    if let Some(h) = &heard {
+                        out += &chart_bar(&s, h, bar, "heard   ");
+                    }
+                }
+                out
+            }
+            Command::MatchKit { track, recording, from_bar, to_bar } => {
+                let s = self.song.clone().ok_or(Error::NoSong)?;
+                let id = self.drum_track(track)?;
+                let src = Self::find_track(&s, recording)?;
+                let audio = self.audio.get(&src).cloned().ok_or_else(|| Error::Invalid(format!("{} has no audio to measure against", self.track_name(src))))?;
+                let (tr, rec_tr) = (s.track(id).unwrap(), s.track(src).unwrap());
+                let m = tr.midi.as_ref().unwrap();
+                let starfire_model::Instrument::DrumGizmo { kit } = &m.instrument;
+                let sr = s.sample_rate;
+                let notes = Arc::new(m.feel.place(&m.notes, s.bar1_offset_s, s.beat_s(), sr as f64));
+                if notes.is_empty() {
+                    return Err(Error::Invalid(format!("{} has no notes yet", tr.name)));
+                }
+                let length = (s.length_s * sr as f64) as u64;
+                let (mut kl, mut kr) = instrument::mix_now(id, kit, sr, length, &notes, &instrument::mix_of(&m.mix)).map_err(Error::Invalid)?;
+                let g = db_to_gain(tr.gain_db);
+                kl.iter_mut().chain(kr.iter_mut()).for_each(|x| *x *= g);
+                // The recording as its track plays it: its fader, both sides.
+                let g = db_to_gain(rec_tr.gain_db);
+                let side = |c: usize| -> Vec<f32> { audio.channels[c.min(audio.channels.len() - 1)].iter().map(|x| x * g).collect() };
+                let (rl, rr) = (side(0), side(1));
+                let times: Vec<(f64, u8)> = notes.iter().map(|(f, k, _)| (*f as f64 / sr as f64, *k)).collect();
+                let first = times.iter().map(|x| x.0).fold(f64::INFINITY, f64::min);
+                let last = times.iter().map(|x| x.0).fold(0.0, f64::max);
+                let span = (from_bar.map_or(first - 0.1, |b| s.bar_to_s(b)).max(0.0), to_bar.map_or(last + 2.0, |b| s.bar_to_s(b)).min(s.length_s));
+                let sections: Vec<(String, f64, f64)> = s.sections.iter().map(|x| (x.name.clone(), s.bar_to_s(x.start_bar), s.bar_to_s(x.end_bar))).collect();
+                let r = an::kitmatch::compare(an::kitmatch::Stereo { l: &rl, r: &rr }, an::kitmatch::Stereo { l: &kl, r: &kr }, sr, &times, &sections, span);
+                format!(
+                    "{} (fader {:+.1} dB) against {} (fader {:+.1} dB), bars {} to {}. Every figure is the kit minus the recording unless it says otherwise: + means the kit has more.\n{}",
+                    tr.name,
+                    tr.gain_db,
+                    rec_tr.name,
+                    rec_tr.gain_db,
+                    fmt_bar(s.s_to_bar(span.0)),
+                    fmt_bar(s.s_to_bar(span.1)),
+                    r.text()
+                )
+            }
+            Command::ClearNotes { track, from_bar, to_bar } => {
+                let s = self.song.clone().ok_or(Error::NoSong)?;
+                let id = Self::find_track(&s, track)?;
+                if !s.track(id).is_some_and(|t| t.is_midi()) {
+                    return Err(Error::Invalid(format!("{} is not a drum track", self.track_name(id))));
+                }
+                let a = from_bar.map_or(f64::NEG_INFINITY, |b| s.bar_to_s(b));
+                let b = to_bar.map_or(f64::INFINITY, |b| s.bar_to_s(b));
+                let mut gone = 0;
+                self.edit(|song| {
+                    let m = song.track_mut(id).and_then(|t| t.midi.as_mut()).unwrap();
+                    let before = m.notes.len();
+                    m.notes.retain(|n| n.t_s < a || n.t_s >= b);
+                    gone = before - m.notes.len();
+                    Ok(())
+                })?;
+                format!("{}: {gone} notes cleared", self.track_name(id))
+            }
+            Command::SetTab { track, key, tuning, capo, summary, chords, parts, from_bar, to_bar } => {
+                let s = self.song.clone().ok_or(Error::NoSong)?;
+                let id = Self::find_track(&s, track)?;
+                let tr = s.track(id).unwrap();
+                if tr.role != Role::Guitar || tr.is_midi() {
+                    return Err(Error::Invalid(format!("{} is not a guitar track: tab is for guitar tracks", tr.name)));
+                }
+                let mut tab = tr.tab.clone().unwrap_or_default();
+                if let Some(t) = tuning {
+                    let notes: Option<Vec<u8>> = t.iter().map(|n| starfire_model::tab::parse_pitch(n)).collect();
+                    tab.tuning = notes.filter(|n| (4..=8).contains(&n.len()) && n.windows(2).all(|w| w[0] < w[1])).ok_or_else(|| Error::Invalid("tuning is 4 to 8 open strings, lowest first, as note names: [\"E2\",\"A2\",\"D3\",\"G3\",\"B3\",\"E4\"]".into()))?;
+                }
+                if let Some(c) = capo {
+                    tab.capo = (*c).min(12);
+                }
+                if let Some(k) = key {
+                    tab.key = k.trim().to_string();
+                }
+                if let Some(t) = summary {
+                    tab.summary = t.trim().to_string();
+                }
+                let end = s.bar_count() as f64 + 1.0;
+                let in_song = |bar: f64| bar >= 1.0 - 1e-6 && bar < end;
+                let (a, b) = (from_bar.unwrap_or(f64::NEG_INFINITY), to_bar.unwrap_or(f64::INFINITY));
+                let ranged = from_bar.is_some() || to_bar.is_some();
+                let in_range = |bar: f64| bar >= a - 1e-6 && bar < b - 1e-6;
+                if let Some(cs) = chords {
+                    if let Some(bad) = cs.iter().find(|c| !in_song(c.bar) || c.name.trim().is_empty() || (ranged && !in_range(c.bar))) {
+                        return Err(Error::Invalid(format!("chord \"{}\" at bar {} is outside {}", bad.name, fmt_bar(bad.bar), if ranged { "from_bar..to_bar" } else { "the song" })));
+                    }
+                    tab.chords.retain(|c| ranged && !in_range(c.bar));
+                    tab.chords.extend(cs.iter().map(|c| starfire_model::TabChord { bar: c.bar, name: c.name.trim().to_string() }));
+                }
+                if let Some(ps) = parts {
+                    let strings = tab.tuning.len() as u8;
+                    for p in ps {
+                        if p.name.trim().is_empty() {
+                            return Err(Error::Invalid("every part needs a name (\"Rhythm\", \"Lead\")".into()));
+                        }
+                        if let Some(bad) = p.notes.iter().find(|n| !in_song(n.bar) || n.string < 1 || n.string > strings || n.fret > 24 || (ranged && !in_range(n.bar))) {
+                            return Err(Error::Invalid(format!("{}: the note at bar {} (string {}, fret {}) does not fit: strings are 1 (highest) to {strings}, frets 0 to 24, bars inside {}", p.name, fmt_bar(bad.bar), bad.string, bad.fret, if ranged { "from_bar..to_bar" } else { "the song" })));
+                        }
+                    }
+                    if !ranged {
+                        tab.parts.clear();
+                    }
+                    for p in ps {
+                        let name = p.name.trim();
+                        let at = match tab.parts.iter().position(|x| x.name.eq_ignore_ascii_case(name)) {
+                            Some(i) => i,
+                            None => {
+                                tab.parts.push(starfire_model::TabPart { name: name.to_string(), notes: vec![] });
+                                tab.parts.len() - 1
+                            }
+                        };
+                        tab.parts[at].notes.retain(|n| !in_range(n.bar));
+                        tab.parts[at].notes.extend(p.notes.iter().cloned());
+                    }
+                }
+                tab.tidy();
+                let label = format!("{}: tab written ({}{} chords, {} notes{})", tr.name, if tab.key.is_empty() { String::new() } else { format!("{}, ", tab.key) }, tab.chords.len(), tab.note_count(), if tab.parts.is_empty() { String::new() } else { format!(" in {}", tab.parts.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ")) });
+                self.edit(|song| {
+                    song.track_mut(id).unwrap().tab = Some(tab);
+                    Ok(())
+                })?;
+                label
+            }
+            Command::ClearTab { track } => {
+                let s = self.song.clone().ok_or(Error::NoSong)?;
+                let id = Self::find_track(&s, track)?;
+                if s.track(id).is_some_and(|t| t.tab.is_none()) {
+                    return Err(Error::Invalid(format!("{} has no tab", self.track_name(id))));
+                }
+                self.edit(|song| {
+                    song.track_mut(id).unwrap().tab = None;
+                    Ok(())
+                })?;
+                format!("{}: tab removed", self.track_name(id))
+            }
+            Command::EditNotes { track, remove, add, .. } => {
+                let id = self.drum_track(track)?;
+                let s = self.song.clone().ok_or(Error::NoSong)?;
+                for n in add {
+                    let t = s.bar_to_s(n.bar);
+                    if !(t >= 0.0 && t < s.length_s) || n.key > 127 {
+                        return Err(Error::Invalid(format!("bar {} is outside the song", fmt_bar(n.bar))));
+                    }
+                }
+                // A note the kit has no drum on would be written and never heard.
+                if let Some(kit) = self.kit_of(id)
+                    && !kit.map.is_empty()
+                    && let Some(n) = add.iter().find(|n| !kit.map.iter().any(|(k, _)| *k == n.key) && !kit.spares.iter().any(|(_, s)| s.contains(&n.key)))
+                {
+                    let mut has: Vec<String> = kit.map.iter().map(|(k, name)| format!("{k} {name}")).collect();
+                    has.sort_by_key(|s| s.split(' ').next().and_then(|k| k.parse::<u8>().ok()).unwrap_or(0));
+                    return Err(Error::Invalid(format!("this kit has no drum on note {}: it would be silent. Its notes: {}", n.key, has.join(", "))));
+                }
+                let (mut gone, mut put) = (0, 0);
+                self.edit(|song| {
+                    let m = song.track_mut(id).and_then(|t| t.midi.as_mut()).unwrap();
+                    for r in remove {
+                        let t = s.bar_to_s(r.bar);
+                        let hit = m.notes.iter().enumerate().filter(|(_, n)| n.key == r.key && (n.t_s - t).abs() < SAME_NOTE_S).min_by(|a, b| (a.1.t_s - t).abs().total_cmp(&(b.1.t_s - t).abs())).map(|(i, _)| i);
+                        if let Some(i) = hit {
+                            m.notes.remove(i);
+                            gone += 1;
+                        }
+                    }
+                    for a in add {
+                        let t = s.bar_to_s(a.bar);
+                        m.notes.retain(|n| !(n.key == a.key && (n.t_s - t).abs() < SAME_NOTE_S && (n.nudge_ms - a.nudge_ms).abs() < 0.05));
+                        m.notes.push(Note { t_s: t, key: a.key, vel: a.vel.clamp(1, 127), len_s: a.stop_s.clamp(0.0, 30.0), nudge_ms: a.nudge_ms });
+                        put += 1;
+                    }
+                    starfire_model::feel::tidy(&mut m.notes);
+                    if gone + put == 0 { Err(Error::Invalid("no such hit".into())) } else { Ok(()) }
+                })?;
+                self.drum_mix_at = Some(std::time::Instant::now());
+                let at = add.first().map(|n| n.bar).or(remove.first().map(|n| n.bar)).unwrap_or(1.0);
+                let hits = |n: usize| if n == 1 { "1 hit".to_string() } else { format!("{n} hits") };
+                let what = match (gone, put) {
+                    (0, p) => format!("{} added", hits(p)),
+                    (g, 0) => format!("{} removed", hits(g)),
+                    (g, p) if g == p => format!("{} moved", hits(p)),
+                    (g, p) => format!("{} removed, {} added", hits(g), hits(p)),
+                };
+                format!("{}: {what} (bar {})", self.track_name(id), fmt_bar((at * 100.0).round() / 100.0))
+            }
+            Command::SetVelocity { track, notes, vel, by } => {
+                let id = self.drum_track(track)?;
+                let s = self.song.clone().ok_or(Error::NoSong)?;
+                if vel.is_none() && by.is_none() {
+                    return Err(Error::Invalid("give vel or by".into()));
+                }
+                let mut n_set = 0;
+                let mut last = 0;
+                self.edit(|song| {
+                    let m = song.track_mut(id).and_then(|t| t.midi.as_mut()).unwrap();
+                    for r in notes {
+                        let t = s.bar_to_s(r.bar);
+                        if let Some(n) = m.notes.iter_mut().filter(|n| n.key == r.key && (n.t_s - t).abs() < SAME_NOTE_S).min_by(|a, b| (a.t_s - t).abs().total_cmp(&(b.t_s - t).abs())) {
+                            let v = vel.map_or(n.vel as i32, |v| v as i32) + by.unwrap_or(0);
+                            n.vel = v.clamp(1, 127) as u8;
+                            last = n.vel;
+                            n_set += 1;
+                        }
+                    }
+                    if n_set == 0 { Err(Error::Invalid("no such hit".into())) } else { Ok(()) }
+                })?;
+                self.drum_mix_at = Some(std::time::Instant::now());
+                if n_set == 1 { format!("{}: hit strength {last}", self.track_name(id)) } else { format!("{}: strength of {n_set} hits", self.track_name(id)) }
+            }
+            Command::Straighten { track, grid, from_bar, to_bar } => {
+                let id = self.drum_track(track)?;
+                let s = self.song.clone().ok_or(Error::NoSong)?;
+                let g = starfire_model::Grid::parse(grid.as_deref().unwrap_or("auto")).ok_or_else(|| Error::Invalid("grid is auto, 1/8, 1/16 or 1/32".into()))?;
+                let a = from_bar.map_or(f64::NEG_INFINITY, |b| s.bar_to_s(b));
+                let b = to_bar.map_or(f64::INFINITY, |b| s.bar_to_s(b));
+                let mut moved = 0;
+                self.edit(|song| {
+                    let m = song.track_mut(id).and_then(|t| t.midi.as_mut()).unwrap();
+                    moved = starfire_model::feel::straighten(&mut m.notes, g, s.bar1_offset_s, s.beat_s(), a, b);
+                    starfire_model::feel::tidy(&mut m.notes);
+                    Ok(())
+                })?;
+                format!("{}: {moved} notes straightened onto the grid (they sound the same; clear nudges to make them exact)", self.track_name(id))
+            }
+            Command::ClearNudges { track, from_bar, to_bar } => {
+                let id = self.drum_track(track)?;
+                let s = self.song.clone().ok_or(Error::NoSong)?;
+                let a = from_bar.map_or(f64::NEG_INFINITY, |b| s.bar_to_s(b));
+                let b = to_bar.map_or(f64::INFINITY, |b| s.bar_to_s(b));
+                let mut n = 0;
+                self.edit(|song| {
+                    let m = song.track_mut(id).and_then(|t| t.midi.as_mut()).unwrap();
+                    n = starfire_model::feel::clear_nudges(&mut m.notes, a, b);
+                    Ok(())
+                })?;
+                format!("{}: {n} nudges cleared", self.track_name(id))
+            }
+            Command::SetFeel { track, preset, amount, swing, swing_on, wander_ms, loose_ms, dynamics, kick_ms, snare_ms, hats_ms, toms_ms, cymbals_ms, seed } => {
+                let id = self.drum_track(track)?;
+                let base = match preset {
+                    Some(p) => Some(starfire_model::Feel::preset(p).ok_or_else(|| Error::Invalid(format!("no feel called {p}: machine, tight, live, laid_back, shuffle")))?),
+                    None => None,
+                };
+                let mut out = starfire_model::Feel::default();
+                self.edit(|song| {
+                    let m = song.track_mut(id).and_then(|t| t.midi.as_mut()).unwrap();
+                    let mut f = base.map_or(m.feel, |b| starfire_model::Feel { seed: m.feel.seed, ..b });
+                    if let Some(v) = amount {
+                        f.amount = v.clamp(0.0, 1.0);
+                    }
+                    if let Some(v) = swing {
+                        f.swing = v.clamp(0.0, 1.0);
+                    }
+                    if let Some(v) = swing_on {
+                        f.swing_on = *v;
+                    }
+                    if let Some(v) = wander_ms {
+                        f.wander_ms = v.clamp(0.0, 20.0);
+                    }
+                    if let Some(v) = loose_ms {
+                        f.loose_ms = v.clamp(0.0, 20.0);
+                    }
+                    if let Some(v) = dynamics {
+                        f.dynamics = v.clamp(0.0, 1.0);
+                    }
+                    for (i, v) in [kick_ms, snare_ms, hats_ms, toms_ms, cymbals_ms].into_iter().enumerate() {
+                        if let Some(v) = v {
+                            f.lean_ms[i] = v.clamp(-30.0, 30.0);
+                        }
+                    }
+                    if let Some(v) = seed {
+                        f.seed = *v;
+                    }
+                    m.feel = f;
+                    out = f;
+                    Ok(())
+                })?;
+                self.drum_mix_at = Some(std::time::Instant::now());
+                match out.preset_name() {
+                    Some("Machine") => format!("{} feel: Machine (as written)", self.track_name(id)),
+                    Some(n) => format!("{} feel: {n}, {:.0}%", self.track_name(id), out.amount * 100.0),
+                    None => format!("{} feel: your own, {:.0}%", self.track_name(id), out.amount * 100.0),
+                }
+            }
+            Command::SavePattern { track, name, from_bar, bars } => {
+                let id = self.drum_track(track)?;
+                let s = self.song.as_ref().ok_or(Error::NoSong)?;
+                if name.trim().is_empty() || *bars == 0 {
+                    return Err(Error::Invalid("a pattern needs a name and at least one bar".into()));
+                }
+                let notes = s.track(id).map(|t| t.notes()).unwrap_or_default();
+                let p = starfire_model::Pattern::take(name, notes, s.bar_to_s(*from_bar), *bars, s.beats_per_bar, s.beat_s());
+                if p.notes.is_empty() {
+                    return Err(Error::Invalid(format!("no notes in bars {}–{}", fmt_bar(*from_bar), fmt_bar(from_bar + *bars as f64))));
+                }
+                p.save(&self.album_dir).map_err(|e| Error::Invalid(e.to_string()))?;
+                format!("Pattern {} saved: {} bars, {} hits", p.name, p.bars, p.notes.len())
+            }
+            Command::StampPattern { track, name, at_bar, times, replace } => {
+                let id = self.drum_track(track)?;
+                let s = self.song.clone().ok_or(Error::NoSong)?;
+                let p = starfire_model::Pattern::find(&self.album_dir, name).ok_or_else(|| Error::Invalid(format!("no pattern called {name}")))?;
+                let times = times.unwrap_or(1).max(1);
+                let t0 = s.bar_to_s(*at_bar);
+                let end = t0 + times as f64 * p.beats() * s.beat_s();
+                let notes: Vec<Note> = p.stamp(t0, times, s.beat_s()).into_iter().filter(|n| n.t_s >= 0.0 && n.t_s < s.length_s).collect();
+                if notes.is_empty() {
+                    return Err(Error::Invalid(format!("bar {} is outside the song", fmt_bar(*at_bar))));
+                }
+                let count = notes.len();
+                self.edit(|song| {
+                    let m = song.track_mut(id).and_then(|t| t.midi.as_mut()).unwrap();
+                    if replace.unwrap_or(true) {
+                        m.notes.retain(|n| n.t_s < t0 - 1e-6 || n.t_s >= end - 1e-6);
+                    }
+                    m.notes.extend(notes);
+                    starfire_model::feel::tidy(&mut m.notes);
+                    Ok(())
+                })?;
+                self.drum_mix_at = Some(std::time::Instant::now());
+                format!("{}: {} × {times} at bar {} ({count} hits)", self.track_name(id), p.name, fmt_bar(*at_bar))
+            }
+            Command::DeletePattern { name } => {
+                if !starfire_model::Pattern::delete(&self.album_dir, name) {
+                    return Err(Error::Invalid(format!("no pattern called {name}")));
+                }
+                format!("Pattern {} deleted", name.trim())
+            }
+            Command::ExportMidi { track, path, from_bar, to_bar } => {
+                let id = self.drum_track(track)?;
+                let s = self.song.as_ref().ok_or(Error::NoSong)?;
+                let a = from_bar.map_or(s.bar_to_s(1.0).min(0.0), |b| s.bar_to_s(b));
+                let b = to_bar.map_or(f64::INFINITY, |b| s.bar_to_s(b));
+                let t0 = from_bar.map_or(s.bar_to_s(1.0), |b| s.bar_to_s(b));
+                let notes: Vec<(f64, u8, u8)> = s.track(id).map(|t| t.notes()).unwrap_or_default().iter().filter(|n| n.t_s >= a && n.t_s < b && n.t_s >= t0 - 1e-6).map(|n| (((n.t_s - t0) / s.beat_s()).max(0.0), n.key, n.vel)).collect();
+                if notes.is_empty() {
+                    return Err(Error::Invalid("no notes to save".into()));
+                }
+                let mut p = PathBuf::from(path.trim());
+                if p.is_relative() && let Some(d) = &self.song_dir {
+                    p = d.join(&p);
+                }
+                if p.extension().is_none() {
+                    p.set_extension("mid");
+                }
+                std::fs::write(&p, midi::write(&notes, 480)).map_err(|e| Error::Invalid(format!("{}: {e}", p.display())))?;
+                format!("{} notes saved to {}", notes.len(), p.display())
+            }
             Command::Arm { track } => match track.as_deref().map(str::trim).filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("none")) {
                 None => {
                     if self.rec.is_some() {
@@ -1577,6 +3698,10 @@ impl Engine {
                         return Err(Error::Invalid("stop recording first".into()));
                     }
                     self.armed = Some(id);
+                    // What is recorded is that track's sound.
+                    if self.song.as_ref().and_then(|s| s.track(id)).is_some_and(Self::takes_a_tone) {
+                        self.follow_tone(Some(id));
+                    }
                     format!("{} armed", self.track_name(id))
                 }
             },
@@ -1588,6 +3713,26 @@ impl Engine {
                 let s = self.song.clone().ok_or(Error::NoSong)?;
                 let dir = self.song_dir.clone().ok_or(Error::NoSong)?;
                 let id = self.armed.ok_or_else(|| Error::Invalid("arm a track first (R on its column), or add one with + Track".into()))?;
+                if s.track(id).is_some_and(|t| t.is_midi()) {
+                    if self.midi_in.is_none() {
+                        return Err(Error::Invalid("no MIDI input: recording drums needs the audio running".into()));
+                    }
+                    if let Some(rx) = self.midi_in.as_mut() {
+                        while rx.pop().is_ok() {}
+                    }
+                    self.midi_take.clear();
+                    self.audition = None;
+                    if let Some((a, _)) = self.loop_bars
+                        && !self.transport.playing()
+                    {
+                        self.transport.locate((s.bar_to_s(a).max(0.0) * s.sample_rate as f64) as u64);
+                    }
+                    self.transport.set_recording(true);
+                    self.rec = Some(Recording { track: id, stopped_at: None });
+                    self.transport.set_playing(true);
+                    self.publish();
+                    return Ok(format!("Recording {}: play the pads or a MIDI keyboard; Space stops", self.track_name(id)));
+                }
                 let rc = self.recorder.as_ref().ok_or_else(|| Error::Invalid("no guitar input: recording needs the interface's input 1".into()))?;
                 let t = s.track(id).ok_or_else(|| Error::NoTrack(id.to_string()))?;
                 let group = t.takes.iter().map(|k| k.group).max().unwrap_or(0) + 1;
@@ -1685,6 +3830,15 @@ impl Engine {
     }
 
     /// "33.3" for a song time, for result messages.
+    /// What is heard in a drum recording (an audio track of the song), as notes.
+    fn hear_drums(&self, s: &Song, from: &str, ride: Option<Vec<(i64, i64)>>) -> Result<(Vec<drums::Hit>, drums::Report), Error> {
+        let src = Self::find_track(s, from)?;
+        let audio = self.audio.get(&src).ok_or_else(|| Error::Invalid(format!("{} has no audio to listen to", self.track_name(src))))?;
+        let mut p = drums::Params::new(s.bpm, s.bar1_offset_s, s.beats_per_bar);
+        p.ride = ride;
+        Ok(drums::transcribe(&audio.channels, audio.sample_rate, &p))
+    }
+
     fn bar_of(&self, t: f64) -> String {
         self.song.as_ref().map(|s| fmt_bar(s.s_to_bar(t))).unwrap_or_default()
     }
@@ -1706,11 +3860,66 @@ impl Engine {
         Ok(())
     }
 
+    /// The albums and their songs, as they are on disk now.
+    pub fn library(&self) -> project::albums::Library {
+        project::albums::Library::load(&self.album_dir)
+    }
+
+    /// The open song's folder name: what the albums list it by.
+    pub fn song_folder(&self) -> Option<String> {
+        self.song_dir.as_ref().and_then(|d| d.file_name()).and_then(|n| n.to_str()).map(str::to_string)
+    }
+
+    /// Another song cannot be opened while a take is being recorded.
+    fn may_leave_song(&self) -> Result<(), Error> {
+        if self.recording().is_some() {
+            return Err(Error::Invalid("recording: stop it before opening another song".into()));
+        }
+        Ok(())
+    }
+
+    /// Ends what belongs to the open song only (a comparison, a focus loop, a waiting Play).
+    fn leave_song(&mut self) {
+        self.play_waiting = false;
+        self.kit_untouched = false;
+        self.kit_without = None;
+        self.end_focus();
+        self.kit_before.clear();
+        self.kit_shares = None;
+    }
+
+    fn open_dir(&mut self, dir: &Path) -> Result<String, Error> {
+        self.may_leave_song()?;
+        let song = Song::load(dir)?;
+        self.leave_song();
+        let name = song.name.clone();
+        self.open_loaded(dir.to_path_buf(), song)?;
+        self.follow_album()?;
+        Ok(format!("Opened {name}"))
+    }
+
+    /// The open song's `album` (what a bounce is tagged with) follows the album it is on.
+    fn follow_album(&mut self) -> Result<(), Error> {
+        let Some(album) = self.song_folder().and_then(|f| self.library().album_of(&f).map(|a| a.name.clone())) else { return Ok(()) };
+        if self.song.as_ref().is_some_and(|s| s.album != album) {
+            self.edit(|s| {
+                s.album = album;
+                Ok(())
+            })?;
+            if let (Some(s), Some(dir), true) = (&self.song, &self.song_dir, self.autosave) {
+                s.save(dir)?;
+            }
+        }
+        Ok(())
+    }
+
     fn open_loaded(&mut self, dir: PathBuf, song: Song) -> Result<(), Error> {
         let tracks = project::load_tracks(&dir, &song)?;
         self.takes = project::load_takes(&dir, &song).into_iter().collect();
         self.armed = None;
         self.audition = None;
+        self.follow_tone(None);
+        self.reamp.reset();
         let mut song = song;
         // Songs from before clips: each track plays its whole file from the top.
         for t in &mut song.tracks {
@@ -1869,6 +4078,60 @@ impl Engine {
         tracks
     }
 
+    /// The song's MIDI tracks as the audio thread plays them, with mute, solo, level and pan
+    /// applied. `live` attaches the loaded instruments (playback); without it, a bounce makes
+    /// its own.
+    fn midi_tracks(&self, s: &Song, live: bool) -> Vec<render::RenderMidi> {
+        let sr = s.sample_rate as f64;
+        let input = self.midi_input_track(s);
+        s.tracks
+            .iter()
+            .enumerate()
+            .filter_map(|(owner, t)| {
+                let m = t.midi.as_ref()?;
+                let starfire_model::Instrument::DrumGizmo { kit } = &m.instrument;
+                let group = s.group_of(t);
+                let gain = if s.audible(t) { db_to_gain(t.gain_db + group.map_or(0.0, |g| g.gain_db)) } else { 0.0 };
+                let mut pan = render::pan_gains(t.pan, false);
+                if let Some(g) = group.filter(|g| g.pan != 0.0) {
+                    let b = render::pan_gains(g.pan, false);
+                    pan = [pan[0] * b[0], pan[1] * b[1]];
+                }
+                let notes = Arc::new(m.feel.place(&m.notes, s.bar1_offset_s, s.beat_s(), sr));
+                let player = if live { self.players.get(&t.id).cloned() } else { None };
+                Some(render::RenderMidi { owner, gain, pan, notes, kit: kit.clone(), player, input: input == Some(t.id), frozen: false, mix: instrument::mix_of(&m.mix), eq: t.eq.clone() })
+            })
+            .collect()
+    }
+
+    /// The MIDI track a keyboard plays: the armed one if it is MIDI, else the first.
+    fn midi_input_track(&self, s: &Song) -> Option<u32> {
+        self.armed.filter(|id| s.track(*id).is_some_and(|t| t.is_midi())).or_else(|| s.tracks.iter().find(|t| t.is_midi()).map(|t| t.id))
+    }
+
+    /// Starts loading instruments for new MIDI tracks (or a changed kit) and lets go of those
+    /// no longer needed.
+    fn sync_players(&mut self) {
+        let block = self.transport.block();
+        let wanted: Vec<(u32, PathBuf)> = self
+            .song
+            .as_ref()
+            .map(|s| s.tracks.iter().filter_map(|t| t.midi.as_ref().map(|m| (t.id, m.instrument.clone()))).map(|(id, starfire_model::Instrument::DrumGizmo { kit })| (id, kit)).collect())
+            .unwrap_or_default();
+        self.players.retain(|id, p| {
+            let keep = wanted.iter().any(|(w, k)| w == id && *k == p.kit) && (block == 0 || p.block == block);
+            if !keep {
+                p.retire();
+            }
+            keep
+        });
+        let sr = self.song.as_ref().map_or(48_000, |s| s.sample_rate);
+        let block = if block == 0 { 64 } else { block };
+        for (id, kit) in wanted {
+            self.players.entry(id).or_insert_with(|| instrument::Player::load(&kit, sr, block));
+        }
+    }
+
     /// [`Command::MergeTracks`]: bounces the tracks to `audio/<name>.wav` (32-bit float, no
     /// limiter, no master) and puts a track playing it where the first of them was.
     fn merge_tracks(&mut self, names: &[String], name: &str, keep: bool) -> Result<String, Error> {
@@ -1913,7 +4176,7 @@ impl Engine {
         }
         let sr = s.sample_rate as f64;
         let length = (s.length_s * sr) as u64;
-        let state = RenderState { sample_rate: s.sample_rate, length_frames: length, master_gain: 1.0, tracks: self.mix_tracks(&heard, None).into_iter().filter(|t| t.gain > 0.0).collect(), click: None, part: None, speed: 1.0, count_in: None };
+        let state = RenderState { live_tones: Vec::new(), live_drums: Vec::new(), sample_rate: s.sample_rate, length_frames: length, master_gain: 1.0, tracks: self.eq_now(&heard, self.mix_tracks(&heard, None).into_iter().filter(|t| t.gain > 0.0).collect()), click: None, part: None, speed: 1.0, count_in: None, midi: self.midi_tracks(&heard, false).into_iter().filter(|m| m.gain > 0.0).collect(), focus: None };
         if state.tracks.is_empty() {
             return Err(Error::Invalid("those tracks have no audio to merge".into()));
         }
@@ -1932,7 +4195,7 @@ impl Engine {
         // The new track takes the first one's place, so it keeps its role (and colour).
         let role = roles[0];
         let id = s.tracks.iter().map(|t| t.id).max().map_or(0, |m| m + 1);
-        let track = Track { id, name: name.to_string(), role, source: Source::Stem, file: rel.clone(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::whole(audio.seconds())]), takes: Vec::new(), group_id: join };
+        let track = Track { id, name: name.to_string(), role, source: Source::Stem, file: rel.clone(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::whole(audio.seconds())]), takes: Vec::new(), group_id: join, midi: None, tab: None, tone: None, eq: Default::default() };
         self.audio.insert(id, audio);
         let merged: Vec<String> = s.tracks.iter().filter(|t| ids.contains(&t.id)).map(|t| t.name.clone()).collect();
         self.edit(|song| {
@@ -1998,8 +4261,9 @@ impl Engine {
         if end <= start {
             return Err(Error::Invalid("nothing to bounce: the range is empty".into()));
         }
-        let tracks = self.mix_tracks(s, None);
-        let state = |tracks: Vec<RenderTrack>| RenderState { sample_rate: s.sample_rate, length_frames: length, master_gain: db_to_gain(s.master_db), tracks, click: None, part: None, speed: 1.0, count_in: None };
+        let tracks = self.eq_now(s, self.mix_tracks(s, None));
+        let midi = self.midi_tracks(s, false);
+        let state = |tracks: Vec<RenderTrack>, midi: Vec<render::RenderMidi>| RenderState { live_tones: Vec::new(), live_drums: Vec::new(), sample_rate: s.sample_rate, length_frames: length, master_gain: db_to_gain(s.master_db), tracks, click: None, part: None, speed: 1.0, count_in: None, midi, focus: None };
         let stems = o.stems && only.is_none();
         let parts = if stems {
             s.tracks
@@ -2007,13 +4271,14 @@ impl Engine {
                 .enumerate()
                 .filter_map(|(owner, t)| {
                     let mine: Vec<RenderTrack> = tracks.iter().filter(|r| r.owner == owner && r.gain > 0.0 && !r.clips.is_empty()).cloned().collect();
-                    (!mine.is_empty()).then(|| (t.name.clone(), state(mine)))
+                    let drums: Vec<render::RenderMidi> = midi.iter().filter(|m| m.owner == owner && m.gain > 0.0 && !m.notes.is_empty()).cloned().collect();
+                    (!mine.is_empty() || !drums.is_empty()).then(|| (t.name.clone(), state(mine, drums)))
                 })
                 .collect::<Vec<_>>()
         } else {
-            vec![(s.name.clone(), state(tracks))]
+            vec![(s.name.clone(), state(tracks, midi))]
         };
-        if parts.is_empty() || parts.iter().all(|(_, p)| p.tracks.iter().all(|t| t.gain == 0.0)) {
+        if parts.is_empty() || parts.iter().all(|(_, p)| p.tracks.iter().all(|t| t.gain == 0.0) && p.midi.iter().all(|m| m.gain == 0.0 || m.notes.is_empty())) {
             return Err(Error::Invalid("nothing to bounce: every track is muted".into()));
         }
         let title = match only.and_then(|id| s.track(id)) {
@@ -2023,8 +4288,16 @@ impl Engine {
         Ok(bounce::Job { title, album: s.album.clone(), sample_rate: s.sample_rate, start, end, range, stems, parts })
     }
 
+    /// `tracks` with each one's audio through its track's EQ, made now (for a bounce).
+    fn eq_now(&self, s: &Song, mut tracks: Vec<RenderTrack>) -> Vec<RenderTrack> {
+        self.eq.lock().unwrap().apply(s, &mut tracks, true, false);
+        tracks
+    }
+
     /// Builds the audio thread's view of the song.
     fn publish(&mut self) {
+        self.reamp.touch(false);
+        self.sync_players();
         if let Some(bpm) = self.song.as_ref().map(|s| s.bpm) {
             self.tone.set_bpm(bpm);
         }
@@ -2047,12 +4320,108 @@ impl Engine {
         } else {
             tracks = self.mix_tracks(s, self.rec.map(|r| r.track));
         }
+        let live_tones = match (&self.song_dir, self.audition) {
+            (Some(dir), None) => live_tone_tracks(&mut self.live_tones, &self.reamp, &self.album_dir, dir, &self.tone.rig, self.tone_track, s, &tracks),
+            _ => Vec::new(),
+        };
+        let mut live_drums = Vec::new();
         let sr = s.sample_rate as f64;
         let grid = render::ClickParams { bar1_frame: s.bar1_offset_s * sr, beat_frames: s.beat_s() * sr, beats_per_bar: s.beats_per_bar, gain: db_to_gain(s.click.gain_db) };
         let p = &s.practice;
         let on = self.practicing;
         let part_gain = if self.comparing || p.part_db >= 0.0 { 1.0 } else if p.part_db <= starfire_model::PART_OFF_DB { 0.0 } else { db_to_gain(p.part_db) };
+        let mut midi = if self.audition.is_some() { Vec::new() } else { self.midi_tracks(s, true) };
+        // Drum parts rendered ahead play as audio; the rest (and every part until its render is
+        // ready) play live.
+        let length = (s.length_s * sr) as u64;
+        let ids: Vec<u32> = s.tracks.iter().map(|t| t.id).collect();
+        let mut keep = Vec::new();
+        for m in &mut midi {
+            let id = ids[m.owner];
+            keep.push(id);
+            if m.notes.is_empty() {
+                self.frozen.remove(&id);
+                continue;
+            }
+            let less = self.kit_without.as_ref().and_then(|(_, v)| v.iter().find(|(i, _)| *i == id)).map(|(_, k)| *k);
+            if self.kit_untouched || less.is_some() {
+                // A/B: the live kit plays it with no changes (or without one), so switching is
+                // instant.
+                m.mix = instrument::mix_of(&less.unwrap_or_default());
+                if let Some(p) = self.players.get(&id) {
+                    p.set_mix(m.mix);
+                }
+                continue;
+            }
+            if let Some(p) = self.players.get(&id) {
+                p.set_mix(m.mix);
+            }
+            let key = instrument::freeze_key(&m.kit, s.sample_rate, length, &m.notes, &m.mix);
+            let raw_key = instrument::raw_key(&m.kit, s.sample_rate, length, &m.notes);
+            // A knob that is moving is not rendered yet: the part is rendered once it rests.
+            let moving = self.drum_mix_at.is_some();
+            if self.frozen.get(&id).is_none_or(|f| f.key != key || (f.idle && !moving)) {
+                // The same hits with the mix before stay to hand while this mix is made.
+                let kept = self.frozen.remove(&id).and_then(|mut f| if f.raw_key == raw_key { f.audio.take().or_else(|| f.stale.take()) } else { None });
+                let mut f = if moving { instrument::Frozen::idle(key, raw_key) } else { instrument::Frozen::start(id, key, m.kit.clone(), s.sample_rate, length, m.notes.clone(), m.mix, self.frozen_done.0.clone()) };
+                f.stale = kept;
+                self.frozen.insert(id, f);
+            }
+            let Some(f) = self.frozen.get(&id) else { continue };
+            let track = |a: Arc<Audio>| RenderTrack { pan: m.pan, gain: m.gain, clips: vec![render::RenderClip::whole(a.frames() as u64)], owner: m.owner, audio: a };
+            if let Some(a) = f.audio.clone() {
+                m.frozen = true;
+                tracks.push(track(a));
+                // The raw mics in memory, so the next change to the mix is heard at once.
+                instrument::warm_raw(id, &m.kit, s.sample_rate, length, &m.notes);
+            } else if let Some(raw) = instrument::raw_ready(id, raw_key) {
+                // Until the render is in, the audio thread mixes the raw mics itself: every
+                // setting is heard as it changes.
+                let run = match self.live_drums.get(&id) {
+                    Some(r) if r.plays(&raw) => r.clone(),
+                    _ => {
+                        let r = live::LiveDrums::new(raw, s.sample_rate);
+                        if let Some(old) = self.live_drums.insert(id, r.clone()) {
+                            live::retire(old);
+                        }
+                        r
+                    }
+                };
+                run.control.set_all(m.mix);
+                let mut covers = 0u64;
+                if let Some(a) = f.stale.clone().filter(|_| tracks.len() < 64) {
+                    covers = 1 << tracks.len();
+                    tracks.push(track(a));
+                }
+                live_drums.push(live::RenderDrums { owner: m.owner, gain: m.gain, pan: m.pan, covers, run });
+                m.frozen = true;
+            } else {
+                // No raw mics in memory yet: the live kit plays the part meanwhile.
+                instrument::warm_raw(id, &m.kit, s.sample_rate, length, &m.notes);
+            }
+        }
+        if self.audition.is_none() {
+            self.frozen.retain(|id, _| keep.contains(id));
+            let gone: Vec<u32> = self.live_drums.keys().filter(|id| !keep.contains(id)).copied().collect();
+            for id in gone {
+                if let Some(old) = self.live_drums.remove(&id) {
+                    live::retire(old);
+                }
+            }
+        }
+        self.eq.lock().unwrap().apply(s, &mut tracks, false, self.audition.is_none());
+        let focus = self.focus.as_ref().map(|f| {
+            if let Some((a, b)) = self.focus_mixes(f) {
+                f.play.set(&a, &b);
+            }
+            f.play.set_level(db_to_gain(s.track(f.track).map_or(0.0, |t| t.gain_db)) * f.lift);
+            f.play.clone()
+        });
         self.render.store(Arc::new(RenderState {
+            focus,
+            live_tones,
+            live_drums,
+            midi,
             sample_rate: s.sample_rate,
             length_frames: (s.length_s * sr) as u64,
             master_gain: db_to_gain(s.master_db),
@@ -2060,7 +4429,15 @@ impl Engine {
             click: s.click.enabled.then_some(grid),
             part: part.filter(|_| on).map(|i| (i, part_gain)),
             speed: if on { p.speed } else { 1.0 },
-            count_in: ((on || self.record_mode) && self.audition.is_none() && p.count_in_bars > 0).then(|| render::CountIn { frames: p.count_in_bars as f64 * s.bar_s() * sr, each_pass: p.count_in_each_pass, grid }),
+            count_in: ((on || self.record_mode) && self.audition.is_none() && (p.count_in_bars > 0 || p.loop_gap_beats > 0.0)).then(|| {
+                let frames = p.count_in_bars as f64 * s.bar_s() * sr;
+                let gap = p.loop_gap_beats * s.bar_s() / s.beats_per_bar as f64 * sr;
+                let each = p.count_in_each_pass && frames > 0.0;
+                // What is recorded ahead of a take: the gap, or the last half bar of a count-in
+                // that comes before every pass.
+                let lead = if gap > 0.0 { gap } else if each { 0.5 * s.bar_s() * sr } else { 0.0 };
+                render::CountIn { frames, wrap: if each { frames } else { gap }, lead, grid }
+            }),
         }));
     }
 
@@ -2127,12 +4504,14 @@ impl Engine {
                 (0..bars.div_ceil(4)).map(|k| format!("bars {}–{}: {}", k * 4 + 1, (k * 4 + 4).min(bars), a.describe(k * 4..(k * 4 + 4).min(bars)))).collect()
             })
             .unwrap_or_default();
+        let kit_profiles = if s.tracks.iter().any(|t| t.midi.is_some()) { starfire_model::KitProfile::list(&self.album_dir).into_iter().map(|p| p.name).collect() } else { Vec::new() };
         Some(Summary {
+            kit_profiles,
             song: s.name.clone(),
             bpm: s.bpm,
             bar1_offset_s: s.bar1_offset_s,
             bars: s.bar_count(),
-            tracks: s.tracks.iter().map(|t| format!("{} ({:?}, {:+.1} dB{}{}{})", t.name, t.role, t.gain_db, if t.mute { ", muted" } else { "" }, if t.solo { ", solo" } else { "" }, s.group_of(t).map(|g| format!(", in group {}", g.name)).unwrap_or_default())).collect(),
+            tracks: s.tracks.iter().map(|t| format!("{} ({:?}, {:+.1} dB{}{}{})", t.name, t.role, t.gain_db, if t.mute { ", muted" } else { "" }, if t.solo { ", solo" } else { "" }, s.group_of(t).map(|g| format!(", in group {}", g.name)).unwrap_or_default()) + &t.midi.as_ref().map(|m| format!(", MIDI drums playing {}{}, {} notes{}", m.instrument.label(), m.profile.as_ref().map(|p| format!(" (kit profile {p})")).unwrap_or_default(), m.notes.len(), drum_mix_text(&m.mix))).unwrap_or_default() + &if t.eq.bands.is_empty() { String::new() } else { format!(", EQ {}", t.eq.describe()) }).collect(),
             sections: s.sections.clone(),
             sync: s.sync.clone(),
             clips: s.tracks.iter().filter_map(|t| describe_clips(s, t, self.file_len(t.id)).map(|d| format!("{}: {d}", t.name))).collect(),
@@ -2144,6 +4523,7 @@ impl Engine {
                 active: self.practicing,
                 count_in_bars: s.practice.count_in_bars,
                 count_in_each_pass: s.practice.count_in_each_pass,
+                loop_gap_beats: s.practice.loop_gap_beats,
                 part: s.practice.part.and_then(|id| s.track(id)).map(|t| t.name.clone()),
                 part_db: s.practice.part_db,
                 speed_percent: (s.practice.speed * 100.0).round(),
@@ -2159,6 +4539,38 @@ pub fn section_min_len(snap: Snap, beats_per_bar: u32) -> f64 {
     if snap == Snap::Bar { 1.0 } else { 1.0 / beats_per_bar.max(1) as f64 }
 }
 
+/// One bar of drum notes as rows of sixteenths (see `Command::DrumChart`).
+fn chart_bar(s: &Song, notes: &[(f64, u8)], bar: i64, label: &str) -> String {
+    let per = s.beats_per_bar as usize * 4;
+    let six = s.beat_s() / 4.0;
+    let t0 = s.bar_to_s(bar as f64);
+    let rows: [(&str, &[u8], char); 8] = [("crash", &[49, 52, 55, 57], 'C'), ("ride ", &[51, 53, 59], 'r'), ("hat  ", &[42], 'x'), ("hat  ", &[46], 'o'), ("hat  ", &[44], '+'), ("snare", &[37, 38, 40], 'S'), ("tom  ", &[41, 43, 45, 47, 48, 50], 'T'), ("kick ", &[35, 36], 'K')];
+    let mut lines: Vec<(&str, Vec<char>)> = Vec::new();
+    for (name, keys, ch) in rows {
+        let mut line = vec!['-'; per];
+        let mut any = false;
+        for &(t, k) in notes {
+            let x = (t - t0) / six;
+            let slot = x.round();
+            if keys.contains(&k) && slot >= 0.0 && (slot as usize) < per {
+                // Between two sixteenths (a flam, a thirty-second): lower case.
+                line[slot as usize] = if (x - slot).abs() < 0.2 { ch } else { ch.to_ascii_lowercase() };
+                any = true;
+            }
+        }
+        if any {
+            match lines.iter_mut().find(|l| l.0 == name) {
+                Some(l) => l.1.iter_mut().zip(&line).for_each(|(a, b)| if *b != '-' { *a = *b }),
+                None => lines.push((name, line)),
+            }
+        }
+    }
+    if lines.is_empty() {
+        return format!("  {label}(nothing)\n");
+    }
+    lines.iter().map(|(n, l)| format!("  {label}{n} {}\n", l.chunks(4).map(|c| c.iter().collect::<String>()).collect::<Vec<_>>().join(" "))).collect()
+}
+
 /// "33", "33.5", "33.25": bars without float noise.
 pub fn fmt_bar(b: f64) -> String {
     let r = (b * 1000.0).round() / 1000.0;
@@ -2166,11 +4578,123 @@ pub fn fmt_bar(b: f64) -> String {
 }
 
 /// Clip edges shorter than this get a tiny fade so a cut never clicks (2 ms at 48 kHz).
+/// The drums whose level or EQ the musician changed, for the summary ("" when none).
+fn drum_mix_text(m: &starfire_model::KitMix) -> String {
+    let parts: Vec<String> = m
+        .parts
+        .iter()
+        .zip(starfire_model::KIT_PARTS)
+        .filter(|(p, _)| **p != starfire_model::PartMix::default())
+        .map(|(p, n)| format!("{n} level {:+.1} low {:+.1} mid {:+.1} high {:+.1}", p.level, p.low, p.mid, p.high))
+        .collect();
+    let mut out = if parts.is_empty() { String::new() } else { format!(", drum mix (dB): {}", parts.join("; ")) };
+    let shapes: Vec<String> = m
+        .shape
+        .iter()
+        .zip(starfire_model::KIT_PARTS)
+        .filter(|(p, _)| **p != starfire_model::DrumShape::default())
+        .map(|(p, n)| format!("{n} attack {:+.1} sustain {:+.1} ring {:.0} Hz {:+.1} send {:+.1} gate {:.0}% compression {:.0}%", p.attack, p.sustain, p.ring_hz, p.ring_db, p.send, p.gate * 100.0, p.squeeze * 100.0))
+        .collect();
+    if !shapes.is_empty() {
+        out += &format!(", drum shape (dB): {}", shapes.join("; "));
+    }
+    let mics: Vec<String> = m.mics.iter().enumerate().filter(|(_, x)| **x != starfire_model::MicMix::default()).map(|(i, x)| format!("#{} {:+.1}{}{}{}{}", i + 1, x.level, if x.mute { " muted" } else { "" }, if x.solo { " solo" } else { "" }, if x.flip { " flipped" } else { "" }, x.model.map(|m| format!(" as {}", m.name())).unwrap_or_default())).collect();
+    if !mics.is_empty() {
+        out += &format!(", kit mics (by channel number, dB): {}", mics.join("; "));
+    }
+    if m.bus != starfire_model::KitBus::default() {
+        out += &format!(", kit bus drive {:+.1} smash {:+.1} rooms {:.1} m width {:.2}", m.bus.drive, m.bus.smash, m.bus.room_m, m.bus.width);
+    }
+    let r = &m.reverb;
+    if r.amount > 0.0 {
+        out += &format!(", drum reverb {} amount {:.2} decay {:.1} s pre-delay {:.0} ms tone {:.2}", r.kind.label(), r.amount, r.decay_s, r.predelay_ms, r.tone);
+    }
+    out
+}
+
+/// Seconds a drum's level or EQ must rest before its part renders ahead again.
+const DRUM_MIX_SETTLE_S: f32 = 1.5;
+/// How long a kit change rests before it is measured.
+const KIT_MEASURE_SETTLE_S: f32 = 0.12;
 const DECLICK_FRAMES: u64 = 96;
 
 /// The audio thread's view of a track's clips: frames, muted clips left out, and a short
 /// declick fade on every edge that is a real cut (not where a split left two clips touching,
 /// and not at the very start or end of the file).
+/// The recorded tracks that play through their tone live: those whose takes in memory were
+/// made with another tone (a knob just moved), until they are made again. Also keeps a chain
+/// ready for the track whose tone is in use, so its first change is heard at once.
+#[allow(clippy::too_many_arguments)]
+fn live_tone_tracks(live: &mut HashMap<u32, live::ToneLive>, reamp: &reamp::Reamp, album: &Path, song_dir: &Path, rig: &starfire_model::tone::Rig, in_use: Option<u32>, s: &Song, tracks: &[RenderTrack]) -> Vec<live::RenderTone> {
+    let mut out = Vec::new();
+    let mut keep = Vec::new();
+    for (owner, t) in s.tracks.iter().enumerate() {
+        let Some(tone) = &t.tone else { continue };
+        if !Engine::takes_a_tone(t) || s.sample_rate != tone::DEVICE_RATE {
+            continue;
+        }
+        // Every clip that plays must be a take with its clean guitar kept.
+        let mut ids: Vec<u32> = Vec::new();
+        let mut whole = true;
+        for c in t.clips().iter().filter(|c| !c.mute) {
+            match c.take.and_then(|k| t.take(k)).filter(|k| k.di.is_some()) {
+                Some(k) if !ids.contains(&k.id) => ids.push(k.id),
+                Some(_) => {}
+                None => whole = false,
+            }
+        }
+        if !whole || ids.is_empty() {
+            continue;
+        }
+        ids.sort_unstable();
+        let level = |k: &starfire_model::Take| k.level_db.unwrap_or(rig.monitor_db);
+        let takes: Vec<&starfire_model::Take> = ids.iter().filter_map(|id| t.take(*id)).collect();
+        let stale = takes.iter().any(|k| reamp.key_of((t.id, k.id), k).as_deref() != Some(tone::reamp_key(tone, s.bpm, level(k)).as_str()));
+        if !stale && in_use != Some(t.id) {
+            continue;
+        }
+        keep.push(t.id);
+        let files: Vec<(u32, PathBuf)> = takes.iter().filter_map(|k| Some((k.id, song_dir.join(k.di.as_ref()?)))).collect();
+        // A chain that could not be made is tried again when the tone changes.
+        if !live.get(&t.id).is_some_and(|l| l.has(&files) && !(l.failed && l.made_for != *tone)) {
+            live.insert(t.id, live::ToneLive::start(album, rig, tone, s.bpm, files));
+        }
+        let Some(l) = live.get_mut(&t.id) else { continue };
+        l.poll();
+        l.set(tone, s.bpm);
+        if !stale || !l.ready() {
+            continue;
+        }
+        let mut covers = 0u64;
+        let mut gain = None;
+        for (i, r) in tracks.iter().enumerate().filter(|(_, r)| r.owner == owner) {
+            if i >= 64 {
+                whole = false;
+            } else {
+                covers |= 1 << i;
+                gain = Some(r.gain);
+            }
+        }
+        let (true, Some(gain)) = (whole, gain) else { continue };
+        let mut pan = render::pan_gains(t.pan, false);
+        if let Some(g) = s.group_of(t).filter(|g| g.pan != 0.0) {
+            let b = render::pan_gains(g.pan, false);
+            pan = [pan[0] * b[0], pan[1] * b[1]];
+        }
+        let mut clips = Vec::new();
+        for k in &takes {
+            let Some(di) = l.di.get(&k.id) else { continue };
+            let mine: Vec<Clip> = t.clips().iter().filter(|c| c.take == Some(k.id)).cloned().collect();
+            for clip in render_clips(&mine, di.frames() as u64, s.sample_rate as f64) {
+                clips.push(live::LiveClip { clip, di: di.clone(), level: db_to_gain(level(k)) });
+            }
+        }
+        out.push(live::RenderTone { owner, gain, pan, covers, clips, run: l.run.clone() });
+    }
+    live.retain(|id, _| keep.contains(id));
+    out
+}
+
 fn render_clips(clips: &[Clip], file_frames: u64, sr: f64) -> Vec<render::RenderClip> {
     let fr = |s: f64| (s * sr).round().max(0.0) as u64;
     let touches = |a: &Clip, b: &Clip| !a.mute && !b.mute && a.take == b.take && (a.end_s() - b.start_s).abs() < 1e-6 && (a.src_s + a.len_s - b.src_s).abs() < 1e-6 && (a.gain_db - b.gain_db).abs() < 1e-3;
@@ -2201,6 +4725,10 @@ fn render_clips(clips: &[Clip], file_frames: u64, sr: f64) -> Vec<render::Render
 
 /// A short description of a track's clips for the assistant; `None` when it plays the whole file.
 fn describe_clips(s: &Song, t: &starfire_model::Track, file_len: f64) -> Option<String> {
+    // A drum track plays notes, not clips: it has none and is not silent.
+    if t.midi.is_some() {
+        return None;
+    }
     let c = t.clips();
     if c.len() == 1 && (c[0].start_s == 0.0 && c[0].src_s == 0.0 && (c[0].len_s - file_len).abs() < 1e-6 && c[0].fade_in_s == 0.0 && c[0].fade_out_s == 0.0 && !c[0].mute && c[0].gain_db == 0.0) {
         return None;
@@ -2277,6 +4805,43 @@ mod tests {
     }
 
     #[test]
+    fn songs_are_opened_by_name_and_in_album_order() {
+        let root = std::env::temp_dir().join(format!("starfire-albums-engine-{}", std::process::id())).join("Band");
+        let _ = std::fs::remove_dir_all(&root);
+        for name in ["One", "Two", "Three"] {
+            let mut s = empty_song();
+            s.name = name.into();
+            s.album = "Old".into();
+            std::fs::create_dir_all(root.join(name)).unwrap();
+            s.save(&root.join(name)).unwrap();
+        }
+        let mut e = Engine::new(root.clone());
+        let run = |e: &mut Engine, c: Command| e.execute(c, Who::You);
+        // Songs found on disk are on the first album, named after the folder, by name.
+        assert_eq!(e.library().albums[0].songs, ["One", "Three", "Two"]);
+        assert_eq!(run(&mut e, Command::OpenSong { path: "three".into() }).unwrap(), "Opened Three");
+        assert_eq!(e.song().unwrap().album, "Band", "the song is tagged with the album it is on");
+        assert_eq!(run(&mut e, Command::NextSong).unwrap(), "Opened Two");
+        assert!(run(&mut e, Command::NextSong).is_err(), "Two is the last song");
+        assert_eq!(e.song_folder().as_deref(), Some("Two"));
+        // Order and albums are kept in albums.json; nothing moves on disk.
+        run(&mut e, Command::MoveSong { song: "Two".into(), album: None, position: Some(1) }).unwrap();
+        assert_eq!(run(&mut e, Command::NextSong).unwrap(), "Opened One");
+        run(&mut e, Command::NewAlbum { name: "Second".into() }).unwrap();
+        run(&mut e, Command::MoveSong { song: "One".into(), album: Some("Second".into()), position: None }).unwrap();
+        assert_eq!(e.song().unwrap().album, "Second");
+        assert!(run(&mut e, Command::PreviousSong).is_err(), "One is alone on Second");
+        assert!(root.join("One").join(starfire_model::SONG_FILE).is_file());
+        let lib = Engine::new(root.clone()).library();
+        assert_eq!(lib.albums.iter().map(|a| (a.name.as_str(), a.songs.len())).collect::<Vec<_>>(), [("Band", 2), ("Second", 1)]);
+        assert_eq!(e.history().len(), 0, "arranging albums is not a song edit");
+        // A song that is already there is never imported over.
+        let err = run(&mut e, Command::ImportZip { path: "/nowhere/Two Stems (120BPM).zip".into(), album: None }).unwrap_err().to_string();
+        assert!(err.contains("already in the library"), "{err}");
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
     fn a_fader_drag_is_one_undo_step() {
         let mut e = Engine::new(std::env::temp_dir().join("starfire-no-album"));
         e.set_autosave(false);
@@ -2297,6 +4862,116 @@ mod tests {
         assert_eq!(e.song().unwrap().tracks.iter().map(|t| t.gain_db).collect::<Vec<_>>(), [0.0, 0.0]);
     }
 
+    fn drum_engine(tag: &str) -> (Engine, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("starfire-notes-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut e = Engine::new(dir.clone());
+        e.set_autosave(false);
+        let mut song = empty_song();
+        let midi = Midi { instrument: starfire_model::Instrument::DrumGizmo { kit: "/no/such/kit.xml".into() }, notes: vec![], mix: Default::default(), profile: None, feel: Default::default() };
+        song.tracks = vec![Track { id: 0, name: "Kit".into(), role: Role::Drums, source: Source::Stem, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: None, takes: vec![], group_id: None, midi: Some(midi), tab: None, tone: None, eq: Default::default() }];
+        e.song = Some(Arc::new(song));
+        e.song_dir = Some(dir.clone());
+        (e, dir)
+    }
+
+    fn hits(e: &Engine) -> Vec<(f64, u8, u8)> {
+        let s = e.song().unwrap();
+        s.tracks[0].notes().iter().map(|n| (s.s_to_bar(n.t_s), n.key, n.vel)).collect()
+    }
+
+    #[test]
+    fn a_drum_recording_becomes_notes_and_a_chart_shows_them() {
+        let mut e = Engine::new(std::env::temp_dir().join("starfire-no-album"));
+        e.set_autosave(false);
+        let song = empty_song();
+        let (beat, bar1) = (song.beat_s(), song.bar1_offset_s);
+        e.song = Some(Arc::new(song));
+        e.song_dir = Some(std::env::temp_dir());
+        e.execute(Command::AddTrack { name: "Drums".into(), kind: None }, Who::You).unwrap();
+        e.execute(Command::AddTrack { name: "Kit".into(), kind: Some("drums".into()) }, Who::You).unwrap();
+        // Four bars of a 50 Hz thump on every beat.
+        let mut x = vec![0.0f32; 48_000 * 12];
+        for b in 0..16 {
+            let at = ((bar1 + 0.5 + b as f64 * beat) * 48_000.0) as usize;
+            for i in 0..7200 {
+                let t = i as f32 / 48_000.0;
+                x[at + i] += (std::f32::consts::TAU * 50.0 * t).sin() * 0.8 * (-t * 25.0).exp();
+                x[at + i] += if i < 48 { 0.3 * if i % 2 == 0 { 1.0 } else { -1.0 } } else { 0.0 };
+            }
+        }
+        let id = e.song().unwrap().tracks[0].id;
+        e.audio.insert(id, Arc::new(Audio { sample_rate: 48_000, channels: vec![x.clone(), x] }));
+        assert!(e.execute(Command::TranscribeDrums { from: "Kit".into(), track: "Kit".into(), ride: None, humanize: None, even: None, from_bar: None, to_bar: None }, Who::You).is_err(), "a drum track has no recording");
+        let said = e.execute(Command::TranscribeDrums { from: "Drums".into(), track: "Kit".into(), ride: Some(vec![]), humanize: None, even: None, from_bar: None, to_bar: None }, Who::You).unwrap();
+        assert!(said.contains("16 kick"), "{said}");
+        let chart = e.execute(Command::DrumChart { track: "Kit".into(), from_bar: 1.0, to_bar: Some(3.0), recording: Some("Drums".into()) }, Who::You).unwrap();
+        assert!(chart.contains("bar 2") && !chart.contains("bar 3") && chart.contains("heard   kick"), "{chart}");
+        e.undo();
+        assert!(e.song().unwrap().tracks[1].notes().is_empty());
+    }
+
+    #[test]
+    fn drum_hits_are_written_moved_struck_harder_and_undone() {
+        let (mut e, dir) = drum_engine("edit");
+        let add = |bar: f64, key: u8| NoteIn { bar, key, vel: 100, nudge_ms: 0.0, stop_s: 0.0 };
+        e.execute(Command::EditNotes { track: "Kit".into(), remove: vec![], add: vec![add(1.0, 36), add(1.5, 38), add(1.0, 42)], stroke: None }, Who::You).unwrap();
+        assert_eq!(hits(&e), [(1.0, 36, 100), (1.0, 42, 100), (1.5, 38, 100)]);
+        // Writing on a hit replaces it; moving is one step.
+        e.execute(Command::EditNotes { track: "Kit".into(), remove: vec![], add: vec![NoteIn { vel: 60, ..add(1.0, 36) }], stroke: None }, Who::You).unwrap();
+        let label = e.execute(Command::EditNotes { track: "Kit".into(), remove: vec![NoteAt { bar: 1.5, key: 38 }], add: vec![add(1.75, 38)], stroke: None }, Who::You).unwrap();
+        assert_eq!(label, "Kit: 1 hit moved (bar 1.75)");
+        assert_eq!(hits(&e), [(1.0, 36, 60), (1.0, 42, 100), (1.75, 38, 100)]);
+        e.execute(Command::SetVelocity { track: "Kit".into(), notes: vec![NoteAt { bar: 1.75, key: 38 }], vel: None, by: Some(40) }, Who::You).unwrap();
+        assert_eq!(hits(&e)[2].2, 127);
+        assert!(e.execute(Command::EditNotes { track: "Kit".into(), remove: vec![NoteAt { bar: 9.0, key: 38 }], add: vec![], stroke: None }, Who::You).is_err());
+        // One drag (one stroke) is one undo step.
+        let n = e.history().len();
+        for b in [2.0, 2.25, 2.5] {
+            e.execute(Command::EditNotes { track: "Kit".into(), remove: vec![], add: vec![add(b, 42)], stroke: Some(7) }, Who::You).unwrap();
+        }
+        assert_eq!(e.history().len(), n + 1);
+        e.undo();
+        assert_eq!(hits(&e).len(), 3);
+        e.undo();
+        e.undo();
+        assert_eq!(hits(&e), [(1.0, 36, 60), (1.0, 42, 100), (1.5, 38, 100)]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn feel_changes_what_plays_and_never_the_notes_and_patterns_stamp_on_bar_lines() {
+        let (mut e, dir) = drum_engine("feel");
+        let add: Vec<NoteIn> = (0..16).map(|i| NoteIn { bar: 1.0 + i as f64 / 8.0, key: if i % 4 == 0 { 36 } else { 42 }, vel: 100, nudge_ms: 0.0, stop_s: 0.0 }).collect();
+        e.execute(Command::EditNotes { track: "Kit".into(), remove: vec![], add, stroke: None }, Who::You).unwrap();
+        let written = hits(&e);
+        let played = |e: &Engine| {
+            let s = e.song().unwrap();
+            let m = s.tracks[0].midi.as_ref().unwrap();
+            m.feel.place(&m.notes, s.bar1_offset_s, s.beat_s(), 48_000.0)
+        };
+        let plain = played(&e);
+        assert_eq!(plain[1].0, 12_000, "an eighth at 120 BPM");
+        assert_eq!(e.execute(Command::SetFeel { track: "Kit".into(), preset: Some("live".into()), amount: None, swing: None, swing_on: None, wander_ms: None, loose_ms: None, dynamics: None, kick_ms: None, snare_ms: None, hats_ms: None, toms_ms: None, cymbals_ms: None, seed: None }, Who::You).unwrap(), "Kit feel: Live, 100%");
+        assert_ne!(played(&e), plain);
+        assert_eq!(hits(&e), written);
+        // Bars 1–2 as a pattern, three times from bar 5.
+        e.execute(Command::SavePattern { track: "Kit".into(), name: "Eighths".into(), from_bar: 1.0, bars: 2 }, Who::You).unwrap();
+        e.execute(Command::StampPattern { track: "Kit".into(), name: "eighths".into(), at_bar: 5.0, times: Some(3), replace: None }, Who::You).unwrap();
+        let h = hits(&e);
+        assert_eq!(h.len(), 16 * 4);
+        let kicks: Vec<f64> = h.iter().filter(|n| n.1 == 36 && n.0 >= 5.0).map(|n| n.0).collect();
+        assert_eq!(kicks, [5.0, 5.5, 6.0, 6.5, 7.0, 7.5, 8.0, 8.5, 9.0, 9.5, 10.0, 10.5]);
+        // Stamping again over the same bars replaces them.
+        e.execute(Command::StampPattern { track: "Kit".into(), name: "Eighths".into(), at_bar: 5.0, times: None, replace: None }, Who::You).unwrap();
+        assert_eq!(hits(&e).len(), 16 * 4);
+        e.execute(Command::ExportMidi { track: "Kit".into(), path: "out".into(), from_bar: None, to_bar: None }, Who::You).unwrap();
+        assert_eq!(midi::read_notes(&dir.join("out.mid")).unwrap().len(), 16 * 4);
+        e.execute(Command::DeletePattern { name: "Eighths".into() }, Who::You).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn merging_tracks_bounces_them_into_one_and_undoes() {
         let dir = std::env::temp_dir().join(format!("starfire-merge-{}", std::process::id()));
@@ -2306,7 +4981,7 @@ mod tests {
         e.set_autosave(false);
         let mut song = empty_song();
         song.length_s = 1.0;
-        let stem = |id: u32, name: &str, pan: f32, mute: bool| Track { id, name: name.into(), role: Role::Guitar, source: Source::Stem, file: PathBuf::new(), gain_db: -6.0, pan, mute, solo: false, clips: Some(vec![Clip::whole(1.0)]), takes: vec![], group_id: None };
+        let stem = |id: u32, name: &str, pan: f32, mute: bool| Track { id, name: name.into(), role: Role::Guitar, source: Source::Stem, file: PathBuf::new(), gain_db: -6.0, pan, mute, solo: false, clips: Some(vec![Clip::whole(1.0)]), takes: vec![], group_id: None, midi: None, tab: None, tone: None, eq: Default::default() };
         song.tracks = vec![stem(0, "Drums", 0.0, false), stem(1, "Gtr L", -1.0, false), stem(2, "Gtr R", 1.0, true)];
         song.tracks[0].role = Role::Drums;
         e.song = Some(Arc::new(song));
@@ -2330,11 +5005,53 @@ mod tests {
     }
 
     #[test]
+    fn a_tracks_eq_is_heard_in_playback_and_bounces_and_undoes() {
+        let dir = std::env::temp_dir().join(format!("starfire-eq-{}", std::process::id()));
+        let mut e = Engine::new(dir.clone());
+        e.set_autosave(false);
+        let mut song = empty_song();
+        song.length_s = 1.0;
+        song.tracks = vec![Track { id: 0, name: "Bass".into(), role: Role::Bass, source: Source::Stem, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::whole(1.0)]), takes: vec![], group_id: None, midi: None, tab: None, tone: None, eq: Default::default() }];
+        e.song = Some(Arc::new(song));
+        e.song_dir = Some(dir);
+        let tone: Vec<f32> = (0..48_000).map(|i| (i as f32 * 100.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5).collect();
+        let src = Arc::new(project::Audio { sample_rate: 48_000, channels: vec![tone] });
+        e.audio.insert(0, src.clone());
+        let rms = |a: &Audio| (a.channels[0][24_000..].iter().map(|v| v * v).sum::<f32>() / 24_000.0).sqrt();
+        let set = |band: Option<usize>, kind: Option<&str>, hz: Option<f32>, on: Option<bool>| Command::SetEq { track: "bass".into(), on, bands: None, band, kind: kind.map(String::from), hz, db: None, q: None, band_on: None, remove: false, clear: false };
+        assert_eq!(e.execute(set(Some(1), Some("low_cut"), Some(1000.0), None), Who::You).unwrap(), "Bass EQ: 1 band");
+        assert!(e.execute(set(Some(3), None, Some(1000.0), None), Who::You).is_err(), "bands are added one at a time");
+        // A bounce waits for it.
+        let s = e.song().unwrap().clone();
+        let now = e.eq_now(&s, e.mix_tracks(&s, None));
+        assert!(rms(&now[0].audio) < rms(&src) * 0.1, "100 Hz under a 1 kHz low cut: {} of {}", rms(&now[0].audio), rms(&src));
+        // Playback gets it as soon as it is made.
+        let mut heard = false;
+        for _ in 0..200 {
+            e.publish();
+            if !Arc::ptr_eq(&e.render.load().tracks[0].audio, &src) {
+                heard = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            e.eq.lock().unwrap().poll();
+        }
+        assert!(heard && rms(&e.render.load().tracks[0].audio) < rms(&src) * 0.1);
+        // Off: the track's own audio again.
+        e.execute(set(None, None, None, Some(false)), Who::You).unwrap();
+        assert!(Arc::ptr_eq(&e.render.load().tracks[0].audio, &src));
+        e.undo();
+        e.undo();
+        assert!(e.song().unwrap().tracks[0].eq.is_unset(), "undo takes the EQ away");
+        assert!(Arc::ptr_eq(&e.render.load().tracks[0].audio, &src));
+    }
+
+    #[test]
     fn groups_keep_their_tracks_together_and_act_on_them() {
         let mut e = Engine::new(std::env::temp_dir().join("starfire-no-album"));
         e.set_autosave(false);
         let mut song = empty_song();
-        let tr = |id: u32, name: &str| Track { id, name: name.into(), role: Role::Guitar, source: Source::Stem, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::whole(1.0)]), takes: vec![], group_id: None };
+        let tr = |id: u32, name: &str| Track { id, name: name.into(), role: Role::Guitar, source: Source::Stem, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::whole(1.0)]), takes: vec![], group_id: None, midi: None, tab: None, tone: None, eq: Default::default() };
         song.tracks = vec![tr(0, "Gtr L"), tr(1, "Drums"), tr(2, "Gtr R"), tr(3, "Bass")];
         e.song = Some(Arc::new(song));
         e.song_dir = Some(std::env::temp_dir());
@@ -2472,6 +5189,8 @@ mod tests {
         };
         let at = |t: &str| resolve_pos(&s, &Pos::At(t.into())).unwrap();
         assert_eq!(resolve_pos(&s, &Pos::Bar(2.5)).unwrap(), 4.0);
+        // Bar 0 is where To the beginning goes: the start, not a bar before bar 1.
+        assert!(is_very_start(&Pos::Bar(0.0)) && !is_very_start(&Pos::Bar(1.0)) && !is_very_start(&Pos::At("0".into())));
         assert_eq!(at("chorus 1"), 25.0);
         assert_eq!(at("Chorus 1+2s"), 27.0);
         assert_eq!(at("Chorus 1 + 2 seconds"), 27.0);
@@ -2487,6 +5206,281 @@ mod tests {
         // JSON takes numbers or text.
         let c: Command = serde_json::from_str(r#"{"cmd":"fade","track":"Vocals","direction":"out","from":"Chorus 1+2s","to":33.5}"#).unwrap();
         assert!(matches!(c, Command::Fade { to: Pos::Bar(_), .. }));
+    }
+
+    #[test]
+    fn a_take_plays_its_clean_guitar_through_the_tracks_tone() {
+        let dir = std::env::temp_dir().join(format!("sf-reamp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("audio/gtr")).unwrap();
+        let mut e = Engine::new(dir.join("album"));
+        e.set_autosave(false);
+        // The recorded file is silence and the clean guitar a tone, so which one plays shows.
+        let n = 24_000;
+        let silent = project::Audio { sample_rate: 48_000, channels: vec![vec![0.0; n], vec![0.0; n]] };
+        let clean = project::Audio { sample_rate: 48_000, channels: vec![(0..n).map(|i| 0.2 * (i as f32 * 0.03).sin()).collect()] };
+        project::write_wav(&dir.join("audio/gtr/take-1.wav"), &silent).unwrap();
+        project::write_wav(&dir.join("audio/gtr/take-1-di.wav"), &clean).unwrap();
+        let mut tone = starfire_model::tone::Tone::default();
+        tone.amp.on = false;
+        tone.gate.on = false;
+        let take = Take { id: 1, number: 1, group: 1, file: "audio/gtr/take-1.wav".into(), di: Some("audio/gtr/take-1-di.wav".into()), start_s: 0.0, len_s: 0.5, tone: String::new(), tone_key: None, level_db: Some(0.0), peak_db: 0.0 };
+        let mut song = empty_song();
+        song.tracks = vec![Track { eq: Default::default(), id: 1, name: "Gtr".into(), role: Role::Guitar, source: Source::Recorded, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(Vec::new()), takes: vec![take], group_id: None, midi: None, tab: None, tone: Some(tone) }];
+        e.song = Some(Arc::new(song));
+        e.song_dir = Some(dir.clone());
+        e.takes.insert((1, 1), Arc::new(silent));
+        let peak = |e: &Engine| e.takes[&(1, 1)].channels[0].iter().fold(0f32, |a, v| a.max(v.abs()));
+        let wait = |e: &mut Engine, loud: bool| {
+            let t0 = std::time::Instant::now();
+            while (peak(e) > 0.05) != loud {
+                assert!(t0.elapsed().as_secs() < 20, "the take never changed");
+                e.poll();
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        e.reamp.touch(false);
+        wait(&mut e, true);
+        assert!(e.reamping_tracks().is_empty());
+        let kept = |dir: &Path| std::fs::read_dir(dir.join("audio/gtr")).unwrap().flatten().filter(|f| f.file_name().to_string_lossy().contains(".tone-")).count();
+        assert_eq!(kept(&dir), 1);
+        // A change to the tone: rendered again, and only the new sound is kept.
+        e.execute(serde_json::from_str(r#"{"cmd":"track_tone","track":"Gtr"}"#).unwrap(), Who::You).unwrap();
+        e.execute(serde_json::from_str(r#"{"cmd":"set_tone","path":"output_db","value":-40}"#).unwrap(), Who::You).unwrap();
+        wait(&mut e, false);
+        assert_eq!(kept(&dir), 1);
+        // Without a tone of its own the track plays the file as recorded (silence here).
+        e.execute(serde_json::from_str(r#"{"cmd":"set_tone","path":"output_db","value":0}"#).unwrap(), Who::You).unwrap();
+        wait(&mut e, true);
+        e.execute(serde_json::from_str(r#"{"cmd":"clear_track_tone","track":"Gtr"}"#).unwrap(), Who::You).unwrap();
+        wait(&mut e, false);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_changed_tone_is_heard_at_once_through_a_live_chain() {
+        let dir = std::env::temp_dir().join(format!("sf-live-tone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("audio/gtr")).unwrap();
+        let mut e = Engine::new(dir.join("album"));
+        e.set_autosave(false);
+        // The take in memory is silence and the clean guitar a tone: only the live chain sounds.
+        let n = 24_000;
+        let silent = project::Audio { sample_rate: 48_000, channels: vec![vec![0.0; n], vec![0.0; n]] };
+        let clean = project::Audio { sample_rate: 48_000, channels: vec![(0..n).map(|i| 0.2 * (i as f32 * 0.03).sin()).collect()] };
+        project::write_wav(&dir.join("audio/gtr/take-1.wav"), &silent).unwrap();
+        project::write_wav(&dir.join("audio/gtr/take-1-di.wav"), &clean).unwrap();
+        let mut tone = starfire_model::tone::Tone::default();
+        tone.amp.on = false;
+        tone.gate.on = false;
+        let take = Take { id: 1, number: 1, group: 1, file: "audio/gtr/take-1.wav".into(), di: Some("audio/gtr/take-1-di.wav".into()), start_s: 0.0, len_s: 0.5, tone: String::new(), tone_key: None, level_db: Some(-6.0), peak_db: 0.0 };
+        let mut song = empty_song();
+        song.click.enabled = false;
+        song.tracks = vec![Track { eq: Default::default(), id: 1, name: "Gtr".into(), role: Role::Guitar, source: Source::Recorded, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::of_take(&take)]), takes: vec![take], group_id: None, midi: None, tab: None, tone: Some(tone.clone()) }];
+        e.song = Some(Arc::new(song));
+        e.song_dir = Some(dir.clone());
+        e.takes.insert((1, 1), Arc::new(silent));
+        // The engine's poll is not run, so nothing makes the take again: what sounds is live.
+        e.publish();
+        let t0 = std::time::Instant::now();
+        while !e.live_tones.get(&1).is_some_and(|l| l.ready()) {
+            assert!(t0.elapsed().as_secs() < 20, "the live chain was never made");
+            if let Some(l) = e.live_tones.get_mut(&1) {
+                l.poll();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        e.publish();
+        let state = e.render.load_full();
+        assert_eq!(state.live_tones.len(), 1);
+        assert_eq!(state.live_tones[0].covers, 1);
+        e.transport.set_playing(true);
+        let (mut l, mut r) = (vec![0.0f32; 9600], vec![0.0f32; 9600]);
+        for i in (0..9600).step_by(256).take(37) {
+            render::render_block(&state, &e.transport, &mut l[i..i + 256], &mut r[i..i + 256]);
+        }
+        // The same as making the take again offline through that tone.
+        let [want, _] = tone::reamp(&dir.join("album"), &e.tone.rig, &tone, e.song.as_ref().unwrap().bpm, -6.0, &clean.channels[0], 48_000).unwrap();
+        assert!(want[2000..9000].iter().any(|x| x.abs() > 0.02), "the tone made a sound");
+        let master = state.master_gain;
+        for i in 2000..9000 {
+            assert!((l[i] - want[i] * master).abs() < 2e-3, "frame {i}: {} live, {} offline", l[i], want[i] * master);
+        }
+        // A setting changed now is in the very next blocks, with nothing rendered.
+        let mut quiet = tone.clone();
+        quiet.output_db = -60.0;
+        let mut song = (**e.song.as_ref().unwrap()).clone();
+        song.tracks[0].tone = Some(quiet);
+        e.song = Some(Arc::new(song));
+        e.publish();
+        let state = e.render.load_full();
+        let (mut l2, mut r2) = (vec![0.0f32; 4096], vec![0.0f32; 4096]);
+        for i in (0..4096).step_by(256) {
+            render::render_block(&state, &e.transport, &mut l2[i..i + 256], &mut r2[i..i + 256]);
+        }
+        assert!(l2[2048..].iter().all(|x| x.abs() < 0.002), "the new level is heard: {}", l2[3000]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn each_track_keeps_its_own_tone() {
+        let mut e = Engine::new(std::env::temp_dir().join("starfire-no-album"));
+        e.set_autosave(false);
+        let mut song = empty_song();
+        let tr = |id: u32, name: &str, source| Track { id, name: name.into(), role: Role::Guitar, source, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(Vec::new()), takes: vec![], group_id: None, midi: None, tab: None, tone: None, eq: Default::default() };
+        song.tracks = vec![tr(0, "Stem", Source::Stem), tr(1, "Rhythm L", Source::Recorded), tr(2, "Rhythm R", Source::Recorded)];
+        e.song = Some(Arc::new(song));
+        e.song_dir = Some(std::env::temp_dir());
+        let run = |e: &mut Engine, json: &str| e.execute(serde_json::from_str(json).unwrap(), Who::You);
+        let shared = e.tone.tone.clone();
+        assert!(run(&mut e, r#"{"cmd":"track_tone","track":"Stem"}"#).is_err());
+        // Following a track changes nothing until a setting is touched.
+        run(&mut e, r#"{"cmd":"track_tone","track":"Rhythm L"}"#).unwrap();
+        assert_eq!(e.tone_track(), Some((1, false)));
+        run(&mut e, r#"{"cmd":"set_tone","path":"spread.on","value":true}"#).unwrap();
+        run(&mut e, r#"{"cmd":"set_tone","path":"spread.width","value":0.9}"#).unwrap();
+        assert_eq!(e.tone_track(), Some((1, true)));
+        // The other track still has the shared tone, and gets its own change.
+        run(&mut e, r#"{"cmd":"track_tone","track":"Rhythm R"}"#).unwrap();
+        assert_eq!(e.tone.tone, shared);
+        run(&mut e, r#"{"cmd":"set_tone","path":"spread.width","value":0.2}"#).unwrap();
+        let width = |e: &Engine, id| e.song().unwrap().track(id).unwrap().tone.as_ref().map(|t| (t.spread.on, t.spread.width));
+        assert_eq!(width(&e, 1), Some((true, 0.9)));
+        assert_eq!(width(&e, 2), Some((shared.spread.on, 0.2)));
+        // Back on the first: its sound is in use again. Arming follows too.
+        run(&mut e, r#"{"cmd":"arm","track":"Rhythm L"}"#).unwrap();
+        assert!(e.tone.tone.spread.on && e.tone.tone.spread.width == 0.9);
+        // An undo of something else leaves the tones alone.
+        run(&mut e, r#"{"cmd":"move_track","track":"Rhythm R","before":"Rhythm L"}"#).unwrap();
+        e.undo().unwrap();
+        assert_eq!(width(&e, 1), Some((true, 0.9)));
+        // Dropping it: the shared tone again, there and in use.
+        run(&mut e, r#"{"cmd":"clear_track_tone","track":"Rhythm L"}"#).unwrap();
+        assert_eq!(e.tone_track(), Some((1, false)));
+        assert_eq!(e.tone.tone, shared);
+        run(&mut e, r#"{"cmd":"track_tone","track":null}"#).unwrap();
+        assert_eq!(e.tone_track(), None);
+    }
+
+    #[test]
+    fn a_track_moves_without_touching_groups() {
+        let mut e = Engine::new(std::env::temp_dir().join("starfire-no-album"));
+        e.set_autosave(false);
+        let mut song = empty_song();
+        let tr = |id: u32, name: &str| Track { id, name: name.into(), role: Role::Guitar, source: Source::Stem, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::whole(1.0)]), takes: vec![], group_id: None, midi: None, tab: None, tone: None, eq: Default::default() };
+        song.tracks = vec![tr(0, "Drums"), tr(1, "Gtr L"), tr(2, "Gtr R"), tr(3, "Bass"), tr(4, "Vox")];
+        e.song = Some(Arc::new(song));
+        e.song_dir = Some(std::env::temp_dir());
+        for id in 0..5 {
+            e.audio.insert(id, Arc::new(project::Audio { sample_rate: 48_000, channels: vec![vec![0.5; 48_000]] }));
+        }
+        let order = |e: &Engine| e.song().unwrap().tracks.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
+        let mv = |e: &mut Engine, json: &str| e.execute(serde_json::from_str(json).unwrap(), Who::You);
+        mv(&mut e, r#"{"cmd":"move_track","track":"Vox","before":"Drums"}"#).unwrap();
+        assert_eq!(order(&e), ["Vox", "Drums", "Gtr L", "Gtr R", "Bass"]);
+        assert!(e.song().unwrap().groups.is_empty(), "no group is made");
+        mv(&mut e, r#"{"cmd":"move_track","track":"Vox"}"#).unwrap();
+        assert_eq!(order(&e), ["Drums", "Gtr L", "Gtr R", "Bass", "Vox"]);
+        assert!(mv(&mut e, r#"{"cmd":"move_track","track":"Vox"}"#).is_err(), "already there");
+        e.execute(Command::GroupTracks { tracks: vec!["Gtr L".into(), "Gtr R".into()], group: "Guitars".into() }, Who::You).unwrap();
+        // An ungrouped track never lands inside a group: it goes in front of it.
+        mv(&mut e, r#"{"cmd":"move_track","track":"Vox","before":"Gtr R"}"#).unwrap();
+        assert_eq!(order(&e), ["Drums", "Vox", "Gtr L", "Gtr R", "Bass"]);
+        assert_eq!(e.song().unwrap().tracks[1].group_id, None);
+        // A grouped track changes place inside its group only.
+        mv(&mut e, r#"{"cmd":"move_track","track":"Gtr R","before":"Drums"}"#).unwrap();
+        assert_eq!(order(&e), ["Drums", "Vox", "Gtr R", "Gtr L", "Bass"]);
+        assert!(e.song().unwrap().tracks[2].group_id.is_some() && e.song().unwrap().tracks[3].group_id.is_some());
+        e.undo().unwrap();
+        assert_eq!(order(&e), ["Drums", "Vox", "Gtr L", "Gtr R", "Bass"]);
+    }
+
+    #[test]
+    fn several_sections_loop_as_one_run_in_song_order() {
+        let sec = |n: &str, a: f64, z: f64| Section { name: n.into(), start_bar: a, end_bar: z, note: String::new() };
+        let mut e = Engine::new(std::env::temp_dir().join("starfire-no-album"));
+        e.set_autosave(false);
+        e.song = Some(Arc::new(Song {
+            name: "T".into(),
+            album: "A".into(),
+            sample_rate: 48_000,
+            length_s: 200.0,
+            bpm: 120.0,
+            beats_per_bar: 4,
+            bar1_offset_s: 0.0,
+            sync_mode: SyncMode::FixedTempo,
+            sync: None,
+            tracks: vec![],
+            sections: vec![sec("Intro", 1.0, 5.0), sec("Verse", 5.0, 13.0), sec("Chorus", 13.0, 21.0)],
+            imported_from: None,
+            click: Default::default(),
+            notes: vec![],
+            master_db: -6.0,
+            practice: Default::default(),
+            groups: Vec::new(),
+        }));
+        let run = |e: &mut Engine, json: &str| e.execute(serde_json::from_str(json).unwrap(), Who::You);
+        // Backwards is the same loop, and the section between is inside it.
+        run(&mut e, r#"{"cmd":"loop_section","name":"chorus","to":"Intro"}"#).unwrap();
+        assert_eq!(e.loop_bars(), Some((1.0, 21.0)));
+        run(&mut e, r#"{"cmd":"loop_section","name":"Verse","to":"Chorus"}"#).unwrap();
+        assert_eq!(e.loop_bars(), Some((5.0, 21.0)));
+        run(&mut e, r#"{"cmd":"loop_section","name":"Verse"}"#).unwrap();
+        assert_eq!(e.loop_bars(), Some((5.0, 13.0)));
+        assert!(run(&mut e, r#"{"cmd":"loop_section","name":"Verse","to":"Bridge"}"#).is_err());
+        assert_eq!(e.loop_bars(), Some((5.0, 13.0)));
+    }
+
+    #[test]
+    fn a_tab_is_written_replaced_by_range_checked_and_undone() {
+        let mut e = Engine::new(std::env::temp_dir().join("starfire-no-album"));
+        e.set_autosave(false);
+        e.song = Some(Arc::new(Song {
+            name: "T".into(),
+            album: "A".into(),
+            sample_rate: 48_000,
+            length_s: 60.0,
+            bpm: 120.0,
+            beats_per_bar: 4,
+            bar1_offset_s: 0.0,
+            sync_mode: SyncMode::FixedTempo,
+            sync: None,
+            tracks: vec![],
+            sections: vec![],
+            imported_from: None,
+            click: Default::default(),
+            notes: vec![],
+            master_db: -6.0,
+            practice: Default::default(),
+            groups: Vec::new(),
+        }));
+        e.song_dir = Some(std::env::temp_dir());
+        e.execute(Command::AddTrack { name: "Gtr".into(), kind: None }, Who::You).unwrap();
+        use starfire_model::{TabChord, TabNote, TabPart};
+        let note = |bar: f64, string: u8, fret: u8| TabNote { bar, string, fret, beats: 0.5, how: String::new() };
+        let part = |notes: Vec<TabNote>| Some(vec![TabPart { name: "Rhythm".into(), notes }]);
+        let chord = |bar: f64, name: &str| TabChord { bar, name: name.into() };
+        let set = |chords, parts, from_bar, to_bar| Command::SetTab { track: "Gtr".into(), key: Some("C major".into()), tuning: None, capo: None, summary: None, chords, parts, from_bar, to_bar };
+        let m = e.execute(set(Some(vec![chord(1.0, "C"), chord(2.0, "G"), chord(3.0, "F")]), part(vec![note(1.0, 5, 3), note(2.0, 6, 3), note(3.0, 6, 1)]), None, None), Who::Ai).unwrap();
+        assert!(m.contains("3 chords") && m.contains("3 notes"), "{m}");
+        let tab = |e: &Engine| e.song().unwrap().tracks[0].tab.clone().unwrap();
+        assert_eq!(tab(&e).pitch(&tab(&e).parts[0].notes[0]), Some(48), "string 5 fret 3 is C3 in standard tuning");
+        // Bar 2 alone is rewritten; bars 1 and 3 stay.
+        e.execute(set(Some(vec![chord(2.0, "Am")]), part(vec![note(2.0, 5, 0), note(2.5, 4, 2)]), Some(2.0), Some(3.0)), Who::Ai).unwrap();
+        let t = tab(&e);
+        assert_eq!(t.chord_line(1, 4), "C | Am | F");
+        assert_eq!(t.parts[0].notes.iter().map(|n| (n.bar, n.string, n.fret)).collect::<Vec<_>>(), [(1.0, 5, 3), (2.0, 5, 0), (2.5, 4, 2), (3.0, 6, 1)]);
+        // Outside the range, off the neck, off the strings: refused, nothing changed.
+        assert!(e.execute(set(None, part(vec![note(5.0, 5, 0)]), Some(2.0), Some(3.0)), Who::Ai).is_err());
+        assert!(e.execute(set(None, part(vec![note(1.0, 7, 0)]), None, None), Who::Ai).is_err());
+        assert!(e.execute(set(None, part(vec![note(1.0, 1, 30)]), None, None), Who::Ai).is_err());
+        assert_eq!(tab(&e), t);
+        e.undo();
+        assert_eq!(tab(&e).chord_line(1, 4), "C | G | F");
+        e.execute(Command::ClearTab { track: "Gtr".into() }, Who::You).unwrap();
+        assert!(e.song().unwrap().tracks[0].tab.is_none());
+        e.undo();
+        assert!(e.song().unwrap().tracks[0].tab.is_some());
     }
 
     #[test]

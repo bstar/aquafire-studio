@@ -23,6 +23,178 @@ pub struct RenderState {
     pub speed: f64,
     /// Practice: click before playback starts (and, if asked, before every loop pass).
     pub count_in: Option<CountIn>,
+    /// MIDI tracks: their notes and the instruments that play them.
+    pub midi: Vec<RenderMidi>,
+    /// Kit view's Focus: one drum's phrase looping while the song is stopped.
+    pub focus: Option<Arc<crate::focus::Play>>,
+    /// Recorded tracks whose tone changed: they play through it live until their takes are
+    /// made again (see [`crate::live`]).
+    pub live_tones: Vec<crate::live::RenderTone>,
+    /// Drum parts whose kit mix changed: their raw mics are mixed live until the part is
+    /// rendered again.
+    pub live_drums: Vec<crate::live::RenderDrums>,
+}
+
+/// A MIDI track as the audio thread plays it.
+#[derive(Debug, Clone)]
+pub struct RenderMidi {
+    pub owner: usize,
+    /// Linear gain with mute and solo applied (the instrument still runs at 0, so pads and
+    /// tails keep their timing).
+    pub gain: f32,
+    pub pan: [f32; 2],
+    /// (song frame, key, velocity), in frame order.
+    pub notes: Arc<Vec<(u64, u8, u8)>>,
+    pub kit: std::path::PathBuf,
+    /// The live instrument (absent while rendering offline).
+    pub player: Option<Arc<crate::instrument::Player>>,
+    /// MIDI from the keyboard or pads plays this track.
+    pub input: bool,
+    /// The part plays from its render (a track in [`RenderState::tracks`]): the live
+    /// instrument plays only the pads and the keyboard.
+    pub frozen: bool,
+    /// The musician's level and EQ per drum.
+    pub mix: crate::instrument::Mix,
+    /// The track's EQ, for an offline render (played back, the part's render carries it).
+    pub eq: starfire_model::Eq,
+}
+
+impl RenderMidi {
+    /// Indexes of the notes in song frames `a..b`.
+    fn notes_in(&self, a: u64, b: u64) -> std::ops::Range<usize> {
+        let i = self.notes.partition_point(|n| n.0 < a);
+        let j = self.notes.partition_point(|n| n.0 < b);
+        i..j.max(i)
+    }
+}
+
+/// Plays the MIDI tracks for one block and adds them into `left`/`right` (before the master).
+/// `positions` is the song frame of each output sample ([`crate::record::NONE`] where the song
+/// isn't playing); `input` is MIDI from the keyboard, at offsets in the block.
+fn play_midi(state: &RenderState, transport: &Transport, left: &mut [f32], right: &mut [f32], positions: Option<&[u64]>, input: &[starfire_plugins::Event]) {
+    let n = left.len();
+    let clock = transport.clock.load(Ordering::Relaxed);
+    for m in &state.midi {
+        let Some(player) = &m.player else { continue };
+        let Ok(mut guard) = player.slot.try_lock() else { continue };
+        let Some(live) = guard.as_mut() else { continue };
+        // Loaded for another block length: the engine is loading one for this.
+        if live.l.len() < n || player.block != n {
+            continue;
+        }
+        live.events.clear();
+        if let Some(ps) = positions {
+            let mut i = 0;
+            while i < n {
+                if ps[i] >= crate::record::LEAD {
+                    i += 1;
+                    continue;
+                }
+                // A run of consecutive song frames.
+                let p0 = ps[i];
+                let mut j = i + 1;
+                while j < n && ps[j] == p0 + (j - i) as u64 {
+                    j += 1;
+                }
+                for k in m.notes_in(p0, p0 + (j - i) as u64) {
+                    let (f, key, vel) = m.notes[k];
+                    if m.frozen {
+                        // Heard from the render; still light the pad (a choke is no hit).
+                        if vel > 0 {
+                            player.mark(key, clock + i as u64 + f - p0);
+                        }
+                    } else if live.events.len() < crate::instrument::MAX_EVENTS {
+                        live.events.push(starfire_plugins::Event::drum((i as u64 + f - p0) as u32, key, vel));
+                    }
+                }
+                i = j;
+            }
+        }
+        if m.input {
+            for e in input {
+                if live.events.len() < crate::instrument::MAX_EVENTS {
+                    live.events.push(*e);
+                }
+            }
+        }
+        while let Ok(d) = live.pads.pop() {
+            if live.events.len() < crate::instrument::MAX_EVENTS {
+                live.events.push(starfire_plugins::Event { at: 0, data: d });
+            }
+        }
+        live.events.sort_unstable_by_key(|e| e.at);
+        for e in &live.events {
+            if e.data[0] & 0xf0 == 0x90 && e.data[2] > 0 {
+                player.mark(e.data[1], clock + e.at as u64);
+            }
+        }
+        let (l, r) = (&mut live.l[..n], &mut live.r[..n]);
+        live.inst.run(&live.events, l, r);
+        if m.gain > 0.0 {
+            let (gl, gr) = (m.gain * m.pan[0], m.gain * m.pan[1]);
+            for i in 0..n {
+                left[i] += l[i] * gl;
+                right[i] += r[i] * gr;
+            }
+        }
+    }
+}
+
+/// Renders MIDI tracks offline into stereo, song frames `start..end`, with instruments of their
+/// own (DrumGizmo in its offline mode, which never skips a hit).
+fn render_midi_offline(state: &RenderState, start: u64, end: u64, block: usize) -> Vec<(usize, Vec<f32>, Vec<f32>)> {
+    let n = end.saturating_sub(start) as usize;
+    let mut out = Vec::new();
+    for m in &state.midi {
+        if m.gain == 0.0 {
+            continue;
+        }
+        let mut inst = match starfire_plugins::open_kit(&m.kit, state.sample_rate, block, true) {
+            Ok(i) => i,
+            Err(e) => {
+                log::warn!("bounce: {}: {e}", m.kit.display());
+                continue;
+            }
+        };
+        if let Some(c) = inst.mix_control() {
+            c.set_all(m.mix);
+        }
+        let (mut l, mut r) = (vec![0.0f32; n], vec![0.0f32; n]);
+        let mut events = Vec::with_capacity(crate::instrument::MAX_EVENTS);
+        let mut i = 0usize;
+        while i < n {
+            let c = block.min(n - i);
+            let p0 = start + i as u64;
+            events.clear();
+            for k in m.notes_in(p0, p0 + c as u64) {
+                let (f, key, vel) = m.notes[k];
+                events.push(starfire_plugins::Event::drum((f - p0) as u32, key, vel));
+            }
+            inst.run(&events, &mut l[i..i + c], &mut r[i..i + c]);
+            i += c;
+        }
+        if m.eq.active() {
+            let coefs = starfire_devices::dsp::eq_coefs(&m.eq, state.sample_rate as f32);
+            starfire_devices::dsp::eq_run(&coefs, &mut l);
+            starfire_devices::dsp::eq_run(&coefs, &mut r);
+        }
+        let (gl, gr) = (m.gain * m.pan[0], m.gain * m.pan[1]);
+        l.iter_mut().for_each(|v| *v *= gl);
+        r.iter_mut().for_each(|v| *v *= gr);
+        out.push((m.owner, l, r));
+    }
+    out
+}
+
+impl Transport {
+    /// Frames rendered since the app started.
+    pub fn clock(&self) -> u64 {
+        self.clock.load(Ordering::Relaxed)
+    }
+    /// The audio thread's block length (0 before audio runs).
+    pub fn block(&self) -> usize {
+        self.block.load(Ordering::Relaxed) as usize
+    }
 }
 
 impl RenderState {
@@ -35,17 +207,42 @@ impl RenderState {
 pub struct CountIn {
     /// Length in song frames (whole bars).
     pub frames: f64,
-    pub each_pass: bool,
+    /// Song frames of click before every later pass of a loop (0 = the loop goes straight
+    /// round): the whole count-in again, or a short gap to get ready.
+    pub wrap: f64,
+    /// Song frames at the end of each count-in or gap that are recorded as the start of the
+    /// take (0 = none), so a slide or pick-up into the first note is kept.
+    pub lead: f64,
     /// The grid it clicks on (its gain is the click's), whether or not the click is on.
     pub grid: ClickParams,
 }
 
 /// The practice part's gain over a run of frames: `g0` at its first frame, `step` per frame.
 #[derive(Debug, Clone, Copy)]
-struct PartGain {
-    idx: usize,
-    g0: f32,
-    step: f32,
+pub(crate) struct PartGain {
+    pub(crate) idx: usize,
+    pub(crate) g0: f32,
+    pub(crate) step: f32,
+}
+
+/// Which of [`RenderState::tracks`] a mix takes, as bits by index (tracks past the 64th are
+/// always in `Not` and never in `Only`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Pick {
+    All,
+    Not(u64),
+    Only(u64),
+}
+
+impl Pick {
+    fn takes(self, i: usize) -> bool {
+        let bit = if i < 64 { 1u64 << i } else { 0 };
+        match self {
+            Pick::All => true,
+            Pick::Not(m) => m & bit == 0,
+            Pick::Only(m) => m & bit != 0,
+        }
+    }
 }
 
 impl PartGain {
@@ -53,7 +250,7 @@ impl PartGain {
     fn steady(state: &RenderState) -> Option<PartGain> {
         state.part.map(|(idx, g)| PartGain { idx, g0: g, step: 0.0 })
     }
-    fn at(self, frames: usize) -> PartGain {
+    pub(crate) fn at(self, frames: usize) -> PartGain {
         PartGain { g0: self.g0 + self.step * frames as f32, ..self }
     }
 }
@@ -104,7 +301,7 @@ impl RenderClip {
 
 /// Fade curve: smoothstep, so fades start and end without a corner.
 #[inline]
-fn fade_curve(x: f32) -> f32 {
+pub(crate) fn fade_curve(x: f32) -> f32 {
     let x = x.clamp(0.0, 1.0);
     x * x * (3.0 - 2.0 * x)
 }
@@ -118,12 +315,16 @@ pub fn render_offline(state: &RenderState, start: u64, end: u64, limit: bool, pr
     const BLOCK: usize = 8192;
     let n = end.saturating_sub(start) as usize;
     let (mut left, mut right) = (vec![0.0f32; n], vec![0.0f32; n]);
+    for (_, ml, mr) in render_midi_offline(state, start, end, BLOCK) {
+        left.iter_mut().zip(&ml).for_each(|(a, b)| *a += b);
+        right.iter_mut().zip(&mr).for_each(|(a, b)| *a += b);
+    }
     let mut overs = 0u64;
     let mut i = 0usize;
     while i < n {
         let c = BLOCK.min(n - i);
         let (l, r) = (&mut left[i..i + c], &mut right[i..i + c]);
-        mix_tracks(state, start + i as u64, l, r, None);
+        mix_tracks(state, start + i as u64, l, r, None, Pick::All);
         for (a, b) in l.iter_mut().zip(r.iter_mut()) {
             let (x, y) = (*a * state.master_gain, *b * state.master_gain);
             if x.abs() > 1.0 || y.abs() > 1.0 {
@@ -138,11 +339,11 @@ pub fn render_offline(state: &RenderState, start: u64, end: u64, limit: bool, pr
 }
 
 /// Adds every track's clips for song frames `p0..p0 + out.len()` into `left`/`right`.
-fn mix_tracks(state: &RenderState, p0: u64, left: &mut [f32], right: &mut [f32], part: Option<PartGain>) {
+pub(crate) fn mix_tracks(state: &RenderState, p0: u64, left: &mut [f32], right: &mut [f32], part: Option<PartGain>, pick: Pick) {
     let p1 = p0 + left.len() as u64;
-    for t in &state.tracks {
+    for (ti, t) in state.tracks.iter().enumerate() {
         let pg = part.filter(|p| p.idx == t.owner);
-        if t.gain == 0.0 || pg.is_some_and(|p| p.g0 <= 0.0 && p.step == 0.0) {
+        if !pick.takes(ti) || t.gain == 0.0 || pg.is_some_and(|p| p.g0 <= 0.0 && p.step == 0.0) {
             continue;
         }
         let ch = &t.audio.channels;
@@ -238,8 +439,14 @@ pub struct Transport {
     stretch_head: AtomicU64,
     stretch_phase: AtomicU64,
     stretch_grain: [AtomicU64; 2],
+    /// Frames rendered since the app started (pads light from it).
+    clock: AtomicU64,
+    /// The audio thread's block length (instruments load for it).
+    block: AtomicU32,
     /// Recording: the audio thread hands what it hears to the recorder.
     recording: AtomicBool,
+    /// Repeat: at the end of the song, carry on from the beginning instead of stopping.
+    repeat: AtomicBool,
 }
 
 impl Transport {
@@ -248,6 +455,14 @@ impl Transport {
     }
     pub fn set_recording(&self, on: bool) {
         self.recording.store(on, Ordering::Release);
+    }
+    /// Repeat: a song that reaches its end starts again from the beginning. Off, it goes back
+    /// to the beginning and stops.
+    pub fn repeat(&self) -> bool {
+        self.repeat.load(Ordering::Relaxed)
+    }
+    pub fn set_repeat(&self, on: bool) {
+        self.repeat.store(on, Ordering::Relaxed);
     }
     pub fn playing(&self) -> bool {
         self.playing.load(Ordering::Relaxed)
@@ -379,9 +594,9 @@ fn wsola_start(state: &RenderState, nominal: u64, cont: u64) -> u64 {
         return nominal;
     }
     let (mut rl, mut rr) = ([0f32; SCRUB_MATCH], [0f32; SCRUB_MATCH]);
-    mix_tracks(state, cont, &mut rl, &mut rr, PartGain::steady(state));
+    mix_tracks(state, cont, &mut rl, &mut rr, PartGain::steady(state), Pick::All);
     let (mut cl, mut cr) = ([0f32; W], [0f32; W]);
-    mix_tracks(state, lo, &mut cl, &mut cr, PartGain::steady(state));
+    mix_tracks(state, lo, &mut cl, &mut cr, PartGain::steady(state), Pick::All);
     let (mut best, mut best_lag) = (f32::MIN, (nominal - lo) as usize);
     // Coarse (every 2nd lag and sample) is plenty to find the right cycle.
     let mut lag = 0;
@@ -424,7 +639,7 @@ fn overlap_add(state: &RenderState, grain: [u64; 2], phase: u64, l: &mut [f32], 
         }
         gl[..c].fill(0.0);
         gr[..c].fill(0.0);
-        mix_tracks(state, grain[v] + offs[v], &mut gl[..c], &mut gr[..c], part);
+        mix_tracks(state, grain[v] + offs[v], &mut gl[..c], &mut gr[..c], part, Pick::All);
         for j in 0..c {
             let w = (std::f64::consts::PI * (offs[v] + j as u64) as f64 / G as f64).sin().powi(2) as f32;
             l[j] += gl[j] * w;
@@ -557,7 +772,33 @@ pub fn render_block(state: &RenderState, transport: &Transport, left: &mut [f32]
 
 /// [`render_block`], also writing the song frame each output sample played into `positions`
 /// ([`crate::record::NONE`] while stopped, counting in or slowed), for recording.
-pub fn render_block_at(state: &RenderState, transport: &Transport, left: &mut [f32], right: &mut [f32], mut positions: Option<&mut [u64]>) {
+pub fn render_block_at(state: &RenderState, transport: &Transport, left: &mut [f32], right: &mut [f32], positions: Option<&mut [u64]>) {
+    render_block_full(state, transport, left, right, positions, &[]);
+}
+
+/// [`render_block_at`] with MIDI from the keyboard (`input`, offsets in this block), which
+/// plays the MIDI track that takes input.
+pub fn render_block_full(state: &RenderState, transport: &Transport, left: &mut [f32], right: &mut [f32], mut positions: Option<&mut [u64]>, input: &[starfire_plugins::Event]) {
+    transport.block.store(left.len() as u32, Ordering::Relaxed);
+    if render_song(state, transport, left, right, positions.as_deref_mut()) {
+        transport.clock.fetch_add(left.len() as u64, Ordering::Relaxed);
+        return;
+    }
+    if !state.midi.is_empty() {
+        play_midi(state, transport, left, right, positions.as_deref(), input);
+    }
+    if let Some(f) = &state.focus
+        && !transport.playing()
+    {
+        f.run(left, right);
+    }
+    master(state, transport, left, right);
+    transport.clock.fetch_add(left.len() as u64, Ordering::Relaxed);
+}
+
+/// The song itself (clips, click, count-in), before the master, advancing the transport.
+/// True when it was a scrub, which does its own master stage.
+fn render_song(state: &RenderState, transport: &Transport, left: &mut [f32], right: &mut [f32], mut positions: Option<&mut [u64]>) -> bool {
     if let Some(ps) = positions.as_deref_mut() {
         ps.fill(crate::record::NONE);
     }
@@ -568,12 +809,12 @@ pub fn render_block_at(state: &RenderState, transport: &Transport, left: &mut [f
         transport.stretch_live.store(false, Ordering::Relaxed);
     }
     if state.sample_rate == 0 {
-        return;
+        return false;
     }
     if transport.scrub.load(Ordering::Acquire) {
         transport.stretch_live.store(false, Ordering::Relaxed);
         render_scrub(state, transport, left, right);
-        return;
+        return true;
     }
     transport.scrub_live.store(false, Ordering::Relaxed);
     let playing = transport.playing();
@@ -581,10 +822,12 @@ pub fn render_block_at(state: &RenderState, transport: &Transport, left: &mut [f
     if !playing {
         transport.was_playing.store(false, Ordering::Relaxed);
         transport.count_in_left.store(0f64.to_bits(), Ordering::Relaxed);
-        return;
+        return false;
     }
     let n = left.len();
-    let lp = transport.loop_range();
+    // Repeat is a loop of the whole song (never while recording: a take ends with the song).
+    let rolling = transport.recording();
+    let lp = transport.loop_range().or_else(|| (transport.repeat() && !rolling && state.length_frames > 0).then_some((0, state.length_frames)));
     let sr = state.sample_rate as f64;
     let speed = state.speed();
     let mut count = f64::from_bits(transport.count_in_left.load(Ordering::Relaxed));
@@ -615,6 +858,16 @@ pub fn render_block_at(state: &RenderState, transport: &Transport, left: &mut [f
         if count > 0.0 {
             // Count-in: only the click, on the grid, ending where the song starts.
             let out = ((count / speed).ceil() as usize).clamp(1, n - i);
+            // The last of it is the take's lead-in: those frames stand just before the start.
+            if let (Some(ci), Some(ps), true) = (state.count_in.filter(|c| c.lead > 0.0), positions.as_deref_mut(), speed >= 1.0) {
+                let (p0, left_now, lead) = (head.round() as u64, count.ceil() as u64, ci.lead.ceil() as u64);
+                for j in 0..out {
+                    let before = left_now.saturating_sub(j as u64);
+                    if before >= 1 && before <= lead && before <= p0 {
+                        ps[i + j] = (p0 - before) | crate::record::LEAD;
+                    }
+                }
+            }
             if let Some(ci) = state.count_in {
                 for j in 0..out {
                     let v = click_at(&ci.grid, head - count + j as f64 * speed, speed, sr, true);
@@ -639,8 +892,8 @@ pub fn render_block_at(state: &RenderState, transport: &Transport, left: &mut [f
                     && p >= b
                 {
                     p = a;
-                    if let Some(ci) = state.count_in.filter(|c| c.each_pass) {
-                        count = ci.frames;
+                    if let Some(ci) = state.count_in.filter(|c| c.wrap > 0.0) {
+                        count = ci.wrap;
                         head = p as f64;
                         continue 'block;
                     }
@@ -654,7 +907,9 @@ pub fn render_block_at(state: &RenderState, transport: &Transport, left: &mut [f
                     None => state.length_frames - p,
                 };
                 let run = ((n - i) as u64).min(room) as usize;
-                mix_tracks(state, p, &mut left[i..i + run], &mut right[i..i + run], part.map(|g| g.at(i)));
+                // What plays live first (a changed tone, a changed kit mix); the rest from audio.
+                let live = if state.live_tones.is_empty() && state.live_drums.is_empty() { 0 } else { crate::live::mix(state, p, &mut left[i..i + run], &mut right[i..i + run], part.map(|g| g.at(i))) };
+                mix_tracks(state, p, &mut left[i..i + run], &mut right[i..i + run], part.map(|g| g.at(i)), Pick::Not(live));
                 if let Some(ps) = positions.as_deref_mut() {
                     for (j, slot) in ps.iter_mut().skip(i).take(run).enumerate() {
                         *slot = p + j as u64;
@@ -688,9 +943,9 @@ pub fn render_block_at(state: &RenderState, transport: &Transport, left: &mut [f
             if let Some((a, b)) = lp
                 && head >= b as f64
             {
-                if let Some(ci) = state.count_in.filter(|c| c.each_pass) {
+                if let Some(ci) = state.count_in.filter(|c| c.wrap > 0.0) {
                     head = a as f64;
-                    count = ci.frames;
+                    count = ci.wrap;
                     live = false;
                     continue 'block;
                 }
@@ -722,8 +977,26 @@ pub fn render_block_at(state: &RenderState, transport: &Transport, left: &mut [f
     if stopped {
         transport.set_playing(false);
         transport.was_playing.store(false, Ordering::Relaxed);
+        // A finished song goes back to the beginning (a take keeps its end until it is filed).
+        if !rolling {
+            head = 0.0;
+            live = false;
+        }
     }
-    // Master, safety limiter, meter, then the listening volume (ramped from the last block's).
+    transport.position.store(head.max(0.0).round() as u64, Ordering::Relaxed);
+    transport.count_in_left.store(count.to_bits(), Ordering::Relaxed);
+    transport.stretch_live.store(live && speed < 1.0, Ordering::Relaxed);
+    transport.stretch_head.store(head.to_bits(), Ordering::Relaxed);
+    transport.stretch_phase.store(phase, Ordering::Relaxed);
+    for (slot, g) in transport.stretch_grain.iter().zip(grain) {
+        slot.store(g, Ordering::Relaxed);
+    }
+    false
+}
+
+/// Master, safety limiter, meter, then the listening volume (ramped from the last block's).
+fn master(state: &RenderState, transport: &Transport, left: &mut [f32], right: &mut [f32]) {
+    let n = left.len();
     let target = transport.volume_gain();
     let mut vol = 1.0 - f32::from_bits(transport.volume_applied_cut.load(Ordering::Relaxed));
     let vol_step = (target - vol) / n.max(1) as f32;
@@ -740,14 +1013,6 @@ pub fn render_block_at(state: &RenderState, transport: &Transport, left: &mut [f
         vol += vol_step;
         left[i] = l * vol;
         right[i] = r * vol;
-    }
-    transport.position.store(head.max(0.0).round() as u64, Ordering::Relaxed);
-    transport.count_in_left.store(count.to_bits(), Ordering::Relaxed);
-    transport.stretch_live.store(live && speed < 1.0, Ordering::Relaxed);
-    transport.stretch_head.store(head.to_bits(), Ordering::Relaxed);
-    transport.stretch_phase.store(phase, Ordering::Relaxed);
-    for (slot, g) in transport.stretch_grain.iter().zip(grain) {
-        slot.store(g, Ordering::Relaxed);
     }
     if overs > 0 {
         transport.overs.fetch_add(overs, Ordering::Relaxed);
@@ -986,6 +1251,19 @@ mod tests {
         render_block(&s, &t, &mut l, &mut r);
         assert!(!t.playing());
         assert_eq!(l[127], 0.0);
+        assert_eq!(t.position(), 0, "a finished song goes back to the beginning");
+    }
+
+    #[test]
+    fn repeat_starts_the_song_again_at_its_end() {
+        let s = state(100);
+        let t = Transport::default();
+        t.set_repeat(true);
+        t.set_playing(true);
+        let (mut l, mut r) = (vec![0.0; 128], vec![0.0; 128]);
+        render_block(&s, &t, &mut l, &mut r);
+        assert!(t.playing());
+        assert_eq!(t.position(), 28);
     }
 
     #[test]
@@ -1025,7 +1303,7 @@ mod tests {
     #[test]
     fn count_in_clicks_a_bar_then_plays_from_the_playhead() {
         let mut s = state(480_000);
-        s.count_in = Some(CountIn { frames: 96_000.0, each_pass: false, grid: grid() });
+        s.count_in = Some(CountIn { frames: 96_000.0, wrap: 0.0, lead: 0.0, grid: grid() });
         let t = Transport::default();
         t.locate(192_000); // bar 3
         t.set_playing(true);
@@ -1053,9 +1331,48 @@ mod tests {
     }
 
     #[test]
+    fn a_gap_between_passes_without_a_count_in() {
+        let mut s = state(480_000);
+        s.count_in = Some(CountIn { frames: 0.0, wrap: 300.0, lead: 0.0, grid: grid() });
+        let t = Transport::default();
+        t.set_loop(100, 600);
+        t.locate(100);
+        t.set_playing(true);
+        let (mut l, mut r) = (vec![0.0; 1_000], vec![0.0; 1_000]);
+        render_block(&s, &t, &mut l, &mut r);
+        // 500 song straight away, 300 of gap, then the loop again from its start.
+        assert_eq!(l[200], 0.25);
+        assert_eq!(l[650], 0.0);
+        assert_eq!(l[900], 0.25);
+        assert_eq!(t.position(), 300);
+    }
+
+    #[test]
+    fn the_gap_is_the_next_takes_lead_in() {
+        use crate::record::{LEAD, NONE};
+        let mut s = state(480_000);
+        s.count_in = Some(CountIn { frames: 400.0, wrap: 300.0, lead: 300.0, grid: grid() });
+        let t = Transport::default();
+        t.set_loop(1_000, 1_500);
+        t.locate(1_000);
+        t.set_playing(true);
+        let (mut l, mut r, mut ps) = (vec![0.0; 1_400], vec![0.0; 1_400], vec![0u64; 1_400]);
+        render_block_at(&s, &t, &mut l, &mut r, Some(&mut ps));
+        // 400 of count-in (the last 300 are lead-in), 500 of song, 300 of gap (all lead-in), song.
+        assert_eq!(ps[99], NONE);
+        assert_eq!(ps[100], 700 | LEAD);
+        assert_eq!(ps[399], 999 | LEAD);
+        assert_eq!(ps[400], 1_000);
+        assert_eq!(ps[899], 1_499);
+        assert_eq!(ps[900], 700 | LEAD);
+        assert_eq!(ps[1_199], 999 | LEAD);
+        assert_eq!(ps[1_200], 1_000);
+    }
+
+    #[test]
     fn count_in_before_every_pass_when_asked() {
         let mut s = state(480_000);
-        s.count_in = Some(CountIn { frames: 1_000.0, each_pass: true, grid: grid() });
+        s.count_in = Some(CountIn { frames: 1_000.0, wrap: 1_000.0, lead: 0.0, grid: grid() });
         let t = Transport::default();
         t.set_loop(100, 600);
         t.locate(100);

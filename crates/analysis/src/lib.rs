@@ -10,6 +10,9 @@
 //! Everything here is pure computation on mono `f32` samples, so it is tested without audio
 //! hardware and runs off the audio thread.
 
+pub mod drums;
+pub mod kitmatch;
+
 use rustfft::{FftPlanner, num_complex::Complex};
 use starfire_model::{Role, Section};
 

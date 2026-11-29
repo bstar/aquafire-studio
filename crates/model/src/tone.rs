@@ -36,6 +36,7 @@ pub struct Tone {
     pub amp: Capture,
     pub eq: ToneEq,
     pub cab: Cab,
+    pub spread: Spread,
     pub delay: Delay,
     pub reverb: Reverb,
     /// Level out of the chain, dB.
@@ -58,6 +59,7 @@ impl Default for Tone {
             amp: Capture::default(),
             eq: ToneEq::default(),
             cab: Cab::default(),
+            spread: Spread::default(),
             delay: Delay::default(),
             reverb: Reverb::default(),
             output_db: 0.0,
@@ -217,6 +219,30 @@ pub struct Cab {
 impl Default for Cab {
     fn default() -> Cab {
         Cab { on: true, ir: None, ir_b: None, blend: 0.5 }
+    }
+}
+
+/// Analog spreader after the cab: turns the one guitar into a wide stereo pair. Two
+/// bucket-brigade style delay voices (short, dark, a little saturated, each drifting slowly in
+/// pitch on its own) are added on the left and subtracted on the right, so left and right
+/// differ without either coming first. In mono it is the plain guitar again.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Spread {
+    pub on: bool,
+    /// 0 = mono, 1 = widest (left and right share half their sound).
+    pub width: f32,
+    /// The first voice's delay, ms (the second is 1.6 times as long).
+    pub time_ms: f32,
+    /// 0..1: how far the voices drift in pitch (0 = fixed delays, 1 = about ±8 cents).
+    pub drift: f32,
+    /// How dark the voices are, Hz (an analog delay line loses its top).
+    pub tone_hz: f32,
+}
+
+impl Default for Spread {
+    fn default() -> Spread {
+        Spread { on: false, width: 0.6, time_ms: 14.0, drift: 0.5, tone_hz: 6000.0 }
     }
 }
 

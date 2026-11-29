@@ -1,5 +1,5 @@
 {
-  description = "Starfire: a personal Linux DAW for the Aquafire albums";
+  description = "Starfire: a personal Linux DAW for recording albums";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 

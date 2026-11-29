@@ -6,6 +6,12 @@
 //!                                                                                   └─ room
 //! ```
 //!
+//! The dry path is where the spreader sits: it turns the mono guitar into a stereo pair (two
+//! analog-delay voices, added on the left and subtracted on the right) before the echo and room.
+//!
+//! ```text
+//! ```
+//!
 //! The chain is split in two. [`ToneHost`] lives with the engine: it loads captures and IRs,
 //! turns a [`Tone`] into [`ToneParams`] (coefficients and gains, worked out off the audio
 //! thread) and sends both over lock-free channels. [`ToneProcessor`] lives in the audio
@@ -16,11 +22,12 @@ pub mod conv;
 pub mod dsp;
 pub mod fx;
 pub mod pedals;
+pub mod tuner;
 
 use arc_swap::ArcSwap;
 use conv::Convolver;
 use dsp::{Biquad, Coefs, DcBlock, Ramp, db_to_gain};
-use fx::{Delay, DelayParams, Reverb, ReverbParams};
+use fx::{Delay, DelayParams, Reverb, ReverbParams, SpreadParams, Spreader};
 use pedals::{CompParams, Compressor, Phaser, PhaserParams};
 use starfire_model::tone::{CaptureLevel, NORMALIZE_TARGET_DB, Rig, Tone};
 use std::path::{Path, PathBuf};
@@ -173,6 +180,7 @@ pub struct ToneParams {
     pub cab_on: bool,
     pub cab_a: f32,
     pub cab_b: f32,
+    pub spread: SpreadParams,
     pub delay: DelayParams,
     pub reverb: ReverbParams,
     pub out_gain: f32,
@@ -261,6 +269,7 @@ impl ToneParams {
             cab_on: tone.cab.on,
             cab_a,
             cab_b,
+            spread: SpreadParams::from(&tone.spread, sr as f32),
             delay: DelayParams {
                 on: d.on,
                 samples: (d.beats.clamp(0.0625, 4.0) * 60.0 / bpm * sr as f64) as f32,
@@ -276,10 +285,16 @@ impl ToneParams {
 }
 
 /// Levels for the UI, written by the audio thread (peaks since the last read, f32 bits).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Meters {
+    /// The tuner is listening: the audio thread sends the thinned input down the ring.
+    tuner_on: AtomicBool,
+    tuner_rx: std::sync::Mutex<rtrb::Consumer<f32>>,
     input: AtomicU32,
     output: AtomicU32,
+    /// The amp capture's input (after Into the amp) and output (after Out of the amp).
+    amp_in: AtomicU32,
+    amp_out: AtomicU32,
     gate_open: AtomicBool,
     /// The compressor's gain reduction, dB (≤ 0, f32 bits of its magnitude).
     comp: AtomicU32,
@@ -298,6 +313,11 @@ impl Meters {
         f32::from_bits(self.output.swap(0, Ordering::Relaxed))
     }
 
+    /// Peaks into and out of the amp capture since the last call (linear; 0 when it's off).
+    pub fn take_amp(&self) -> (f32, f32) {
+        (f32::from_bits(self.amp_in.swap(0, Ordering::Relaxed)), f32::from_bits(self.amp_out.swap(0, Ordering::Relaxed)))
+    }
+
     pub fn gate_open(&self) -> bool {
         self.gate_open.load(Ordering::Relaxed)
     }
@@ -309,6 +329,22 @@ impl Meters {
 
     pub fn running(&self) -> bool {
         self.running.load(Ordering::Relaxed)
+    }
+
+    /// Starts or stops sending the input to the tuner.
+    pub fn listen_for_tuner(&self, on: bool) {
+        self.tuner_on.store(on, Ordering::Relaxed);
+    }
+
+    /// Moves what the audio thread has sent for the tuner (the input at a quarter of the
+    /// sample rate, see [`tuner::THIN`]) into `out`.
+    pub fn drain_tuner(&self, out: &mut Vec<f32>) {
+        out.clear();
+        if let Ok(mut rx) = self.tuner_rx.lock() {
+            while let Ok(v) = rx.pop() {
+                out.push(v);
+            }
+        }
     }
 
     fn peak(slot: &AtomicU32, v: f32) {
@@ -332,6 +368,9 @@ pub struct ToneProcessor {
     back: rtrb::Producer<Swap>,
     params: Arc<ArcSwap<ToneParams>>,
     meters: Arc<Meters>,
+    tuner_tx: rtrb::Producer<f32>,
+    tuner_sum: f32,
+    tuner_n: usize,
     pedal: Option<Box<LoadedCapture>>,
     amp: Option<Box<LoadedCapture>>,
     cab_a: Option<Box<Convolver>>,
@@ -346,6 +385,7 @@ pub struct ToneProcessor {
     boost: [Biquad; 2],
     eq: [Biquad; 5],
     dc: [DcBlock; 2],
+    spread: Spreader,
     delay: Delay,
     reverb: Reverb,
     in_ramp: Ramp,
@@ -362,13 +402,27 @@ pub fn tone_chain(sr: f32) -> (ToneHost, ToneProcessor) {
     let (tx, rx) = rtrb::RingBuffer::new(64);
     let (back_tx, back) = rtrb::RingBuffer::new(128);
     let params = Arc::new(ArcSwap::from_pointee(ToneParams::default()));
-    let meters = Arc::new(Meters::default());
+    let (tuner_tx, tuner_rx) = rtrb::RingBuffer::new(1 << 15);
+    let meters = Arc::new(Meters {
+        tuner_on: AtomicBool::new(false),
+        tuner_rx: std::sync::Mutex::new(tuner_rx),
+        input: AtomicU32::new(0),
+        output: AtomicU32::new(0),
+        amp_in: AtomicU32::new(0),
+        amp_out: AtomicU32::new(0),
+        gate_open: AtomicBool::new(false),
+        comp: AtomicU32::new(0),
+        running: AtomicBool::new(false),
+    });
     let host = ToneHost { tx, back, params: params.clone(), meters: meters.clone(), sample_rate: sr };
     let proc = ToneProcessor {
         rx,
         back: back_tx,
         params,
         meters,
+        tuner_tx,
+        tuner_sum: 0.0,
+        tuner_n: 0,
         pedal: None,
         amp: None,
         cab_a: None,
@@ -383,6 +437,7 @@ pub fn tone_chain(sr: f32) -> (ToneHost, ToneProcessor) {
         boost: Default::default(),
         eq: Default::default(),
         dc: Default::default(),
+        spread: Spreader::new(sr),
         delay: Delay::new(sr),
         reverb: Reverb::new(sr),
         in_ramp: Ramp::new(0.0),
@@ -446,6 +501,17 @@ impl ToneProcessor {
     pub fn process(&mut self, input: &[f32], l: &mut [f32], r: &mut [f32]) {
         self.take_swaps();
         self.meters.running.store(true, Ordering::Relaxed);
+        if self.meters.tuner_on.load(Ordering::Relaxed) {
+            for x in input {
+                self.tuner_sum += x;
+                self.tuner_n += 1;
+                if self.tuner_n == tuner::THIN {
+                    // A full ring means nobody is reading: the samples are simply dropped.
+                    let _ = self.tuner_tx.push(self.tuner_sum / tuner::THIN as f32);
+                    (self.tuner_sum, self.tuner_n) = (0.0, 0);
+                }
+            }
+        }
         let p = **self.params.load();
         let mut i = 0;
         while i < input.len() {
@@ -496,15 +562,22 @@ impl ToneProcessor {
         }
         self.phaser.process(&p.phaser, mono);
         let [dc0, dc1] = &mut self.dc;
-        for (slot, cap, dc) in [(&p.pedal, &mut self.pedal, dc0), (&p.amp, &mut self.amp, dc1)] {
+        let peak_of = |m: &[f32]| m.iter().fold(0f32, |a, v| a.max(v.abs()));
+        for (slot, cap, dc, meters) in [(&p.pedal, &mut self.pedal, dc0, None), (&p.amp, &mut self.amp, dc1, Some((&self.meters.amp_in, &self.meters.amp_out)))] {
             if let (true, Some(c)) = (slot.on, cap.as_mut()) {
                 for s in mono.iter_mut() {
                     *s *= slot.in_gain;
+                }
+                if let Some((m, _)) = meters {
+                    Meters::peak(m, peak_of(mono));
                 }
                 c.model.process_buffer(mono);
                 dc.process(p.dc, mono);
                 for s in mono.iter_mut() {
                     *s *= slot.out_gain;
+                }
+                if let Some((_, m)) = meters {
+                    Meters::peak(m, peak_of(mono));
                 }
             }
         }
@@ -539,6 +612,7 @@ impl ToneProcessor {
         Meters::peak(&self.meters.output, mono.iter().fold(0f32, |a, v| a.max(v.abs())));
         l.copy_from_slice(mono);
         r.copy_from_slice(mono);
+        self.spread.process(&p.spread, mono, l, r);
         self.delay.process(&p.delay, mono, l, r);
         self.reverb.process(&p.reverb, mono, l, r);
         self.mon_l.apply(p.monitor, l);
@@ -607,6 +681,40 @@ mod tests {
         let diff = dry.iter().zip(&wet).skip(1000).fold(0f32, |a, (d, w)| a.max((d - w).abs()));
         assert!(diff > 0.02, "phaser did nothing: {diff}");
         assert!(wet.iter().all(|v| v.is_finite()) && peak(&wet) < 0.5);
+    }
+
+    #[test]
+    fn the_spreader_makes_one_guitar_wide_and_off_leaves_it_in_the_middle() {
+        // Several unrelated pitches, as a chord has: one pure tone can cancel against its own copy.
+        let x: Vec<f32> = (0..48_000)
+            .map(|i| [110.0f32, 277.0, 415.0, 659.0, 988.0].iter().map(|f| 0.05 * (std::f32::consts::TAU * f * i as f32 / SR).sin()).sum())
+            .collect();
+        let (host, mut proc) = tone_chain(SR);
+        let mut t = quiet_tone();
+        t.spread.on = true;
+        host.set_params(ToneParams::build(&t, &on(), Loaded::default(), 120.0, SR));
+        let (l, r) = run(&mut proc, &x);
+        let side = l.iter().zip(&r).skip(8000).fold(0f32, |a, (l, r)| a.max((l - r).abs()));
+        assert!(side > 0.05, "no width: {side}");
+        assert!(l.iter().chain(&r).all(|v| v.is_finite()) && peak(&l) < 0.5 && peak(&r) < 0.5);
+        // Both sides carry about the guitar's level: nothing got louder or thinner.
+        let rms = |v: &[f32]| (v[8000..].iter().map(|s| s * s).sum::<f32>() / (v.len() - 8000) as f32).sqrt();
+        let dry = rms(&x);
+        for side in [rms(&l), rms(&r)] {
+            assert!(side > dry * 0.5 && side < dry * 1.5, "{side} vs {dry}");
+        }
+        // In mono the voices cancel: what is left is the guitar, a little lower.
+        let dry_gain = (0.6 * std::f32::consts::FRAC_PI_4).cos();
+        for i in 8000..48_000 {
+            assert!(((l[i] + r[i]) * 0.5 - x[i] * dry_gain).abs() < 2e-3, "{i}");
+        }
+        // Neither side leads: they are equally loud.
+        assert!((rms(&l) - rms(&r)).abs() < dry * 0.25, "{} vs {}", rms(&l), rms(&r));
+        // Off: mono again once it has faded out.
+        t.spread.on = false;
+        host.set_params(ToneParams::build(&t, &on(), Loaded::default(), 120.0, SR));
+        let (l, r) = run(&mut proc, &x);
+        assert_eq!(l[24_000..], r[24_000..]);
     }
 
     #[test]
@@ -731,7 +839,7 @@ mod tests {
             }
         }
         let mut files = Vec::new();
-        walk(&std::path::PathBuf::from(std::env::var("HOME").unwrap()).join("Music/Aquafire/amps"), &mut files);
+        walk(&starfire_model::folders::library().join("amps"), &mut files);
         let mut bad = 0;
         for f in &files {
             match probe_capture(f) {
@@ -747,7 +855,7 @@ mod tests {
     #[test]
     #[ignore]
     fn album_captures_run() {
-        let root = std::path::PathBuf::from(std::env::var("HOME").unwrap()).join("Music/Aquafire/amps");
+        let root = starfire_model::folders::library().join("amps");
         for d in std::fs::read_dir(&root).unwrap().flatten() {
             let Some(f) = std::fs::read_dir(d.path()).unwrap().flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "nam")) else { continue };
             let (mut c, _) = load_capture(&f, 48000.0).unwrap();

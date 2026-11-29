@@ -38,7 +38,7 @@ pub struct Ctx<'a> {
 
 pub fn arrange(ui: &mut Ui, c: &Ctx) -> Vec<Action> {
     let mut out = Vec::new();
-    ui.spacing_mut().item_spacing.y = 14.0;
+    ui.spacing_mut().item_spacing.y = 8.0;
     import_card(ui, c, &mut out);
     if let Some(song) = c.song {
         sync_card(ui, c, song, &mut out);
@@ -62,9 +62,9 @@ fn import_card(ui: &mut Ui, c: &Ctx, out: &mut Vec<Action>) {
     let t = c.t;
     card(ui, t, |ui| {
         ui.horizontal(|ui| {
-            card_title(ui, t, "Import");
+            crate::widgets::card_fold(ui, t, "Import", c.song.is_none());
             if c.song.is_some() && !c.show_import_list {
-                badge(ui, "DONE", t.ok, t.bg);
+                badge(ui, "DONE", t.ok, t.ink);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let label = if c.show_import_list {
@@ -79,6 +79,9 @@ fn import_card(ui: &mut Ui, c: &Ctx, out: &mut Vec<Action>) {
                 }
             });
         });
+        if crate::widgets::folded(ui) {
+            return;
+        }
         if c.show_import_list || c.song.is_none() {
             zip_list(ui, c, out);
             return;
@@ -230,6 +233,7 @@ fn zip_list(ui: &mut Ui, c: &Ctx, out: &mut Vec<Action>) {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if c.busy.is_none() && pill_small(ui, t, "Import").clicked() {
                             out.push(Action::Exec(Command::ImportZip {
+                                album: None,
                                 path: z.path.clone(),
                             }));
                         }
@@ -243,13 +247,16 @@ fn sync_card(ui: &mut Ui, c: &Ctx, s: &Song, out: &mut Vec<Action>) {
     let t = c.t;
     card(ui, t, |ui| {
         ui.horizontal(|ui| {
-            card_title(ui, t, "Sync to the click");
+            crate::widgets::card_fold(ui, t, "Sync to the click", false);
             match &s.sync {
-                Some(r) if r.on_the_grid => badge(ui, "ON THE GRID", t.ok, t.bg),
-                Some(_) => badge(ui, "DRIFTS", t.rec, t.bg),
+                Some(r) if r.on_the_grid => badge(ui, "ON THE GRID", t.ok, t.ink),
+                Some(_) => badge(ui, "DRIFTS", t.rec, t.ink),
                 None => badge(ui, "NOT MEASURED", t.raised, t.dim),
             }
         });
+        if crate::widgets::folded(ui) {
+            return;
+        }
         let r = s.sync.as_ref();
         let stats = [
             (
@@ -381,8 +388,9 @@ fn sync_card(ui: &mut Ui, c: &Ctx, s: &Song, out: &mut Vec<Action>) {
                 .color(t.dim),
         );
         egui::Frame::new()
-            .fill(t.bg)
-            .corner_radius(CornerRadius::same(10))
+            .fill(t.inp)
+            .stroke(Stroke::new(1.0, t.line))
+            .corner_radius(CornerRadius::same(4))
             .inner_margin(egui::Margin::same(4))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -407,10 +415,10 @@ fn sync_card(ui: &mut Ui, c: &Ctx, s: &Song, out: &mut Vec<Action>) {
                         .allocate_exact_size(Vec2::new(ui.available_width(), 50.0), Sense::hover());
                     let p = ui.painter_at(rect);
                     if on {
-                        p.rect_filled(rect, CornerRadius::same(8), t.accent);
+                        p.rect_filled(rect, CornerRadius::same(3), t.accent);
                     }
                     let (fg, fg2) = if on {
-                        (t.bg, t.bg)
+                        (t.ink, t.ink)
                     } else if enabled {
                         (t.text, t.dim)
                     } else {
@@ -456,12 +464,10 @@ fn sync_card(ui: &mut Ui, c: &Ctx, s: &Song, out: &mut Vec<Action>) {
 fn noticed_card(ui: &mut Ui, c: &Ctx, out: &mut Vec<Action>) {
     let t = c.t;
     card(ui, t, |ui| {
-        ui.label(
-            RichText::new("STAR/FIRE NOTICED")
-                .font(fonts::semi(12.0))
-                .color(t.accent)
-                .extra_letter_spacing(1.2),
-        );
+        crate::widgets::card_fold(ui, t, "Noticed", true);
+        if crate::widgets::folded(ui) {
+            return;
+        }
         if c.notes.is_empty() {
             ui.label(
                 RichText::new("Nothing yet. Import a song and STAR/FIRE will check its timing.")
@@ -492,13 +498,16 @@ fn changes_card(ui: &mut Ui, c: &Ctx, out: &mut Vec<Action>) {
     let t = c.t;
     card(ui, t, |ui| {
         ui.horizontal(|ui| {
-            card_title(ui, t, "Recent changes");
+            crate::widgets::card_fold(ui, t, "Recent changes", false);
             ui.label(
                 RichText::new("yours and the assistant's")
                     .font(fonts::ui(12.0))
                     .color(t.dim),
             );
         });
+        if crate::widgets::folded(ui) {
+            return;
+        }
         if c.history.is_empty() {
             ui.label(
                 RichText::new("No changes yet.")
@@ -513,8 +522,8 @@ fn changes_card(ui: &mut Ui, c: &Ctx, out: &mut Vec<Action>) {
                 ui.spacing_mut().item_spacing.y = 6.0;
                 for (i, (who, label)) in c.history.iter().rev().enumerate() {
                     egui::Frame::new()
-                        .fill(t.bg)
-                        .corner_radius(CornerRadius::same(8))
+                        .fill(t.inp)
+                        .corner_radius(CornerRadius::same(3))
                         .inner_margin(egui::Margin::symmetric(12, 8))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
@@ -582,7 +591,7 @@ pub fn clip_card(
     card(ui, t, |ui| {
         if sel.is_range() {
             ui.horizontal(|ui| {
-                card_title(ui, t, "Range");
+                crate::widgets::card_fold(ui, t, "Range", true);
                 let (r, _) = ui.allocate_exact_size(Vec2::new(5.0, 18.0), Sense::hover());
                 ui.painter()
                     .rect_filled(r, CornerRadius::same(3), track_color(t, tr));
@@ -601,6 +610,9 @@ pub fn clip_card(
                     }
                 });
             });
+            if crate::widgets::folded(ui) {
+                return;
+            }
             ui.label(
                 RichText::new(format!(
                     "{} · {}",
@@ -659,7 +671,7 @@ pub fn clip_card(
             let at = s.s_to_bar(c.start_s + c.len_s / 2.0);
             let track = tr.name.clone();
             ui.horizontal(|ui| {
-                card_title(ui, t, "Clip");
+                crate::widgets::card_fold(ui, t, "Clip", true);
                 let (r, _) = ui.allocate_exact_size(Vec2::new(5.0, 18.0), Sense::hover());
                 ui.painter()
                     .rect_filled(r, CornerRadius::same(3), track_color(t, tr));
@@ -677,6 +689,9 @@ pub fn clip_card(
                     }
                 });
             });
+            if crate::widgets::folded(ui) {
+                return;
+            }
             ui.label(
                 RichText::new(format!(
                     "{} · {} · clip {} of {}",
@@ -835,7 +850,7 @@ pub fn section_card(ui: &mut Ui, t: &Theme, s: &Song, play_s: f64, snap: Snap) -
     };
     card(ui, t, |ui| {
         ui.horizontal(|ui| {
-            card_title(ui, t, "Section");
+            crate::widgets::card_fold(ui, t, "Section", true);
             let (r, _) = ui.allocate_exact_size(Vec2::new(5.0, 18.0), Sense::hover());
             ui.painter()
                 .rect_filled(r, CornerRadius::same(3), crate::lanes::section_color(t, &sec.name, k));
@@ -846,6 +861,9 @@ pub fn section_card(ui: &mut Ui, t: &Theme, s: &Song, play_s: f64, snap: Snap) -
                     .color(t.dim),
             );
         });
+        if crate::widgets::folded(ui) {
+            return;
+        }
         // Rename. The buffer follows the section under the playhead.
         let rename_id = ui.make_persistent_id("section_rename");
         let mut rename: (String, String) = ui
@@ -930,13 +948,16 @@ pub fn practice_card(ui: &mut Ui, t: &Theme, v: &PracticeView) -> Vec<Command> {
     };
     card(ui, t, |ui| {
         ui.horizontal(|ui| {
-            card_title(ui, t, "Practice");
+            crate::widgets::card_fold(ui, t, "Practice", true);
             if let Some(n) = v.counting_in {
-                badge(ui, &format!("COUNT-IN {n}"), t.accent, t.bg);
+                badge(ui, &format!("COUNT-IN {n}"), t.accent, t.ink);
             } else if v.comparing {
-                badge(ui, "HEARING THE PART", t.orange, t.bg);
+                badge(ui, "HEARING THE PART", t.orange, t.ink);
             }
         });
+        if crate::widgets::folded(ui) {
+            return;
+        }
 
         // Loop: the section under the playhead, or what is looped now.
         label(ui, "LOOP");
@@ -963,7 +984,7 @@ pub fn practice_card(ui: &mut Ui, t: &Theme, v: &PracticeView) -> Vec<Command> {
                         let dot = Rect::from_center_size(Pos2::new(r.rect.left() + 9.0, r.rect.center().y), Vec2::new(4.0, 12.0));
                         ui.painter().rect_filled(dot, CornerRadius::same(2), crate::lanes::section_color(t, &sec.name, k));
                         if r.clicked() {
-                            out.push(Command::LoopSection { name: sec.name.clone() });
+                            out.push(Command::LoopSection { name: sec.name.clone(), to: None });
                         }
                     }
                 }
@@ -973,8 +994,8 @@ pub fn practice_card(ui: &mut Ui, t: &Theme, v: &PracticeView) -> Vec<Command> {
         // Count-in.
         label(ui, "COUNT-IN");
         ui.horizontal(|ui| {
-            let sel = p.count_in_bars.min(2) as usize;
-            if let Some(i) = widgets::segmented(ui, t, &["Off", "1 bar", "2 bars"], sel, 28.0, false) {
+            let sel = p.count_in_bars.min(4) as usize;
+            if let Some(i) = widgets::segmented(ui, t, &["Off", "1", "2", "3", "4 bars"], sel, 28.0, false) {
                 out.push(Command::SetCountIn { bars: i as u32, each_pass: None });
             }
             if p.count_in_bars > 0
@@ -983,6 +1004,18 @@ pub fn practice_card(ui: &mut Ui, t: &Theme, v: &PracticeView) -> Vec<Command> {
                 out.push(Command::SetCountIn { bars: p.count_in_bars, each_pass: Some(i == 1) });
             }
         });
+
+        // A moment to get ready before the loop comes round again.
+        label(ui, "BETWEEN PASSES");
+        ui.horizontal(|ui| {
+            const GAPS: [f64; 4] = [0.0, 1.0, 2.0, 4.0];
+            let sel = GAPS.iter().position(|g| *g == p.loop_gap_beats).unwrap_or(GAPS.len());
+            if let Some(i) = widgets::segmented(ui, t, &["No gap", "1 beat", "2 beats", "4 beats"], sel, 28.0, false) {
+                out.push(Command::SetLoopGap { beats: GAPS[i] });
+            }
+        })
+        .response
+        .on_hover_text("Beats of click after each pass of the loop, before it starts again.\nA count-in before every pass takes its place.");
 
         // The part being learnt.
         label(ui, "YOUR PART");
@@ -1059,7 +1092,7 @@ fn chip(ui: &mut Ui, t: &Theme, text: &str, on: bool, color: egui::Color32) -> e
     } else {
         (t.raised, t.text, t.line)
     };
-    ui.painter().rect(r, CornerRadius::same(8), fill, Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
+    ui.painter().rect(r, CornerRadius::same(4), fill, Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
     let dot = Rect::from_center_size(Pos2::new(r.left() + 11.0, r.center().y), Vec2::new(4.0, 12.0));
     ui.painter().rect_filled(dot, CornerRadius::same(2), color);
     ui.painter().text(Pos2::new(r.left() + 20.0, r.center().y), Align2::LEFT_CENTER, text, font, fg);
