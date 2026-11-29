@@ -13,7 +13,8 @@ use starfire_model::{Song, Take, Track};
 /// "9–17" (bars, rounded to a hundredth).
 pub(crate) fn fmt_bar_span(a: f64, b: f64) -> String {
     let r = |x: f64| starfire_engine::fmt_bar((x * 100.0).round() / 100.0);
-    format!("{}–{}", r(a), r(b))
+    // Before bar 1 (the lead-in) there are no bar numbers worth reading.
+    if a < 1.0 - 1e-6 { format!("start–{}", r(b)) } else { format!("{}–{}", r(a), r(b)) }
 }
 
 /// A take's colour on its strip and in the list, by its number.

@@ -1507,7 +1507,7 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
                     // Shift: no snap, like everywhere else in the lanes.
                     let sn = if free { Snap::Off } else { v.snap };
                     let min_len = starfire_engine::section_min_len(sn, bpb);
-                    let (lo, hi, _) = starfire_model::section_edge_range(&s.sections, idx, start, bars as f64 + 1.0, min_len);
+                    let (lo, hi, _) = starfire_model::section_edge_range(&s.sections, idx, start, s.first_line(), bars as f64 + 1.0, min_len);
                     let bar = sn.apply(s.s_to_bar(to_s(pos.y)), bpb).clamp(lo, hi);
                     // The grid it snaps to, around the border, so it's clear where it can land.
                     if let Some(step) = sn.step(bpb) {
@@ -1675,6 +1675,8 @@ enum MenuFor {
     Playhead { bar: f64 },
     /// A section card in the section map.
     Section { name: String },
+    /// A stretch of the section map with no section, at this position.
+    Gap { bar: f64 },
 }
 
 /// Right-click menus: on the playhead, split the section there; on a section card, delete it
@@ -1701,7 +1703,11 @@ fn context_menu(
         let target = if on_playhead(p) {
             Some(MenuFor::Playhead { bar: snap.apply(s.s_to_bar(play_s), s.beats_per_bar).max(1.0) })
         } else if p.x < rect.left() + MAP_W {
-            s.section_at_bar(s.s_to_bar(to_s(p.y))).map(|x| MenuFor::Section { name: x.name.clone() })
+            let bar = s.s_to_bar(to_s(p.y));
+            Some(match s.section_at_bar(bar) {
+                Some(x) => MenuFor::Section { name: x.name.clone() },
+                None => MenuFor::Gap { bar },
+            })
         } else {
             None
         };
@@ -1752,6 +1758,30 @@ fn context_menu(
                 ui.data_mut(|d| d.insert_temp(name_id, name.clone()));
                 if split {
                     actions.push(Action::Run(Command::SplitSection { at_bar: bar.into(), name: name.trim().to_string(), snap: Snap::Off }));
+                    ui.data_mut(|d| d.remove::<MenuFor>(menu_id));
+                    ui.close();
+                }
+            }
+            MenuFor::Gap { bar } => {
+                let bar = *bar;
+                ui.label(RichText::new("New section here").strong());
+                ui.label(if bar < 1.0 { "It takes the lead-in, up to the next section." } else { "It takes the whole stretch that has no section." });
+                let mut name = ui.data(|d| d.get_temp::<String>(name_id)).unwrap_or_default();
+                let field = ui.add(egui::TextEdit::singleline(&mut name).hint_text("New section name").desired_width(260.0));
+                if !field.has_focus() && name.is_empty() {
+                    field.request_focus();
+                }
+                let taken = s.sections.iter().any(|x| x.name.eq_ignore_ascii_case(name.trim()));
+                if taken {
+                    ui.label(format!("There is already a section called “{}”.", name.trim()));
+                }
+                let ok = !name.trim().is_empty() && !taken;
+                let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let add = crate::widgets::hw_button(ui, &crate::theme::FL, "Add section", None, false, 30.0, ok).clicked() || (ok && enter);
+                ui.data_mut(|d| d.insert_temp(name_id, name.clone()));
+                if add {
+                    let at_bar = if bar < 1.0 { 0.0 } else { bar };
+                    actions.push(Action::Run(Command::AddSection { at_bar: at_bar.into(), name: name.trim().to_string() }));
                     ui.data_mut(|d| d.remove::<MenuFor>(menu_id));
                     ui.close();
                 }

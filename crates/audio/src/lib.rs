@@ -301,6 +301,8 @@ pub struct Audio {
     guitar_port: Option<String>,
     /// The MIDI devices connected to the MIDI input.
     midi_ports: Vec<String>,
+    /// The playback ports the outputs were last connected to (left, right).
+    out_ports: Vec<String>,
 }
 
 /// The guitar side of [`Audio::start`]: the tone chain and which capture port to listen to (a
@@ -325,10 +327,14 @@ impl Audio {
     pub fn start(render: Arc<ArcSwap<RenderState>>, transport: Arc<Transport>, frames: u32, guitar: Option<Guitar>, midi: Option<MidiIn>) -> Audio {
         let shared = Arc::new(Shared { xruns: AtomicUsize::new(0), buffer: AtomicU32::new(0), max_ns: AtomicU64::new(0), late: AtomicUsize::new(0), cycles: AtomicU64::new(0), rate: AtomicU32::new(48_000) });
         match Self::try_start(render, transport, frames, shared.clone(), guitar, midi) {
-            Ok((client, device, rate, guitar_port, midi_ports)) => Audio { client: Some(client), shared, device, sample_rate: rate, error: None, guitar_port, midi_ports },
+            Ok((client, device, rate, guitar_port, midi_ports)) => {
+                let mut a = Audio { client: Some(client), shared, device, sample_rate: rate, error: None, guitar_port, midi_ports, out_ports: Vec::new() };
+                a.out_ports = a.connected_outputs();
+                a
+            }
             Err(e) => {
                 log::error!("audio: {e}");
-                Audio { client: None, shared, device: String::new(), sample_rate: 0, error: Some(e.to_string()), guitar_port: None, midi_ports: Vec::new() }
+                Audio { client: None, shared, device: String::new(), sample_rate: 0, error: Some(e.to_string()), guitar_port: None, midi_ports: Vec::new(), out_ports: Vec::new() }
             }
         }
     }
@@ -505,8 +511,55 @@ impl Audio {
             reconnect(c, &src, dst, true)?;
         }
         self.device = d.label;
+        self.out_ports = self.connected_outputs();
         log::info!("playback device → {device}");
         Ok(())
+    }
+
+    /// The ports our outputs are connected to now (left, right).
+    fn connected_outputs(&self) -> Vec<String> {
+        let Some(c) = self.client.as_ref().map(|c| c.as_client()) else { return Vec::new() };
+        ["out_L", "out_R"]
+            .iter()
+            .filter_map(|side| c.port_by_name(&format!("{}:{side}", c.name()))?.get_connections().ok()?.into_iter().next())
+            .collect()
+    }
+
+    /// Puts back connections that were lost: an interface that was unplugged or switched off
+    /// and came back takes its ports with it, and nothing else would connect them again.
+    /// Says what it reconnected, if anything. Cheap enough to call once a second.
+    pub fn heal(&mut self) -> Option<String> {
+        let c = self.client.as_ref()?.as_client();
+        let me = c.name().to_string();
+        let lost = |ours: &str| c.port_by_name(ours).is_some_and(|p| p.get_connections().is_ok_and(|v| v.is_empty()));
+        let there = |theirs: &str| c.port_by_name(theirs).is_some();
+        let mut healed = Vec::new();
+        let guitar = format!("{me}:guitar_in");
+        if let Some(src) = self.guitar_port.as_deref()
+            && lost(&guitar)
+            && there(src)
+            && c.connect_ports_by_name(src, &guitar).is_ok()
+        {
+            healed.push("guitar input");
+        }
+        if self.out_ports.len() == 2 {
+            let mut any = false;
+            for (side, dst) in ["out_L", "out_R"].iter().zip(self.out_ports.iter()) {
+                let ours = format!("{me}:{side}");
+                if lost(&ours) && there(dst) && c.connect_ports_by_name(&ours, dst).is_ok() {
+                    any = true;
+                }
+            }
+            if any {
+                healed.push("playback");
+            }
+        }
+        if healed.is_empty() {
+            return None;
+        }
+        let what = healed.join(" and ");
+        log::info!("reconnected the {what} (the interface came back)");
+        Some(what)
     }
 
     /// Moves the guitar input to another capture port (a name from [`Audio::inputs`]), live.

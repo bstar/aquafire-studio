@@ -299,6 +299,10 @@ pub enum Command {
     /// (default: the nearest beat). The first part keeps its name; the second part is a new
     /// section called `name`.
     SplitSection { at_bar: Pos, name: String, #[serde(default)] snap: Snap },
+    /// Make a section called `name` out of the stretch with no section that holds `at_bar`:
+    /// from the section before it (or the song's first sample) to the section after it (or the
+    /// song's end). Bar 0 is the lead-in before bar 1.
+    AddSection { at_bar: Pos, name: String },
     /// Move the start or end of the named section to `to_bar`, moved to the nearest `snap` line
     /// (default: the nearest beat). A neighbour that shares that border moves with it.
     MoveSectionEdge { name: String, edge: SectionEdge, to_bar: Pos, #[serde(default)] snap: Snap },
@@ -2208,8 +2212,9 @@ impl Engine {
                         return Err(Error::Invalid(format!("sections “{}” and “{}” overlap", w[0].name, w[1].name)));
                     }
                 }
-                if v.iter().any(|s| s.end_bar <= s.start_bar || s.start_bar < 1.0 || !s.start_bar.is_finite() || !s.end_bar.is_finite()) {
-                    return Err(Error::Invalid("each section needs 1 ≤ start_bar < end_bar".into()));
+                let first = self.song.as_ref().ok_or(Error::NoSong)?.first_line();
+                if v.iter().any(|s| s.end_bar <= s.start_bar || s.start_bar < first - 1e-6 || !s.start_bar.is_finite() || !s.end_bar.is_finite()) {
+                    return Err(Error::Invalid(format!("each section needs start_bar < end_bar, and none can start before the song does ({first:.3})")));
                 }
                 let n = v.len();
                 self.edit(|s| {
@@ -2249,7 +2254,7 @@ impl Engine {
                 if s.sections.iter().any(|x| x.name.eq_ignore_ascii_case(&name)) {
                     return Err(Error::Invalid(format!("there is already a section called “{name}”")));
                 }
-                let bar = snap.apply(s.s_to_bar(t), bpb).max(1.0);
+                let bar = snap.apply(s.s_to_bar(t), bpb).max(s.first_line());
                 let at = fmt_position(bar, bpb);
                 let i = s.sections.iter().position(|x| x.start_bar + 1e-6 < bar && bar < x.end_bar - 1e-6).ok_or_else(|| {
                     Error::Invalid(match s.sections.iter().find(|x| same_line(x.start_bar, bar)) {
@@ -2266,15 +2271,45 @@ impl Engine {
                 })?;
                 format!("Split {} at {at}: {} {}, {name} {}", a.name, a.name, a.span(bpb), b.span(bpb))
             }
+            Command::AddSection { at_bar, name } => {
+                // Bar 0 is the lead-in: anywhere before bar 1.
+                let t = if is_very_start(at_bar) { 0.0 } else { self.pos_s(at_bar)? };
+                let s = self.song.as_ref().ok_or(Error::NoSong)?;
+                let bpb = s.beats_per_bar;
+                let name = name.trim().to_string();
+                if name.is_empty() {
+                    return Err(Error::Invalid("the new section needs a name".into()));
+                }
+                if s.sections.iter().any(|x| x.name.eq_ignore_ascii_case(&name)) {
+                    return Err(Error::Invalid(format!("there is already a section called “{name}”")));
+                }
+                let last = (s.bar_count() as f64 + 1.0).max(s.sections.iter().map(|x| x.end_bar).fold(1.0, f64::max));
+                let bar = s.s_to_bar(t).clamp(s.first_line(), last);
+                if let Some(x) = s.sections.iter().find(|x| x.start_bar - 1e-6 <= bar && bar < x.end_bar - 1e-6) {
+                    return Err(Error::Invalid(format!("{} is already in {}; split that section instead", fmt_position(bar, bpb), x.name)));
+                }
+                let start = s.sections.iter().map(|x| x.end_bar).filter(|e| *e <= bar + 1e-6).fold(s.first_line(), f64::max);
+                let end = s.sections.iter().map(|x| x.start_bar).filter(|a| *a > bar + 1e-6).fold(last, f64::min);
+                if end - start < 1e-6 {
+                    return Err(Error::Invalid("there is no room for a section there".into()));
+                }
+                let sec = self.edit(|song| {
+                    let sec = Section { name: name.clone(), start_bar: start, end_bar: end, note: String::new() };
+                    song.sections.push(sec.clone());
+                    song.sections.sort_by(|a, b| a.start_bar.total_cmp(&b.start_bar));
+                    Ok(sec)
+                })?;
+                format!("New section {name}: {}", sec.span(bpb))
+            }
             Command::MoveSectionEdge { name, edge, to_bar, snap } => {
                 let t = self.pos_s(to_bar)?;
                 let s = self.song.as_ref().ok_or(Error::NoSong)?;
                 let bpb = s.beats_per_bar;
                 let i = s.sections.iter().position(|x| x.name.eq_ignore_ascii_case(name)).ok_or_else(|| Error::NoSection(name.clone()))?;
                 let start = *edge == SectionEdge::Start;
-                let bar = snap.apply(s.s_to_bar(t), bpb).max(1.0);
+                let bar = snap.apply(s.s_to_bar(t), bpb).max(s.first_line());
                 let min_len = section_min_len(*snap, bpb);
-                let (lo, hi, nb) = starfire_model::section_edge_range(&s.sections, i, start, s.bar_count() as f64 + 1.0, min_len);
+                let (lo, hi, nb) = starfire_model::section_edge_range(&s.sections, i, start, s.first_line(), s.bar_count() as f64 + 1.0, min_len);
                 if bar < lo - 1e-6 || bar > hi + 1e-6 {
                     return Err(Error::Invalid(format!(
                         "{}'s {} can go from {} to {}{}",
@@ -2392,8 +2427,9 @@ impl Engine {
                 format!("Click {db:+.0} dB")
             }
             Command::SetLoop { start_bar, end_bar } => {
-                if end_bar <= start_bar || *start_bar < 1.0 || !start_bar.is_finite() || !end_bar.is_finite() {
-                    return Err(Error::Invalid("loop needs 1 ≤ start_bar < end_bar".into()));
+                let first = self.song.as_ref().ok_or(Error::NoSong)?.first_line();
+                if end_bar <= start_bar || *start_bar < first - 1e-6 || !start_bar.is_finite() || !end_bar.is_finite() {
+                    return Err(Error::Invalid("loop needs start_bar < end_bar, and can't start before the song does".into()));
                 }
                 self.set_loop(Some((*start_bar, *end_bar)))?;
                 let bpb = self.song.as_ref().map(|s| s.beats_per_bar).unwrap_or(4);

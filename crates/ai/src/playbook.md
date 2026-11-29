@@ -41,3 +41,7 @@ Guitar
 
 Tempo and bars
 - Songs are at a fixed tempo taken from the stems. Bar 1 is where the band comes in on the grid, which can be several seconds into the audio; bars before it are numbered 0, −1, …
+
+## A stretch with no section
+
+Sections need not cover the song. To give an uncovered stretch a section, use add_section with a position inside it; it takes the whole stretch. The lead-in before bar 1 (count-in, pickup) is at_bar 0. Inside an existing section, use split_section instead.

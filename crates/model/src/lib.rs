@@ -942,6 +942,10 @@ impl Section {
     /// "bars 17–32" when it runs from bar line to bar line, else where it starts and ends:
     /// "bar 16 beat 4 → bar 33" (up to the bar 33 line).
     pub fn span(&self, beats_per_bar: u32) -> String {
+        if self.start_bar < 1.0 - 1e-6 {
+            // Before bar 1 there are no bar numbers worth reading.
+            return format!("lead-in → {}", fmt_position(self.end_bar, beats_per_bar));
+        }
         if is_whole(self.start_bar) && is_whole(self.end_bar) {
             format!("bars {}–{}", self.start_bar.round() as i64, self.end_bar.round() as i64 - 1)
         } else {
@@ -1028,15 +1032,16 @@ impl Snap {
 /// Where section `i`'s start (`start == true`) or end edge can move to, as `(lowest, highest)`
 /// bar positions, and the neighbour that shares that border (it moves with it). Every section
 /// keeps at least `min_len` bars; an edge without a neighbour can't cross into another section or
-/// past `last_bar_line` (the bar line after the song's last bar).
-pub fn section_edge_range(sections: &[Section], i: usize, start: bool, last_bar_line: f64, min_len: f64) -> (f64, f64, Option<usize>) {
+/// past `last_bar_line` (the bar line after the song's last bar), or before `first_line` (the
+/// song's first sample as a bar position: the lead-in before bar 1 can hold a section too).
+pub fn section_edge_range(sections: &[Section], i: usize, start: bool, first_line: f64, last_bar_line: f64, min_len: f64) -> (f64, f64, Option<usize>) {
     let sec = &sections[i];
     if start {
         let prev = i.checked_sub(1);
         match prev {
             Some(p) if same_line(sections[p].end_bar, sec.start_bar) => (sections[p].start_bar + min_len, sec.end_bar - min_len, Some(p)),
             Some(p) => (sections[p].end_bar, sec.end_bar - min_len, None),
-            None => (1.0, sec.end_bar - min_len, None),
+            None => (first_line.min(sec.start_bar), sec.end_bar - min_len, None),
         }
     } else {
         match sections.get(i + 1) {
@@ -1178,6 +1183,11 @@ impl Song {
     /// Bar position (1-based, fractional) of a time.
     pub fn s_to_bar(&self, s: f64) -> f64 {
         (s - self.bar1_offset_s) / self.bar_s() + 1.0
+    }
+    /// The song's first sample as a bar position: 1 when bar 1 starts the audio, lower when
+    /// there is a lead-in before it. Sections can start here.
+    pub fn first_line(&self) -> f64 {
+        self.s_to_bar(0.0).min(1.0)
     }
     /// Number of whole or partial bars that hold audio.
     pub fn bar_count(&self) -> u32 {
@@ -1557,4 +1567,13 @@ mod pan_tests {
         assert_eq!(parse_pan("L200"), Some(-1.0));
         assert_eq!(parse_pan("left"), None);
     }
+    #[test]
+    fn the_first_section_can_start_in_the_lead_in() {
+        let secs = vec![Section { name: "Intro".into(), start_bar: 1.0, end_bar: 13.0, note: String::new() }];
+        let (lo, hi, nb) = section_edge_range(&secs, 0, true, -2.086, 144.0, 1.0);
+        assert_eq!((lo, hi, nb), (-2.086, 12.0, None));
+        let lead = Section { name: "Lead-in".into(), start_bar: -2.086, end_bar: 1.0, note: String::new() };
+        assert_eq!(lead.span(4), "lead-in → bar 1");
+    }
+
 }

@@ -522,6 +522,8 @@ pub struct App {
     tone_squash_db: f32,
     /// Waveforms of recorded takes by (track id, take id), and the song they belong to.
     take_peaks: HashMap<(u32, u32), Arc<Vec<f32>>>,
+    /// The audio each take's waveform was drawn from.
+    take_peaks_of: HashMap<(u32, u32), Arc<starfire_project::Audio>>,
     take_peaks_for: Option<PathBuf>,
     /// The take being written (its number) and where it began (song seconds).
     live_from: Option<(u32, f64)>,
@@ -530,6 +532,8 @@ pub struct App {
     disk: Option<(Instant, Option<f64>)>,
     /// A short confirmation for the status bar ("take 2 recorded").
     info: Option<(String, Instant)>,
+    /// When the audio connections were last checked (lost ones are put back).
+    healed_at: Instant,
 }
 
 /// How long a drum lane's render wash takes to fade once the render is done.
@@ -652,10 +656,12 @@ impl App {
             tone_amp_db: (-120.0, -120.0),
             tone_squash_db: 0.0,
             take_peaks: HashMap::new(),
+            take_peaks_of: HashMap::new(),
             take_peaks_for: None,
             live_from: None,
             add_track: None,
             disk: None,
+            healed_at: Instant::now(),
             info: None,
         };
         if let Some(r) = &app.resume {
@@ -1417,6 +1423,12 @@ impl App {
     }
 
     fn poll_jobs(&mut self) {
+        if self.healed_at.elapsed() > Duration::from_secs(1) {
+            self.healed_at = Instant::now();
+            if let Some(what) = self.audio.heal() {
+                self.info = Some((format!("Reconnected the {what}"), Instant::now()));
+            }
+        }
         while let Ok(d) = self.rx.try_recv() {
             match d {
                 Done::Commands { results, peaks, from_ai } => {
@@ -1713,15 +1725,21 @@ impl App {
             let dir = e.song_dir().map(|p| p.to_path_buf());
             if dir != self.take_peaks_for {
                 self.take_peaks.clear();
+                self.take_peaks_of.clear();
                 self.take_peaks_for = dir;
             }
+            // Deleted takes let go of their audio.
+            self.take_peaks_of.retain(|&(tr, k), _| e.take_audio(tr, k).is_some());
             if let Some(song) = e.song() {
                 for tr in &song.tracks {
                     for k in &tr.takes {
-                        if !self.take_peaks.contains_key(&(tr.id, k.id))
-                            && let Some(a) = e.take_audio(tr.id, k.id)
+                        // Drawn from this very audio? A take's number is reused after a
+                        // delete, and a new tone replaces its sound, so the id is not enough.
+                        if let Some(a) = e.take_audio(tr.id, k.id)
+                            && !self.take_peaks_of.get(&(tr.id, k.id)).is_some_and(|was| Arc::ptr_eq(was, a))
                         {
                             self.take_peaks.insert((tr.id, k.id), Arc::new(lanes::peaks(a)));
+                            self.take_peaks_of.insert((tr.id, k.id), a.clone());
                         }
                     }
                 }
