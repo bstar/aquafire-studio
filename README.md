@@ -2,6 +2,8 @@
 
 A personal Linux DAW for recording albums one part at a time.
 
+![Aquafire Studio: the song's tracks top to bottom on the left, and the selected drum track's kit, microphones and mixer on the right](docs/screenshot.png)
+
 ## Development environment
 
 Everything comes from the Nix flake, so no system packages are needed:
