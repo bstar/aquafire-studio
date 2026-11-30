@@ -15,8 +15,21 @@ const REAMP_VERSION: u32 = 1;
 /// What a take sounds like through `tone` at `bpm` and `level_db`: equal keys, equal sound.
 /// The name, star and notes are not part of it.
 pub fn reamp_key(tone: &Tone, bpm: f64, level_db: f32) -> String {
-    let plain = Tone { name: String::new(), favourite: false, notes: String::new(), ..tone.clone() };
-    let text = format!("{REAMP_VERSION}|{bpm:.4}|{level_db:.2}|{}", serde_json::to_string(&plain).expect("tone serializes"));
+    let mut plain = Tone { name: String::new(), favourite: false, notes: String::new(), ..tone.clone() };
+    // A tube stage that is off sounds like none at all, whatever its knobs say; and a tone
+    // without one keeps the key it had before the stage existed, so its takes are not rendered again.
+    if !plain.tube.on {
+        plain.tube = Default::default();
+    }
+    let mut body = serde_json::to_string(&plain).expect("tone serializes");
+    if !plain.tube.on {
+        let off = format!("\"tube\":{},", serde_json::to_string(&plain.tube).expect("tube serializes"));
+        body = body.replacen(&off, "", 1);
+    } else if plain.tube.kind == mt::TubeKind::default() {
+        // The first kind of tube is the stage as it was before there were kinds: same key.
+        body = body.replacen(",\"kind\":\"kt88\"}", "}", 1);
+    }
+    let text = format!("{REAMP_VERSION}|{bpm:.4}|{level_db:.2}|{body}");
     // FNV-1a: the same on every run and build.
     let h = text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3));
     format!("{h:016x}")
@@ -539,6 +552,12 @@ fn clamp(t: &mut Tone) {
     ph.depth = ph.depth.clamp(0.0, 1.0);
     ph.feedback = ph.feedback.clamp(0.0, 0.9);
     ph.mix = ph.mix.clamp(0.0, 1.0);
+    let tb = &mut t.tube;
+    tb.drive_db = tb.drive_db.clamp(0.0, 24.0);
+    tb.bias = tb.bias.clamp(0.0, 1.0);
+    tb.sag = tb.sag.clamp(0.0, 1.0);
+    tb.body_db = tb.body_db.clamp(0.0, 12.0);
+    tb.mix = tb.mix.clamp(0.0, 1.0);
     t.boost.level_db = t.boost.level_db.clamp(-12.0, 24.0);
     t.boost.tight_hz = t.boost.tight_hz.clamp(20.0, 2000.0);
     t.boost.mid_db = t.boost.mid_db.clamp(-12.0, 12.0);
@@ -609,6 +628,25 @@ mod tests {
         assert_ne!(reamp_key(&tone, 120.0, 0.0), reamp_key(&wider, 120.0, 0.0));
         assert_ne!(reamp_key(&tone, 120.0, 0.0), reamp_key(&tone, 121.0, 0.0));
         assert_ne!(reamp_key(&tone, 120.0, 0.0), reamp_key(&tone, 120.0, -6.0));
+        // A tube stage that is off is no stage: its knobs do not change the key. On, it does.
+        let mut tubed = tone.clone();
+        tubed.tube.drive_db = 18.0;
+        assert_eq!(reamp_key(&tone, 120.0, 0.0), reamp_key(&tubed, 120.0, 0.0));
+        tubed.tube.on = true;
+        assert_ne!(reamp_key(&tone, 120.0, 0.0), reamp_key(&tubed, 120.0, 0.0));
+    }
+
+    #[test]
+    fn a_tone_without_a_tube_stage_keeps_the_key_it_had_before_the_stage_existed() {
+        // The key of the default tone at 120 bpm, heard at 0 dB, worked out before the tube
+        // stage was added: takes recorded then must not be rendered again.
+        let text = serde_json::to_string(&Tone { name: String::new(), ..Tone::default() }).unwrap();
+        assert!(text.contains("\"tube\":{"), "the tone file keeps the stage's settings");
+        let off = format!("\"tube\":{},", serde_json::to_string(&Tone::default().tube).unwrap());
+        assert!(text.contains(&off), "the stage is not the last setting of a tone");
+        let old = format!("{REAMP_VERSION}|{:.4}|{:.2}|{}", 120.0, 0.0, text.replacen(&off, "", 1));
+        let h = old.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3));
+        assert_eq!(reamp_key(&Tone::default(), 120.0, 0.0), format!("{h:016x}"));
     }
 
     #[test]

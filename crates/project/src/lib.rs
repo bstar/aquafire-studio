@@ -247,6 +247,7 @@ pub fn import_zip(zip_path: &Path, album_dir: &Path) -> Result<(PathBuf, Song), 
         master_db: -6.0,
         practice: Default::default(),
         groups: Vec::new(),
+        tempo_sections: Vec::new(),
     };
     song.save(&song_dir)?;
     Ok((song_dir, song))
@@ -289,7 +290,7 @@ mod tests {
     #[test]
     fn titles_and_stem_names() {
         assert_eq!(title_from_zip_name("First Song Stems (121BPM).zip"), "First Song");
-        assert_eq!(title_from_zip_name("Hyperscore (full) Stems (125.00000000000001BPM).zip"), "Hyperscore (full)");
+        assert_eq!(title_from_zip_name("Third Song (full) Stems (125.00000000000001BPM).zip"), "Third Song (full)");
         assert_eq!(title_from_zip_name("Mark Bowen 2.zip"), "Mark Bowen 2");
         assert_eq!(stem_name("0 Lead Vocals.wav"), "Lead Vocals");
         assert_eq!(stem_name("Breed Not Like Me (Cover) (Bass).wav"), "Bass");

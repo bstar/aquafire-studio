@@ -18,6 +18,8 @@ pub struct State {
     pub album: usize,
     /// Narrows the stem zips.
     pub filter: String,
+    /// The stem zips are listed (they are folded away until asked for).
+    pub adding: bool,
     /// An album name being typed: for a new album (None) or for the one being renamed.
     pub naming: Option<(Option<usize>, String)>,
     /// The panel's top right corner: under the song readout.
@@ -28,7 +30,7 @@ pub struct State {
 
 impl Default for State {
     fn default() -> State {
-        State { open: false, album: 0, filter: String::new(), naming: None, at: Pos2::ZERO, button: Rect::NOTHING }
+        State { open: false, album: 0, filter: String::new(), adding: false, naming: None, at: Pos2::ZERO, button: Rect::NOTHING }
     }
 }
 
@@ -211,13 +213,42 @@ pub fn show(ctx: &egui::Context, st: &mut State, v: &View) -> Vec<Action> {
             ui.add_space(8.0);
             let fresh: Vec<&StemZip> = v.zips.iter().filter_map(|g| g.first()).filter(|z| v.lib.place(&z.title).is_none()).collect();
             let low = st.filter.trim().to_lowercase();
-            ui.horizontal(|ui| {
+            // Folded away until asked for (an album with no songs yet shows them).
+            let adding = st.adding || album.songs.is_empty();
+            let head = ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(Vec2::new(14.0, 24.0), Sense::hover());
+                let c = r.center();
+                let pts = if adding {
+                    vec![Pos2::new(c.x - 5.0, c.y - 3.0), Pos2::new(c.x + 5.0, c.y - 3.0), Pos2::new(c.x, c.y + 4.0)]
+                } else {
+                    vec![Pos2::new(c.x - 3.0, c.y - 5.0), Pos2::new(c.x + 4.0, c.y), Pos2::new(c.x - 3.0, c.y + 5.0)]
+                };
+                ui.painter().add(egui::Shape::convex_polygon(pts, t.dim, egui::Stroke::NONE));
                 widgets::card_title(ui, t, &format!("Add a song to {}", album.name));
-                ui.label(RichText::new(format!("{} stem zips not imported yet", fresh.len())).font(fonts::ui(12.0)).color(t.dim)).on_hover_text(format!("Stem zips in {}", v.stems_dir));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add(egui::TextEdit::singleline(&mut st.filter).hint_text("Find a song").desired_width(180.0));
-                });
+                ui.label(RichText::new(format!("{} stem zips not imported yet", fresh.len())).font(fonts::ui(12.0)).color(t.dim));
+                if adding {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add(egui::TextEdit::singleline(&mut st.filter).hint_text("Find a song").desired_width(180.0)).rect.left()
+                    }).inner
+                } else {
+                    f32::INFINITY
+                }
             });
+            // The whole heading opens and closes the list, but for the Find field.
+            if !album.songs.is_empty() {
+                let mut r = head.response.rect;
+                r.max.x = r.max.x.min(head.inner - 8.0);
+                let resp = ui.interact(r, ui.scope_id().with("songs_adding"), Sense::click()).on_hover_text(if adding { "Hide the stem zips".to_string() } else { format!("Show the stem zips in {}", v.stems_dir) });
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if resp.clicked() {
+                    st.adding = !adding;
+                }
+            }
+            if !adding {
+                return;
+            }
             ui.add_space(2.0);
             egui::ScrollArea::vertical().id_salt("songs_zips").max_height((max_h - rows_h - 220.0).max(120.0)).auto_shrink([false, true]).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;

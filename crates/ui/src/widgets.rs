@@ -95,15 +95,21 @@ pub fn menu_item(ui: &mut Ui, t: &Theme, selected: bool, text: impl Into<String>
     resp
 }
 
-/// A toggle with no face: an LED and a label. True when clicked.
+/// A toggle: a pill switch, filled with `color` while on, and a label.
 pub fn toggle(ui: &mut Ui, t: &Theme, text: &str, on: bool, color: Color32) -> Response {
     let g = ui.painter().layout_no_wrap(text.to_string(), fonts::semi(12.0), t.text);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 24.0, 24.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 40.0, 24.0), Sense::click());
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
-        fl::led(p, t, egui::pos2(rect.left() + 8.5, rect.center().y), color, on);
+        let pill = egui::Rect::from_min_size(egui::pos2(rect.left() + 2.0, rect.center().y - 7.5), Vec2::new(28.0, 15.0));
+        let k = ui.ctx().animate_bool_with_time(resp.id, on, 0.1);
+        p.rect_filled(pill.expand(1.0), CornerRadius::same(9), t.c0);
+        p.rect_filled(pill, CornerRadius::same(8), crate::theme::mix(t.c2, color, k));
+        let c = egui::pos2(pill.left() + 7.5 + 13.0 * k, pill.center().y);
+        p.circle_filled(c + Vec2::new(0.0, 1.0), 5.5, Color32::from_black_alpha(90));
+        p.circle_filled(c, 5.5, if on || resp.hovered() { t.bright } else { t.dim });
         let ink = if resp.hovered() { t.bright } else { t.text };
-        p.galley_with_override_text_color(egui::pos2(rect.left() + 20.0, rect.center().y - g.size().y / 2.0), g, ink);
+        p.galley_with_override_text_color(egui::pos2(rect.left() + 37.0, rect.center().y - g.size().y / 2.0), g, ink);
     }
     resp
 }

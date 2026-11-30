@@ -34,7 +34,7 @@ pub(crate) enum UiCmd {
     ToneTab { tab: String },
     ToneLibrary { tab: Option<String>, search: Option<String>, starred_only: Option<bool>, cab_slot: Option<String> },
     ImportList { open: bool },
-    Songs { open: Option<bool>, album: Option<String>, find: Option<String> },
+    Songs { open: Option<bool>, album: Option<String>, find: Option<String>, add: Option<bool> },
     AddTrackForm { open: bool },
     SongWidth { px: f32 },
     CardsHeight { px: Option<f32> },
@@ -76,7 +76,7 @@ pub(crate) enum UiCmd {
     Undo,
 }
 
-const BLOCK_NAMES: [(&str, tone::Block); 12] = [
+const BLOCK_NAMES: [(&str, tone::Block); 13] = [
     ("io", tone::Block::Io),
     ("gate", tone::Block::Gate),
     ("comp", tone::Block::Comp),
@@ -85,6 +85,7 @@ const BLOCK_NAMES: [(&str, tone::Block); 12] = [
     ("pedal", tone::Block::Pedal),
     ("amp", tone::Block::Amp),
     ("eq", tone::Block::Eq),
+    ("tube", tone::Block::Tube),
     ("cab", tone::Block::Cab),
     ("spread", tone::Block::Spread),
     ("echo", tone::Block::Echo),
@@ -338,13 +339,17 @@ impl App {
                     }
                 }
             }
-            UiCmd::Songs { open, album, find } => {
+            UiCmd::Songs { open, album, find, add } => {
                 self.songs_show(open.unwrap_or(true));
                 if let Some(a) = album {
                     self.songs.album = self.albums.find(&a)?;
                 }
                 if let Some(f) = find {
                     self.songs.filter = f;
+                    self.songs.adding = true;
+                }
+                if let Some(a) = add {
+                    self.songs.adding = a;
                 }
             }
             UiCmd::AddTrackForm { open } => {
@@ -611,6 +616,7 @@ impl App {
                     "open": self.songs.open,
                     "album": self.albums.albums.get(self.songs.album).map(|a| a.name.clone()),
                     "find": self.songs.filter,
+                    "add": self.songs.adding,
                 }),
                 "add_track_form": self.add_track.is_some(),
                 "song_width": self.saved.song_w,
@@ -657,6 +663,9 @@ impl App {
                 "device": st.device,
                 "sample_rate": st.sample_rate,
                 "buffer_now": st.buffer,
+                "slowest_callback_us": st.max_callback_us,
+                "late_callbacks": st.late_callbacks,
+                "callbacks": st.callbacks,
                 "glitches": st.xruns,
                 "output": self.audio.output_device(),
                 "outputs": self.audio.outputs().iter().map(|d| json!({ "name": d.name, "label": d.label })).collect::<Vec<_>>(),

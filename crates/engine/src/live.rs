@@ -11,7 +11,7 @@
 //! kept audio instead. Neither is ever dropped on the audio thread ([`retire`]).
 
 use crate::instrument::Raw;
-use crate::render::{PartGain, Pick, RenderClip, RenderState, fade_curve, mix_tracks};
+use crate::render::{PartGain, Pick, RenderClip, RenderState, mix_tracks};
 use crate::tone::{DEVICE_RATE, ToneRig};
 use starfire_devices::ToneProcessor;
 use starfire_model::tone::{Rig, Tone};
@@ -177,13 +177,7 @@ pub(crate) fn mix(state: &RenderState, p0: u64, left: &mut [f32], right: &mut [f
 /// A clip's gain `k` frames in: its level and its fades (as [`mix_tracks`] plays it).
 fn clip_gain(c: &RenderClip, k: u64) -> f32 {
     let mut g = c.gain;
-    if k < c.fade_in {
-        g *= fade_curve(k as f32 / c.fade_in as f32);
-    }
-    let left_to_end = c.len - k;
-    if left_to_end <= c.fade_out {
-        g *= fade_curve((left_to_end - 1) as f32 / c.fade_out as f32);
-    }
+    g *= c.fade_gain(k);
     g
 }
 

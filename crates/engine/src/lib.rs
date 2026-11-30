@@ -330,7 +330,38 @@ pub enum Command {
     Stop,
     /// Split the track's clip at a position. `track` may be "all".
     SplitClip { track: String, bar: Pos },
+    /// Make the song `bars` longer at `at_bar`, on every track: the audio, drum notes, tab,
+    /// takes and sections from there on move later. With `copy_from` the new bars are a copy
+    /// of what plays from that position (to put back a bar that was cut off, or repeat a
+    /// phrase); without it they are empty.
+    InsertBars {
+        at_bar: Pos,
+        bars: f64,
+        #[serde(default)]
+        copy_from: Option<Pos>,
+    },
     /// Remove the audio from `start_bar` to `end_bar`, leaving a gap. `track` may be "all".
+    /// Measures which bars are the same music (at most 32 bars from `from_bar`, default the
+    /// first 16) on `track`, or on the pitched stems together, and how each track opens the
+    /// song. For finding a phrase's length or a bar to stand in for a missing one.
+    CompareBars {
+        #[serde(default)]
+        from_bar: Option<f64>,
+        #[serde(default)]
+        to_bar: Option<f64>,
+        #[serde(default)]
+        track: Option<String>,
+    },
+    /// Slips what sounds from `at` on by `ms` (later when positive) on every track; the bar
+    /// lines and sections stay (see `Song::slip`).
+    SlipAudio { at: Pos, ms: f64 },
+    /// Takes a stretch of time out of every track at once (see `Song::remove_time`).
+    RemoveTime { from: Pos, to: Pos },
+    /// Gives `from`..`to` its own tempo: the click and the ruler follow it there, its first
+    /// beat at `from`. Bar numbers, sections and loops stay on the song's grid.
+    SetTempoSection { from: Pos, to: Pos, bpm: f64 },
+    /// Puts `from`..`to` back on the song's tempo.
+    ClearTempoSection { from: Pos, to: Pos },
     CutRegion { track: String, start_bar: Pos, end_bar: Pos },
     /// Mute (or unmute) the audio from `start_bar` to `end_bar`; the clip stays, silent.
     /// `track` may be "all".
@@ -818,6 +849,8 @@ pub enum Command {
     /// `boost.on|level_db|tight_hz|mid_db`, `phaser.on|rate_hz|depth|feedback|mix`,
     /// `pedal.on|input_db|output_db|level`, `amp.on|input_db|output_db|level` (level is
     /// `raw`, `normalized` or `calibrated`), `eq.on|low_cut_hz|bass_db|mid_db|mid_hz|treble_db|high_cut_hz`,
+    /// `tube.on|drive_db|bias|sag|body_db|mix|kind` (the tube power stage after the EQ: drive 0..24 dB,
+    /// bias 0 smooth..1 gritty, sag 0..1, body 0..12 dB of low resonance, mix 0..1),
     /// `cab.on|blend` (0 = IR A, 1 = IR B), `spread.on|width|time_ms|drift|tone_hz` (the analog
     /// spreader: width 0..1, time 5..40 ms, drift 0..1), `delay.on|beats|feedback|mix|high_cut_hz` (beats:
     /// 0.75 is a dotted eighth), `reverb.on|size|damping|mix`, `favourite`, `notes`. Tone
@@ -871,7 +904,7 @@ fn yes() -> bool {
 impl Command {
     /// Transport and loop commands are not song edits: no undo entry.
     fn is_edit(&self) -> bool {
-        !matches!(self, Command::Locate { .. } | Command::Play | Command::Stop | Command::Arm { .. } | Command::Record | Command::ListenTake { .. } | Command::SetLoop { .. } | Command::LoopSection { .. } | Command::ClearLoop | Command::OpenSong { .. } | Command::NextSong | Command::PreviousSong | Command::NewAlbum { .. } | Command::RenameAlbum { .. } | Command::DeleteAlbum { .. } | Command::MoveSong { .. } | Command::ComparePart { .. } | Command::CompareKit { .. } | Command::KitFocus { .. } | Command::KitListen { .. } | Command::KitMark | Command::Bounce { .. } | Command::DrumChart { .. } | Command::MatchKit { .. }) && !self.is_setting() && !self.is_tone()
+        !matches!(self, Command::Locate { .. } | Command::Play | Command::Stop | Command::Arm { .. } | Command::Record | Command::ListenTake { .. } | Command::SetLoop { .. } | Command::LoopSection { .. } | Command::ClearLoop | Command::OpenSong { .. } | Command::NextSong | Command::PreviousSong | Command::NewAlbum { .. } | Command::RenameAlbum { .. } | Command::DeleteAlbum { .. } | Command::MoveSong { .. } | Command::ComparePart { .. } | Command::CompareKit { .. } | Command::KitFocus { .. } | Command::KitListen { .. } | Command::KitMark | Command::Bounce { .. } | Command::DrumChart { .. } | Command::CompareBars { .. } | Command::MatchKit { .. }) && !self.is_setting() && !self.is_tone()
     }
     /// Guitar tone and rig commands: they need no song and are saved to the tone, not undone.
     pub fn is_tone(&self) -> bool {
@@ -2750,6 +2783,125 @@ impl Engine {
                 let who = self.edit_clips(track, &format!("nothing plays at bar {at} to split"), |c, _| clip_edit::split(c, t))?;
                 format!("{who}: split at bar {at}")
             }
+            Command::InsertBars { at_bar, bars, copy_from } => {
+                if !(*bars > 0.0 && *bars <= 64.0) {
+                    return Err(Error::Invalid("bars is how many to insert: more than 0, at most 64".into()));
+                }
+                let at = self.pos_s(at_bar)?;
+                let from = copy_from.as_ref().map(|p| self.pos_s(p)).transpose()?;
+                let (len, total) = self.song.as_ref().map(|s| (s.bar_s() * bars, s.length_s)).ok_or(Error::NoSong)?;
+                if at < 0.0 || at > total {
+                    return Err(Error::Invalid("at_bar is outside the song".into()));
+                }
+                if let Some(f) = from
+                    && (f < 0.0 || f + len > total + 0.001)
+                {
+                    return Err(Error::Invalid("the bars to copy run past the end of the song".into()));
+                }
+                let was = self.bar_of(at);
+                self.edit(|s| {
+                    s.insert_time(at, len, from);
+                    Ok(())
+                })?;
+                self.recompute_activity();
+                match from {
+                    Some(f) => format!("All tracks: {bars} bar(s) copied from bar {} put in at bar {was}; everything after moved later", self.bar_of(f + if f >= at { len } else { 0.0 })),
+                    None => format!("All tracks: {bars} empty bar(s) put in at bar {was}; everything after moved later"),
+                }
+            }
+            Command::CompareBars { from_bar, to_bar, track } => {
+                let s = self.song.clone().ok_or(Error::NoSong)?;
+                let first = from_bar.unwrap_or(1.0).floor().max(1.0) as i64;
+                let last = to_bar.map_or(first + 15, |b| (b.ceil() as i64 - 1).max(first + 1)).min(first + 31).min(s.bar_count() as i64);
+                if last <= first {
+                    return Err(Error::Invalid("there are not two bars to compare there".into()));
+                }
+                let audio: Vec<u32> = s.tracks.iter().filter(|t| self.audio.contains_key(&t.id)).map(|t| t.id).collect();
+                let ids: Vec<u32> = match track {
+                    Some(n) => vec![Self::find_track(&s, n)?],
+                    None => {
+                        let pitched: Vec<u32> = audio.iter().copied().filter(|id| s.track(*id).is_some_and(|t| matches!(t.role, Role::Bass | Role::Guitar | Role::Keys | Role::Synth | Role::Strings | Role::Other))).collect();
+                        if pitched.is_empty() { audio.clone() } else { pitched }
+                    }
+                };
+                let sr = ids.iter().find_map(|id| self.audio.get(id)).map(|a| a.sample_rate).ok_or_else(|| Error::Invalid("no audio to compare on that track".into()))?;
+                let (t0, bars) = (s.bar_to_s(first as f64), (last - first + 1) as usize);
+                let mut mono = vec![0.0f32; (s.bar_s() * bars as f64 * sr as f64) as usize + 1];
+                for id in &ids {
+                    for (m, x) in mono.iter_mut().zip(self.played_mono(&s, *id, t0, s.bar_s() * bars as f64)) {
+                        *m += x;
+                    }
+                }
+                let like = an::repeats::likeness(&an::repeats::bar_pictures(&mono, sr, s.bar_s() * sr as f64, bars));
+                let names = |ids: &[u32]| ids.iter().map(|id| self.track_name(*id)).collect::<Vec<_>>().join(", ");
+                let mut out = format!("Bars {first}–{last} of {} (1.00 is the same music; under 0.5 is different music; what all these bars share is taken out first):\n", names(&ids));
+                for i in 0..bars {
+                    let mut m: Vec<(usize, f32)> = (0..bars).filter(|j| *j != i && like[i][*j] >= 0.6).map(|j| (j, like[i][j])).collect();
+                    m.sort_by(|a, b| b.1.total_cmp(&a.1));
+                    let best = (0..bars).filter(|j| *j != i).map(|j| like[i][j]).fold(-1.0f32, f32::max);
+                    out += &match m.is_empty() {
+                        true => format!("bar {}: like no other bar here (closest {best:.2})\n", first + i as i64),
+                        false => format!("bar {}: like {}\n", first + i as i64, m.iter().take(6).map(|(j, v)| format!("{} ({v:.2})", first + *j as i64)).collect::<Vec<_>>().join(", ")),
+                    };
+                }
+                out += &format!("How the song opens ({:.3} s before bar 1):\n", s.bar1_offset_s);
+                for id in &audio {
+                    let (a, b) = an::repeats::opening_db(&self.played_mono(&s, *id, 0.0, 2.0), sr);
+                    out += &format!(
+                        "{}: first 30 ms {a:.0} dB, first 2 s {b:.0} dB{}\n",
+                        self.track_name(*id),
+                        if b < -60.0 { ": silent" } else if a > b - 10.0 { ": at full level from the first sample (it starts on the beat, or the audio was cut in mid-sound)" } else { ": comes in after the start" }
+                    );
+                }
+                out
+            }
+            Command::SlipAudio { at, ms } => {
+                let t = self.pos_s(at)?;
+                let total = self.song.as_ref().map(|s| s.length_s).ok_or(Error::NoSong)?;
+                if !(ms.abs() >= 0.5 && ms.abs() <= 500.0) {
+                    return Err(Error::Invalid("ms is how far to slip: 0.5 to 500, negative for earlier".into()));
+                }
+                if t <= 0.0 || t >= total - 1.0 {
+                    return Err(Error::Invalid("at must be inside the song".into()));
+                }
+                let d = ms / 1000.0;
+                self.edit(|s| {
+                    s.slip(t, d);
+                    Ok(())
+                })?;
+                self.recompute_activity();
+                format!("All tracks: everything from {t:.3} s (bar {}) on now sounds {:.1} ms {}; bar lines and sections stayed", self.bar_of(t), ms.abs(), if *ms > 0.0 { "later" } else { "earlier" })
+            }
+            Command::RemoveTime { from, to } => {
+                let (a, b) = self.pos_range(from, to)?;
+                let total = self.song.as_ref().map(|s| s.length_s).ok_or(Error::NoSong)?;
+                if a < -0.001 || b > total + 0.001 || b - a > total - 1.0 {
+                    return Err(Error::Invalid("from and to must be inside the song and leave some of it".into()));
+                }
+                let (a, b) = (a.max(0.0), b.min(total));
+                self.edit(|s| {
+                    s.remove_time(a, b);
+                    Ok(())
+                })?;
+                self.recompute_activity();
+                format!("All tracks: {:.3} s taken out; everything after moved up", b - a)
+            }
+            Command::SetTempoSection { from, to, bpm } => {
+                let (a, b) = self.pos_range(from, to)?;
+                let (a, b) = self.edit(|s| {
+                    s.set_tempo_section(a, b, *bpm).map_err(Error::Invalid)?;
+                    Ok((a.max(0.0), b.min(s.length_s)))
+                })?;
+                format!("{a:.3}–{b:.3} s is at {bpm:.2} BPM: {:.1} beats, the first at {a:.3} s. The click and the ruler follow it there; bar numbers and sections stayed", (b - a) * bpm / 60.0)
+            }
+            Command::ClearTempoSection { from, to } => {
+                let (a, b) = self.pos_range(from, to)?;
+                let n = self.edit(|s| Ok(s.clear_tempo(a, b)))?;
+                if n == 0 {
+                    return Err(Error::Invalid("no tempo section there".into()));
+                }
+                format!("{a:.3}–{b:.3} s is back on the song's tempo")
+            }
             Command::CutRegion { track, start_bar, end_bar } => {
                 let (a, b) = self.pos_range(start_bar, end_bar)?;
                 const NOTHING: &str = "nothing plays there to cut";
@@ -2828,11 +2980,31 @@ impl Engine {
             }
             Command::DeleteClip { track, at_bar } => {
                 let (id, i) = self.clip_at(track, at_bar)?;
+                // A recorded piece goes with every attempt behind it: the takes of its
+                // recording run that no other piece on the track still plays.
+                let mut gone: Vec<(u32, u32)> = Vec::new();
                 self.edit(|song| {
-                    song.track_mut(id).unwrap().clips.get_or_insert_with(Vec::new).remove(i);
+                    let t = song.track_mut(id).unwrap();
+                    let clips = t.clips.get_or_insert_with(Vec::new);
+                    let c = clips.remove(i);
+                    let group = c.take.and_then(|k| t.takes.iter().find(|x| x.id == k)).map(|x| x.group);
+                    if let Some(g) = group {
+                        let used: Vec<u32> = clips.iter().filter_map(|c| c.take).collect();
+                        gone = t.takes.iter().filter(|x| x.group == g && !used.contains(&x.id)).map(|x| (x.id, x.number)).collect();
+                        t.takes.retain(|x| !gone.iter().any(|(id, _)| *id == x.id));
+                    }
                     Ok(())
                 })?;
-                format!("{}: clip deleted", self.track_name(id))
+                if self.audition.is_some_and(|a| a.track == id && gone.iter().any(|(k, _)| *k == a.take)) {
+                    self.audition = None;
+                    self.transport.set_playing(false);
+                }
+                let with = match gone.len() {
+                    0 => String::new(),
+                    1 => format!(", with take {}", gone[0].1),
+                    n => format!(", with its {n} takes"),
+                };
+                format!("{}: clip deleted{with}", self.track_name(id))
             }
             Command::AddTrack { name, kind } => {
                 let name = name.trim();
@@ -3376,7 +3548,9 @@ impl Engine {
                 let s = self.song.clone().ok_or(Error::NoSong)?;
                 let id = self.drum_track(track)?;
                 let src = Self::find_track(&s, recording)?;
-                let audio = self.audio.get(&src).cloned().ok_or_else(|| Error::Invalid(format!("{} has no audio to measure against", self.track_name(src))))?;
+                if !self.audio.contains_key(&src) {
+                    return Err(Error::Invalid(format!("{} has no audio to measure against", self.track_name(src))));
+                }
                 let (tr, rec_tr) = (s.track(id).unwrap(), s.track(src).unwrap());
                 let m = tr.midi.as_ref().unwrap();
                 let starfire_model::Instrument::DrumGizmo { kit } = &m.instrument;
@@ -3391,7 +3565,8 @@ impl Engine {
                 kl.iter_mut().chain(kr.iter_mut()).for_each(|x| *x *= g);
                 // The recording as its track plays it: its fader, both sides.
                 let g = db_to_gain(rec_tr.gain_db);
-                let side = |c: usize| -> Vec<f32> { audio.channels[c.min(audio.channels.len() - 1)].iter().map(|x| x * g).collect() };
+                let played = self.played(&s, src);
+                let side = |c: usize| -> Vec<f32> { played[c.min(played.len() - 1)].iter().map(|x| x * g).collect() };
                 let (rl, rr) = (side(0), side(1));
                 let times: Vec<(f64, u8)> = notes.iter().map(|(f, k, _)| (*f as f64 / sr as f64, *k)).collect();
                 let first = times.iter().map(|x| x.0).fold(f64::INFINITY, f64::min);
@@ -3872,7 +4047,49 @@ impl Engine {
         let audio = self.audio.get(&src).ok_or_else(|| Error::Invalid(format!("{} has no audio to listen to", self.track_name(src))))?;
         let mut p = drums::Params::new(s.bpm, s.bar1_offset_s, s.beats_per_bar);
         p.ride = ride;
-        Ok(drums::transcribe(&audio.channels, audio.sample_rate, &p))
+        Ok(drums::transcribe(&self.played(s, src), audio.sample_rate, &p))
+    }
+
+    /// A track's audio as the song plays it, each channel on its own: where time was cut out
+    /// or slipped, the notes heard in it must land where the song plays them, not where they
+    /// are in the file. Fades and gains are left out.
+    fn played(&self, s: &Song, id: u32) -> Vec<Vec<f32>> {
+        let (Some(a), Some(t)) = (self.audio.get(&id), s.track(id)) else { return vec![] };
+        if t.clips().is_empty() {
+            return a.channels.clone();
+        }
+        let sr = a.sample_rate as f64;
+        let n = (t.clips().iter().map(|c| c.end_s()).fold(0.0, f64::max) * sr) as usize;
+        a.channels
+            .iter()
+            .map(|ch| {
+                let mut out = vec![0.0f32; n];
+                for c in t.clips().iter().filter(|c| !c.mute) {
+                    let (dst, src) = ((c.start_s * sr).round() as usize, (c.src_s * sr).round() as usize);
+                    let len = ((c.len_s * sr).round() as usize).min(n.saturating_sub(dst)).min(ch.len().saturating_sub(src));
+                    out[dst..dst + len].copy_from_slice(&ch[src..src + len]);
+                }
+                out
+            })
+            .collect()
+    }
+
+    /// A track's audio as the song plays it (through its clips; fades and gains left out),
+    /// mixed to mono, from `t0` for `len` seconds.
+    fn played_mono(&self, s: &Song, id: u32, t0: f64, len: f64) -> Vec<f32> {
+        let (Some(a), Some(t)) = (self.audio.get(&id), s.track(id)) else { return vec![] };
+        let sr = a.sample_rate as f64;
+        let mut out = vec![0.0f32; (len * sr) as usize];
+        let whole = [Clip::whole(a.seconds())];
+        let clips = if t.clips.is_some() { t.clips() } else { &whole };
+        for c in clips.iter().filter(|c| !c.mute && c.start_s < t0 + len && c.end_s() > t0) {
+            let (from, to) = (c.start_s.max(t0), c.end_s().min(t0 + len));
+            let (dst, src, n) = (((from - t0) * sr) as usize, ((c.src_s + from - c.start_s) * sr) as usize, ((to - from) * sr) as usize);
+            for i in 0..n.min(out.len().saturating_sub(dst)) {
+                out[dst + i] = a.channels.iter().map(|ch| ch.get(src + i).copied().unwrap_or(0.0)).sum::<f32>() / a.channels.len().max(1) as f32;
+            }
+        }
+        out
     }
 
     fn bar_of(&self, t: f64) -> String {
@@ -4362,7 +4579,10 @@ impl Engine {
         };
         let mut live_drums = Vec::new();
         let sr = s.sample_rate as f64;
-        let grid = render::ClickParams { bar1_frame: s.bar1_offset_s * sr, beat_frames: s.beat_s() * sr, beats_per_bar: s.beats_per_bar, gain: db_to_gain(s.click.gain_db) };
+        let mut grid = render::ClickParams::new(s.bar1_offset_s * sr, s.beat_s() * sr, s.beats_per_bar, db_to_gain(s.click.gain_db));
+        for (slot, r) in grid.sections.iter_mut().zip(&s.tempo_sections) {
+            *slot = (r.from_s * sr, r.to_s * sr, r.beat_s() * sr);
+        }
         let p = &s.practice;
         let on = self.practicing;
         let part_gain = if self.comparing || p.part_db >= 0.0 { 1.0 } else if p.part_db <= starfire_model::PART_OFF_DB { 0.0 } else { db_to_gain(p.part_db) };
@@ -4734,6 +4954,11 @@ fn live_tone_tracks(live: &mut HashMap<u32, live::ToneLive>, reamp: &reamp::Ream
 fn render_clips(clips: &[Clip], file_frames: u64, sr: f64) -> Vec<render::RenderClip> {
     let fr = |s: f64| (s * sr).round().max(0.0) as u64;
     let touches = |a: &Clip, b: &Clip| !a.mute && !b.mute && a.take == b.take && (a.end_s() - b.start_s).abs() < 1e-6 && (a.src_s + a.len_s - b.src_s).abs() < 1e-6 && (a.gain_db - b.gain_db).abs() < 1e-3;
+    // Two clips that meet in song time but not in the file (time was taken out between them,
+    // or put in): the first plays on under the second for the length of the fade, so the join
+    // is a crossfade and not a dip to silence.
+    let meets = |a: &Clip, b: &Clip| !a.mute && !b.mute && a.take == b.take && (a.end_s() - b.start_s).abs() < 1e-6 && !touches(a, b);
+    let cross = |a: &Clip, b: &Clip| fr(a.fade_out_s.max(b.fade_in_s)).max(DECLICK_FRAMES).min(fr(b.len_s));
     clips
         .iter()
         .enumerate()
@@ -4743,6 +4968,16 @@ fn render_clips(clips: &[Clip], file_frames: u64, sr: f64) -> Vec<render::Render
             let len = fr(c.len_s).min(file_frames.saturating_sub(src));
             if len == 0 {
                 return None;
+            }
+            let x_in = (i > 0 && meets(&clips[i - 1], c)).then(|| cross(&clips[i - 1], c));
+            let x_out = clips.get(i + 1).filter(|n| meets(c, n)).map(|n| cross(c, n).min(file_frames.saturating_sub(src + len)));
+            if x_in.is_some() || x_out.is_some_and(|x| x > 0) {
+                let fade_in = x_in.unwrap_or_else(|| if src > 0 { fr(c.fade_in_s).max(DECLICK_FRAMES) } else { fr(c.fade_in_s) });
+                let (len, fade_out) = match x_out {
+                    Some(x) if x > 0 => (len + x, x),
+                    _ => (len, if src + len < file_frames { fr(c.fade_out_s).max(DECLICK_FRAMES) } else { fr(c.fade_out_s) }),
+                };
+                return Some(render::RenderClip { start: fr(c.start_s), src, len, fade_in: fade_in.min(len), fade_out: fade_out.min(len), gain: db_to_gain(c.gain_db), cross_in: x_in.is_some(), cross_out: x_out.is_some_and(|x| x > 0) });
             }
             let joined_before = i > 0 && touches(&clips[i - 1], c) && c.fade_in_s == 0.0 && clips[i - 1].fade_out_s == 0.0;
             let joined_after = clips.get(i + 1).is_some_and(|n| touches(c, n) && c.fade_out_s == 0.0 && n.fade_in_s == 0.0);
@@ -4754,7 +4989,7 @@ fn render_clips(clips: &[Clip], file_frames: u64, sr: f64) -> Vec<render::Render
             if !joined_after && src + len < file_frames {
                 fade_out = fade_out.max(DECLICK_FRAMES);
             }
-            Some(render::RenderClip { start: fr(c.start_s), src, len, fade_in: fade_in.min(len), fade_out: fade_out.min(len), gain: db_to_gain(c.gain_db) })
+            Some(render::RenderClip { start: fr(c.start_s), src, len, fade_in: fade_in.min(len), fade_out: fade_out.min(len), gain: db_to_gain(c.gain_db), cross_in: false, cross_out: false })
         })
         .collect()
 }
@@ -4837,6 +5072,7 @@ mod tests {
             master_db: -6.0,
             practice: Default::default(),
             groups: Vec::new(),
+            tempo_sections: Vec::new(),
         }
     }
 
@@ -4918,6 +5154,22 @@ mod tests {
     }
 
     #[test]
+    fn a_tempo_section_is_a_command_and_undoes() {
+        let mut e = Engine::new(std::env::temp_dir().join("starfire-no-album"));
+        e.set_autosave(false);
+        e.song = Some(Arc::new(empty_song()));
+        e.song_dir = Some(std::env::temp_dir());
+        let r = e.execute(Command::SetTempoSection { from: Pos::At("0.5s".into()), to: Pos::At("5s".into()), bpm: 80.0 }, Who::You).unwrap();
+        assert!(r.contains("6.0 beats"), "{r}");
+        assert_eq!(e.song().unwrap().tempo_sections.len(), 1);
+        assert!(e.execute(Command::ClearTempoSection { from: Pos::At("6s".into()), to: Pos::At("7s".into()) }, Who::You).is_err());
+        e.execute(Command::ClearTempoSection { from: Pos::At("0s".into()), to: Pos::At("7s".into()) }, Who::You).unwrap();
+        assert!(e.song().unwrap().tempo_sections.is_empty());
+        e.undo().unwrap();
+        assert_eq!(e.song().unwrap().tempo_sections.len(), 1);
+    }
+
+    #[test]
     fn a_drum_recording_becomes_notes_and_a_chart_shows_them() {
         let mut e = Engine::new(std::env::temp_dir().join("starfire-no-album"));
         e.set_autosave(false);
@@ -4946,6 +5198,16 @@ mod tests {
         assert!(chart.contains("bar 2") && !chart.contains("bar 3") && chart.contains("heard   kick"), "{chart}");
         e.undo();
         assert!(e.song().unwrap().tracks[1].notes().is_empty());
+        // With the first bar of the recording cut out of the song, the notes are what the
+        // song plays: twelve kicks, still on the beats.
+        let mut c = Clip::whole(12.0 - 4.0 * beat);
+        c.src_s = 4.0 * beat;
+        Arc::make_mut(e.song.as_mut().unwrap()).tracks[0].clips = Some(vec![c]);
+        let said = e.execute(Command::TranscribeDrums { from: "Drums".into(), track: "Kit".into(), ride: Some(vec![]), humanize: Some(false), even: None, from_bar: None, to_bar: None }, Who::You).unwrap();
+        assert!(said.contains("12 kick"), "{said}");
+        let s = e.song().unwrap();
+        let first = s.tracks[1].notes()[0].t_s;
+        assert!((first - (bar1 + 0.5)).abs() < 0.01, "{first}");
     }
 
     #[test]
@@ -5148,6 +5410,7 @@ mod tests {
             master_db: -6.0,
             practice: Default::default(),
             groups: Vec::new(),
+            tempo_sections: Vec::new(),
         }));
         e.song_dir = Some(std::env::temp_dir());
         e.execute(Command::AddTrack { name: "Gtr".into(), kind: None }, Who::You).unwrap();
@@ -5182,6 +5445,23 @@ mod tests {
         assert_eq!((t.take_at(9.0), t.take_at(21.0)), (Some(1), Some(4)));
         assert_eq!(e.render.load().tracks.len(), 2, "one render track per take that plays");
         assert!(e.execute(Command::AddTrack { name: "gtr".into(), kind: None }, Who::You).is_err(), "names are unique");
+
+        // Deleting the recorded piece takes every attempt of that run with it.
+        let m = e.execute(Command::DeleteClip { track: "Gtr".into(), at_bar: 6.0.into() }, Who::You).unwrap();
+        assert!(m.contains("with its 3 takes"), "{m}");
+        let t = e.song().unwrap().track(id).unwrap();
+        assert_eq!(t.takes.iter().map(|k| k.number).collect::<Vec<_>>(), vec![4], "the other run stays");
+        assert_eq!((t.take_at(9.0), t.take_at(21.0)), (None, Some(4)));
+        e.undo();
+        let t = e.song().unwrap().track(id).unwrap();
+        assert_eq!((t.takes.len(), t.take_at(9.0)), (4, Some(1)), "undo brings the piece and its takes back");
+        // Half of a split piece: the take the other half plays stays, the spare attempts go.
+        e.execute(Command::SplitClip { track: "Gtr".into(), bar: 7.0.into() }, Who::You).unwrap();
+        let m = e.execute(Command::DeleteClip { track: "Gtr".into(), at_bar: 8.0.into() }, Who::You).unwrap();
+        assert!(m.contains("with its 2 takes"), "{m}");
+        let t = e.song().unwrap().track(id).unwrap();
+        assert_eq!(t.takes.iter().map(|k| k.number).collect::<Vec<_>>(), vec![1, 4]);
+        assert_eq!((t.take_at(9.0), t.take_at(13.0)), (Some(1), None));
     }
 
     #[test]
@@ -5197,6 +5477,17 @@ mod tests {
         assert_eq!(r[1].fade_out, 0, "the file's own end needs none");
         clip_edit::mute(&mut c, 6.0, 7.0, true);
         assert_eq!(render_clips(&c, 480_000, sr).len(), 3, "the muted clip is left out");
+        // Time taken out: the two sides meet, and the first plays on under the second.
+        let mut c = vec![Clip::whole(10.0)];
+        clip_edit::remove_time(&mut c, 4.0, 5.0);
+        c[0].fade_out_s = 0.005;
+        c[1].fade_in_s = 0.005;
+        let r = render_clips(&c, 480_000, sr);
+        assert_eq!((r[0].len, r[0].fade_out, r[1].start, r[1].fade_in), (192_000 + 240, 240, 192_000, 240), "a crossfade at the join");
+        assert_eq!((r[0].fade_in, r[1].fade_out), (0, 0));
+        assert!(r[0].cross_out && r[1].cross_in && !r[0].cross_in);
+        let (a, b) = (r[0].fade_gain(r[0].len - 120), r[1].fade_gain(120));
+        assert!((a * a + b * b - 1.0).abs() < 0.02, "level power through the join: {a} {b}");
     }
 
     #[test]
@@ -5222,6 +5513,7 @@ mod tests {
             master_db: -6.0,
             practice: Default::default(),
             groups: Vec::new(),
+            tempo_sections: Vec::new(),
         };
         let at = |t: &str| resolve_pos(&s, &Pos::At(t.into())).unwrap();
         assert_eq!(resolve_pos(&s, &Pos::Bar(2.5)).unwrap(), 4.0);
@@ -5454,6 +5746,7 @@ mod tests {
             master_db: -6.0,
             practice: Default::default(),
             groups: Vec::new(),
+            tempo_sections: Vec::new(),
         }));
         let run = |e: &mut Engine, json: &str| e.execute(serde_json::from_str(json).unwrap(), Who::You);
         // Backwards is the same loop, and the section between is inside it.
@@ -5489,6 +5782,7 @@ mod tests {
             master_db: -6.0,
             practice: Default::default(),
             groups: Vec::new(),
+            tempo_sections: Vec::new(),
         }));
         e.song_dir = Some(std::env::temp_dir());
         e.execute(Command::AddTrack { name: "Gtr".into(), kind: None }, Who::You).unwrap();

@@ -933,6 +933,10 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
     let bpb = s.beats_per_bar.max(1);
     let bar_px = body.height() * (s.bar_s() / len) as f32;
     for b in 1..=bars + 1 {
+        // A stretch with its own tempo has its own bar lines.
+        if s.tempo_section_at(s.bar_to_s(b as f64)).is_some() {
+            continue;
+        }
         let y = y_of(s.bar_to_s(b as f64));
         let phrase = (b - 1) % 4 == 0;
         if !phrase && bar_px < 6.0 {
@@ -940,6 +944,12 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
         }
         let y = y.round();
         painter.rect_filled(Rect::from_min_max(Pos2::new(lanes_left, y), Pos2::new(rect.right(), y + 1.0)), CornerRadius::ZERO, Color32::from_black_alpha(56));
+    }
+    for r in &s.tempo_sections {
+        for (_, at) in r.beats().filter(|(k, _)| k % bpb == 0) {
+            let y = y_of(at).round();
+            painter.rect_filled(Rect::from_min_max(Pos2::new(lanes_left, y), Pos2::new(rect.right(), y + 1.0)), CornerRadius::ZERO, Color32::from_black_alpha(56));
+        }
     }
     // Loop band.
     if let Some((a, z)) = v.loop_bars {
@@ -997,7 +1007,28 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
     let beat_px = bar_px / bpb as f32;
     let label_every = if bar_px >= 14.0 { 4 } else { 8 };
     let tick_x = ruler.right() - 1.0;
+    // A stretch with its own tempo: a tinted band with its own bar and beat ticks, and its
+    // tempo where there is room.
+    for r in &s.tempo_sections {
+        let (y0, y1) = (y_of(r.from_s), y_of(r.to_s));
+        painter.rect_filled(Rect::from_min_max(Pos2::new(ruler.left() + 1.0, y0), Pos2::new(ruler.right() - 1.0, y1)), CornerRadius::ZERO, t.accent.gamma_multiply(0.14));
+        let own_beat_px = (y1 - y0) / ((r.to_s - r.from_s) / r.beat_s()) as f32;
+        for (k, at) in r.beats() {
+            let y = y_of(at).floor() + 0.5;
+            if k % bpb == 0 {
+                painter.line_segment([Pos2::new(tick_x - 14.0, y), Pos2::new(tick_x, y)], Stroke::new(1.0, t.accent.gamma_multiply(0.9)));
+            } else if own_beat_px >= 3.0 {
+                painter.line_segment([Pos2::new(tick_x - 4.0, y), Pos2::new(tick_x, y)], Stroke::new(1.0, t.accent.gamma_multiply(0.5)));
+            }
+        }
+        if y1 - y0 >= 13.0 {
+            painter.with_clip_rect(Rect::from_min_max(Pos2::new(ruler.left(), y0), Pos2::new(ruler.right(), y1))).text(Pos2::new(ruler.left() + 4.0, y0 + 2.0), Align2::LEFT_TOP, fmt_bpm(r.bpm), fonts::mono(10.0), t.accent);
+        }
+    }
     for b in 1..=bars + 1 {
+        if s.tempo_section_at(s.bar_to_s(b as f64)).is_some() {
+            continue;
+        }
         let y = y_of(s.bar_to_s(b as f64)).floor() + 0.5;
         let phrase = (b - 1) % 4 == 0;
         if phrase || bar_px >= 4.0 {
@@ -1006,6 +1037,9 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
         }
         if beat_px >= 6.0 && b <= bars {
             for k in 1..bpb {
+                if s.tempo_section_at(s.bar_to_s(b as f64 + k as f64 / bpb as f64)).is_some() {
+                    continue;
+                }
                 let yb = y_of(s.bar_to_s(b as f64 + k as f64 / bpb as f64));
                 painter.line_segment([Pos2::new(tick_x - 3.0, yb), Pos2::new(tick_x, yb)], Stroke::new(1.0, t.dim.gamma_multiply(0.3)));
             }
@@ -1018,7 +1052,8 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
     // Clips: a box per clip, its waveform as one horizontal quad per pixel row (from the peak
     // cache), shaped by its fades. Gaps where audio was cut out stay empty.
     let mut mesh = Mesh::default();
-    let mut strips: Vec<(Rect, String, Color32)> = Vec::new();
+    // A clip that starts below the top of its lane gets a thin cap in the track's colour.
+    let mut caps: Vec<(Rect, Color32)> = Vec::new();
     let rows = body.height().max(1.0) as usize;
     let dt = len / rows as f64;
     for (i, tr) in s.tracks.iter().enumerate() {
@@ -1054,11 +1089,11 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
             let r = Rect::from_min_max(Pos2::new(x0, y_of(from) + 1.0), Pos2::new(x0 + w, body.bottom() - 1.0));
             let k = if dimmed { 0.5 } else { 1.0 };
             lane_painter.rect_filled(r, CornerRadius::same(3), crate::theme::mix(t.bg, color, 0.38 * k));
-            if r.height() >= 28.0 {
-                strips.push((Rect::from_min_max(r.min, Pos2::new(r.right(), r.top() + 13.0)), tr.name.clone(), crate::theme::mix(t.bg, color, k)));
+            if r.top() > body.top() + 3.0 {
+                caps.push((Rect::from_min_max(r.min, Pos2::new(r.right(), r.top() + 2.0)), crate::theme::mix(t.bg, color, k)));
             }
             let tick = crate::theme::mix(color, Color32::WHITE, 0.6);
-            let (top, bottom) = (r.top() + 14.0, r.bottom());
+            let (top, bottom) = (r.top() + 2.0, r.bottom());
             let half = (w * 0.067).max(3.0);
             for n in tr.notes() {
                 let y = y_of(n.t_s);
@@ -1080,13 +1115,8 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
             let radius = CornerRadius::same(3);
             let k = if dimmed { 0.5 } else { 1.0 };
             lane_painter.rect_filled(r, radius, crate::theme::mix(t.bg, ink, if c.mute { 0.14 } else { 0.38 * k }));
-            // Its name on a strip of the colour, when there is room.
-            if r.height() >= 28.0 {
-                let name = match c.take {
-                    Some(k) => tr.takes.iter().find(|x| x.id == k).map(|x| format!("Take {}", x.number)).unwrap_or_else(|| tr.name.clone()),
-                    None => tr.name.clone(),
-                };
-                strips.push((Rect::from_min_max(r.min, Pos2::new(r.right(), r.top() + 13.0)), name, crate::theme::mix(t.bg, ink, if c.mute { 0.45 } else { k })));
+            if r.top() > body.top() + 3.0 && r.height() >= 6.0 {
+                caps.push((Rect::from_min_max(r.min, Pos2::new(r.right(), r.top() + 2.0)), crate::theme::mix(t.bg, ink, if c.mute { 0.45 } else { k })));
             }
             let selected = sel_clip == Some(ci);
             if selected {
@@ -1100,7 +1130,7 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
                 continue;
             };
             let fill = crate::theme::mix(crate::theme::mix(t.bg, ink, 0.38 * k), crate::theme::mix(ink, Color32::WHITE, 0.45), if c.mute { 0.3 } else if dimmed { 0.6 } else { 1.0 });
-            let wave_top = if r.height() >= 28.0 { r.top() + 13.0 } else { r.top() };
+            let wave_top = r.top();
             let row_a = (((c.start_s / len) * rows as f64).floor().max(0.0)) as usize;
             let row_b = (((c.end_s() / len) * rows as f64).ceil() as usize).min(rows);
             for row in row_a..row_b {
@@ -1187,9 +1217,8 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
             }
         }
     }
-    for (r, name, fill) in strips {
+    for (r, fill) in caps {
         lane_painter.rect_filled(r, CornerRadius { nw: 3, ne: 3, sw: 0, se: 0 }, fill);
-        lane_painter.with_clip_rect(r.intersect(lanes_area)).text(Pos2::new(r.left() + 4.0, r.center().y), Align2::LEFT_CENTER, name, fonts::bold(10.0), t.ink);
     }
 
     // Record: a strip per take where a run made more than one (the picked one strong), and the

@@ -1120,7 +1120,36 @@ pub struct Song {
     /// Track groups, in the order their tracks appear.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<Group>,
+    /// Stretches played at another tempo than the song's, in time order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tempo_sections: Vec<TempoSection>,
 }
+
+/// A stretch of the song played at its own tempo (a free intro, a slower bridge). The click and
+/// the ruler follow it there: its first beat is at `from_s` and it counts in the song's metre.
+/// Bar numbers, sections and loops stay on the song's own grid.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TempoSection {
+    pub from_s: f64,
+    pub to_s: f64,
+    pub bpm: f64,
+}
+
+impl TempoSection {
+    pub fn beat_s(&self) -> f64 {
+        60.0 / self.bpm
+    }
+    pub fn holds(&self, s: f64) -> bool {
+        s >= self.from_s && s < self.to_s
+    }
+    /// The times of its beats, each with its number from 0.
+    pub fn beats(&self) -> impl Iterator<Item = (u32, f64)> + '_ {
+        (0u32..).map(|k| (k, self.from_s + k as f64 * self.beat_s())).take_while(|(_, t)| *t < self.to_s - 1e-6)
+    }
+}
+
+/// The most tempo sections a song can have.
+pub const MAX_TEMPO_SECTIONS: usize = 8;
 
 fn default_master_db() -> f32 {
     -6.0
@@ -1176,9 +1205,250 @@ impl Song {
     pub fn bar_s(&self) -> f64 {
         self.beat_s() * self.beats_per_bar as f64
     }
+    /// The tempo section a time falls in, if any.
+    pub fn tempo_section_at(&self, s: f64) -> Option<&TempoSection> {
+        self.tempo_sections.iter().find(|r| r.holds(s))
+    }
+    /// The tempo the click keeps at a time.
+    pub fn bpm_at(&self, s: f64) -> f64 {
+        self.tempo_section_at(s).map_or(self.bpm, |r| r.bpm)
+    }
+    /// Gives `from_s..to_s` its own tempo. It takes the place of whatever tempo sections it
+    /// overlaps.
+    pub fn set_tempo_section(&mut self, from_s: f64, to_s: f64, bpm: f64) -> Result<(), String> {
+        let (a, b) = (from_s.max(0.0), to_s.min(self.length_s));
+        if !(30.0..=300.0).contains(&bpm) {
+            return Err(format!("tempo {bpm} is outside 30–300 BPM"));
+        }
+        if b - a < 60.0 / bpm {
+            return Err("a tempo section needs room for at least one beat".into());
+        }
+        self.clear_tempo(a, b);
+        if self.tempo_sections.len() >= MAX_TEMPO_SECTIONS {
+            return Err(format!("a song can have at most {MAX_TEMPO_SECTIONS} tempo sections"));
+        }
+        self.tempo_sections.push(TempoSection { from_s: a, to_s: b, bpm });
+        self.tempo_sections.sort_by(|x, y| x.from_s.total_cmp(&y.from_s));
+        Ok(())
+    }
+    /// Puts `a..b` back on the song's tempo: tempo sections there go, and one that reaches in
+    /// from outside is cut back (its beats stay where they were). Returns how many changed.
+    pub fn clear_tempo(&mut self, a: f64, b: f64) -> usize {
+        let mut out = Vec::new();
+        let mut changed = 0;
+        for r in self.tempo_sections.drain(..) {
+            if r.to_s <= a + 1e-9 || r.from_s >= b - 1e-9 {
+                out.push(r);
+                continue;
+            }
+            changed += 1;
+            if r.from_s < a - 1e-9 {
+                out.push(TempoSection { to_s: a, ..r });
+            }
+            if r.to_s > b + 1e-9 {
+                // Keep its beats in place: start the rest on its next beat.
+                let k = ((b - r.from_s) / r.beat_s() - 1e-9).ceil();
+                let from = r.from_s + k * r.beat_s();
+                if r.to_s - from > 1e-6 {
+                    out.push(TempoSection { from_s: from, ..r });
+                }
+            }
+        }
+        self.tempo_sections = out;
+        changed
+    }
+    /// Moves the tempo sections with an edit of the song's time: `f` maps an old time to its
+    /// new one. A section left with no length goes.
+    fn move_tempo(&mut self, f: impl Fn(f64) -> f64) {
+        for r in &mut self.tempo_sections {
+            (r.from_s, r.to_s) = (f(r.from_s), f(r.to_s));
+        }
+        self.tempo_sections.retain(|r| r.to_s - r.from_s > 1e-6);
+    }
+    /// Makes the song `len_s` longer at `at_s`: on every track the audio, drum notes, tab and
+    /// takes from there on move later, and the song's sections stretch or move with them (a
+    /// section that starts exactly at `at_s` grows to take in the new room). With `copy_from_s`
+    /// the new room is filled with a copy of what plays (audio and drum notes) from that time
+    /// on, as it was before the edit; without it the room is empty.
+    pub fn insert_time(&mut self, at_s: f64, len_s: f64, copy_from_s: Option<f64>) {
+        use clip_edit::EPS;
+        let (at_bar, bars) = (self.s_to_bar(at_s), len_s / self.bar_s());
+        let later = |t: f64| if t >= at_s - EPS { t + len_s } else { t };
+        for t in &mut self.tracks {
+            if let Some(clips) = &mut t.clips {
+                let before = clips.clone();
+                clip_edit::split(clips, at_s);
+                for c in clips.iter_mut() {
+                    c.start_s = later(c.start_s);
+                }
+                if let Some(from) = copy_from_s {
+                    let at = clips.iter().position(|c| c.start_s >= at_s - EPS).unwrap_or(clips.len());
+                    let mut copies = Vec::new();
+                    for c in before.iter().filter(|c| c.start_s < from + len_s - EPS && c.end_s() > from + EPS) {
+                        let (a, b) = (c.start_s.max(from), c.end_s().min(from + len_s));
+                        let mut n = c.clone();
+                        n.src_s += a - c.start_s;
+                        n.start_s = at_s + (a - from);
+                        n.len_s = b - a;
+                        // A fade belongs to the edge it was set on.
+                        if a > c.start_s + EPS {
+                            n.fade_in_s = 0.0;
+                        }
+                        if b < c.end_s() - EPS {
+                            n.fade_out_s = 0.0;
+                        }
+                        n.fit_fades();
+                        copies.push(n);
+                    }
+                    clips.splice(at..at, copies);
+                }
+            }
+            for k in &mut t.takes {
+                k.start_s = later(k.start_s);
+            }
+            if let Some(m) = &mut t.midi {
+                let copies: Vec<Note> = copy_from_s.map_or(vec![], |from| m.notes.iter().filter(|n| n.t_s >= from - EPS && n.t_s < from + len_s - EPS).map(|n| Note { t_s: at_s + (n.t_s - from), ..n.clone() }).collect());
+                for n in &mut m.notes {
+                    n.t_s = later(n.t_s);
+                }
+                m.notes.extend(copies);
+                m.notes.sort_by(|a, b| a.t_s.total_cmp(&b.t_s));
+            }
+            if let Some(tab) = &mut t.tab {
+                let later_bar = |b: &mut f64| {
+                    if *b >= at_bar - 1e-6 {
+                        *b += bars;
+                    }
+                };
+                tab.chords.iter_mut().for_each(|c| later_bar(&mut c.bar));
+                tab.parts.iter_mut().flat_map(|p| p.notes.iter_mut()).for_each(|n| later_bar(&mut n.bar));
+            }
+        }
+        for s in &mut self.sections {
+            if s.start_bar > at_bar + 1e-6 {
+                s.start_bar += bars;
+            }
+            if s.end_bar > at_bar + 1e-6 {
+                s.end_bar += bars;
+            }
+        }
+        self.move_tempo(|t| if t > at_s + EPS { t + len_s } else { t });
+        self.length_s += len_s;
+    }
     /// Time of the start of `bar` (1-based; fractional bars allowed).
     pub fn bar_to_s(&self, bar: f64) -> f64 {
         self.bar1_offset_s + (bar - 1.0) * self.bar_s()
+    }
+    /// Slips everything that sounds from `at_s` on by `d` seconds (later when positive) on every
+    /// track, leaving the bar lines, sections and tab where they are: for a recording that
+    /// jumps against its own tempo part-way through. Moving later opens a gap of `d`; the audio
+    /// before it plays on through the gap (a repeat of what follows, so pick a quiet moment
+    /// just before a hit), with 5 ms fades each side of the join. Moving earlier drops the
+    /// audio in `at_s..at_s − d`.
+    pub fn slip(&mut self, at_s: f64, d: f64) {
+        use clip_edit::EPS;
+        const FADE: f64 = 0.005;
+        for t in &mut self.tracks {
+            if let Some(clips) = &mut t.clips {
+                if d > 0.0 {
+                    clip_edit::split(clips, at_s);
+                    for c in clips.iter_mut() {
+                        if c.start_s >= at_s - EPS {
+                            if (c.start_s - at_s).abs() <= EPS {
+                                c.fade_in_s = c.fade_in_s.max(FADE);
+                            }
+                            c.start_s += d;
+                        } else if (c.end_s() - at_s).abs() <= EPS {
+                            c.len_s += d;
+                            c.fade_out_s = c.fade_out_s.max(FADE);
+                        }
+                        c.fit_fades();
+                    }
+                } else {
+                    clip_edit::remove_time(clips, at_s, at_s - d);
+                    for c in clips.iter_mut() {
+                        if (c.start_s - at_s).abs() <= EPS {
+                            c.fade_in_s = c.fade_in_s.max(FADE);
+                        } else if (c.end_s() - at_s).abs() <= EPS {
+                            c.fade_out_s = c.fade_out_s.max(FADE);
+                        }
+                        c.fit_fades();
+                    }
+                }
+            }
+            for k in &mut t.takes {
+                if k.start_s >= at_s - EPS {
+                    k.start_s = (k.start_s + d).max(at_s);
+                }
+            }
+            if let Some(m) = &mut t.midi {
+                if d < 0.0 {
+                    m.notes.retain(|n| !(n.t_s >= at_s - EPS && n.t_s < at_s - d - EPS));
+                }
+                m.notes.iter_mut().filter(|n| n.t_s >= at_s - EPS).for_each(|n| n.t_s += d);
+            }
+        }
+        self.move_tempo(|t| if t >= at_s - EPS { (t + d).max(at_s) } else { t });
+        self.length_s += d;
+    }
+    /// Takes the time `a..b` out of the whole song, the opposite of [`Song::insert_time`]: on
+    /// every track the audio and drum notes there go and everything after moves up; sections
+    /// shrink or move with the music, and time taken from before bar 1 shortens the lead-in
+    /// rather than moving the bar lines against the music. Audio that now opens the song
+    /// part-way through a sound gets a few ms of fade so it doesn't click, and so do the two
+    /// sides of a join in mid-song.
+    pub fn remove_time(&mut self, a: f64, b: f64) {
+        use clip_edit::EPS;
+        let d = b - a;
+        let old = (self.bar1_offset_s,);
+        self.bar1_offset_s -= (b.min(old.0) - a).max(0.0);
+        let up = |t: f64| if t >= b - EPS { t - d } else { t.min(a) };
+        let (off, bar_s) = (self.bar1_offset_s, self.bar_s());
+        let bar = |x: f64| (up(old.0 + (x - 1.0) * bar_s) - off) / bar_s + 1.0;
+        for t in &mut self.tracks {
+            if let Some(clips) = &mut t.clips {
+                clip_edit::remove_time(clips, a, b);
+                if a <= EPS {
+                    for c in clips.iter_mut().filter(|c| c.start_s <= EPS && c.src_s > EPS) {
+                        c.fade_in_s = c.fade_in_s.max(0.005);
+                        c.fit_fades();
+                    }
+                } else {
+                    // A join in mid-song: a few ms of fade each side, or held notes click.
+                    for c in clips.iter_mut() {
+                        if (c.start_s + c.len_s - a).abs() <= EPS {
+                            c.fade_out_s = c.fade_out_s.max(0.005);
+                            c.fit_fades();
+                        } else if (c.start_s - a).abs() <= EPS {
+                            c.fade_in_s = c.fade_in_s.max(0.005);
+                            c.fit_fades();
+                        }
+                    }
+                }
+            }
+            for k in &mut t.takes {
+                k.start_s = up(k.start_s);
+            }
+            if let Some(m) = &mut t.midi {
+                m.notes.retain(|n| !(n.t_s >= a - EPS && n.t_s < b - EPS));
+                m.notes.iter_mut().for_each(|n| n.t_s = up(n.t_s));
+            }
+            if let Some(tab) = &mut t.tab {
+                let gone = |x: f64| { let t = old.0 + (x - 1.0) * bar_s; t >= a - EPS && t < b - EPS };
+                tab.chords.retain(|c| !gone(c.bar));
+                tab.chords.iter_mut().for_each(|c| c.bar = bar(c.bar));
+                for p in &mut tab.parts {
+                    p.notes.retain(|n| !gone(n.bar));
+                    p.notes.iter_mut().for_each(|n| n.bar = bar(n.bar));
+                }
+            }
+        }
+        for s in &mut self.sections {
+            (s.start_bar, s.end_bar) = (bar(s.start_bar), bar(s.end_bar));
+        }
+        self.sections.retain(|s| s.end_bar - s.start_bar > 1e-6);
+        self.move_tempo(up);
+        self.length_s -= d;
     }
     /// Bar position (1-based, fractional) of a time.
     pub fn s_to_bar(&self, s: f64) -> f64 {
@@ -1324,8 +1594,8 @@ impl Song {
     }
 }
 
-/// Parses the BPM out of a stem zip name: "Ride the Light Stems (133BPM).zip" → 133.0,
-/// "Desert Journey Stems (110.99999999999999BPM).zip" → 111.0 (float noise in the name is rounded to
+/// Parses the BPM out of a stem zip name: "First Song Stems (133BPM).zip" → 133.0,
+/// "Second Song Stems (110.99999999999999BPM).zip" → 111.0 (float noise in the name is rounded to
 /// 0.001 BPM).
 pub fn bpm_from_name(name: &str) -> Option<f64> {
     let upper = name.to_uppercase();
@@ -1361,14 +1631,42 @@ mod tests {
             master_db: -6.0,
             practice: Default::default(),
             groups: Vec::new(),
+            tempo_sections: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_stretch_can_have_its_own_tempo() {
+        let mut s = song();
+        s.set_tempo_section(0.5, 5.0, 80.0).unwrap();
+        assert_eq!((s.bpm_at(0.2), s.bpm_at(0.5), s.bpm_at(4.99), s.bpm_at(5.0)), (121.0, 80.0, 80.0, 121.0));
+        let beats: Vec<f64> = s.tempo_sections[0].beats().map(|(_, t)| t).collect();
+        assert_eq!(beats, vec![0.5, 1.25, 2.0, 2.75, 3.5, 4.25], "its beats count from its start");
+        // Bar numbers stay on the song's grid.
+        assert_eq!(s.bar_to_s(1.0), 0.115);
+        // A new one takes the place of what it overlaps; clearing part of one keeps its beats.
+        s.set_tempo_section(10.0, 20.0, 100.0).unwrap();
+        s.set_tempo_section(4.0, 12.0, 90.0).unwrap();
+        let r3 = |x: f64| (x * 1000.0).round() / 1000.0;
+        let got = |s: &Song| s.tempo_sections.iter().map(|r| (r3(r.from_s), r3(r.to_s), r.bpm)).collect::<Vec<_>>();
+        assert_eq!(got(&s), vec![(0.5, 4.0, 80.0), (4.0, 12.0, 90.0), (12.4, 20.0, 100.0)], "100 BPM beats are 0.6 s from 10: the rest starts on the next one");
+        assert_eq!(s.clear_tempo(0.0, 15.1), 3);
+        assert_eq!(got(&s), vec![(15.4, 20.0, 100.0)]);
+        assert!(s.set_tempo_section(1.0, 1.2, 80.0).is_err() && s.set_tempo_section(1.0, 9.0, 500.0).is_err());
+        // Edits of the song's time take it along.
+        s.insert_time(2.0, 1.0, None);
+        assert_eq!(got(&s), vec![(16.4, 21.0, 100.0)]);
+        s.remove_time(0.0, 1.0);
+        assert_eq!(got(&s), vec![(15.4, 20.0, 100.0)]);
+        s.remove_time(15.0, 21.0);
+        assert!(s.tempo_sections.is_empty());
     }
 
     #[test]
     fn bpm_from_zip_names() {
         assert_eq!(bpm_from_name("First Song Stems (121BPM).zip"), Some(121.0));
-        assert_eq!(bpm_from_name("Desert Journey Stems (110.99999999999999BPM).zip"), Some(111.0));
-        assert_eq!(bpm_from_name("Hyperscore (full) Stems (125.00000000000001BPM).zip"), Some(125.0));
+        assert_eq!(bpm_from_name("Second Song Stems (110.99999999999999BPM).zip"), Some(111.0));
+        assert_eq!(bpm_from_name("Third Song (full) Stems (125.00000000000001BPM).zip"), Some(125.0));
         assert_eq!(bpm_from_name("First Song Stems.zip"), None);
         assert_eq!(bpm_from_name("Mark Bowen (Cover) Stems (74BPM).zip"), Some(74.0));
     }
@@ -1396,6 +1694,80 @@ mod tests {
 
     fn total(c: &[Clip]) -> f64 {
         c.iter().map(|c| c.len_s).sum()
+    }
+
+    #[test]
+    fn inserting_a_copied_bar_moves_everything_after_it_later() {
+        let mut s = song();
+        s.bpm = 120.0;
+        s.beats_per_bar = 4;
+        s.bar1_offset_s = 0.5;
+        s.length_s = 100.0;
+        let mut t: Track = serde_json::from_str(r#"{"id":1,"name":"Drums","role":"drums","source":"stem","file":"a.wav","gain_db":0.0,"pan":0.0,"mute":false,"solo":false}"#).unwrap();
+        t.clips = Some(vec![Clip::whole(100.0)]);
+        s.tracks.push(t);
+        s.sections = vec![
+            Section { name: "Intro".into(), start_bar: 1.0, end_bar: 5.0, note: String::new() },
+            Section { name: "Verse".into(), start_bar: 5.0, end_bar: 9.0, note: String::new() },
+        ];
+        // A copy of bar 4 (6.5–8.5 s) goes in at bar 1 (0.5 s).
+        s.insert_time(0.5, 2.0, Some(6.5));
+        let c = s.tracks[0].clips();
+        let got: Vec<(f64, f64, f64)> = c.iter().map(|c| (c.start_s, c.src_s, c.len_s)).collect();
+        assert_eq!(got, vec![(0.0, 0.0, 0.5), (0.5, 6.5, 2.0), (2.5, 0.5, 99.5)]);
+        assert_eq!(s.length_s, 102.0);
+        assert_eq!((s.sections[0].start_bar, s.sections[0].end_bar), (1.0, 6.0));
+        assert_eq!((s.sections[1].start_bar, s.sections[1].end_bar), (6.0, 10.0));
+        // Without a copy the room is empty.
+        s.insert_time(2.5, 2.0, None);
+        let got: Vec<(f64, f64)> = s.tracks[0].clips().iter().map(|c| (c.start_s, c.src_s)).collect();
+        assert_eq!(got, vec![(0.0, 0.0), (0.5, 6.5), (4.5, 0.5)]);
+    }
+
+    #[test]
+    fn slipping_moves_the_audio_after_a_point_and_leaves_the_bars() {
+        let mut s = song();
+        s.bpm = 120.0;
+        s.beats_per_bar = 4;
+        s.length_s = 100.0;
+        let mut t: Track = serde_json::from_str(r#"{"id":1,"name":"Drums","role":"drums","source":"stem","file":"a.wav","gain_db":0.0,"pan":0.0,"mute":false,"solo":false}"#).unwrap();
+        t.clips = Some(vec![Clip::whole(100.0)]);
+        s.tracks.push(t);
+        s.sections = vec![Section { name: "Verse".into(), start_bar: 5.0, end_bar: 30.0, note: String::new() }];
+        s.slip(40.0, 0.25);
+        let got: Vec<(f64, f64, f64)> = s.tracks[0].clips().iter().map(|c| (c.start_s, c.src_s, c.len_s)).collect();
+        // The first clip plays on through the gap; the second starts late with the same audio.
+        assert_eq!(got, vec![(0.0, 0.0, 40.25), (40.25, 40.0, 60.0)]);
+        assert_eq!((s.tracks[0].clips()[0].fade_out_s, s.tracks[0].clips()[1].fade_in_s), (0.005, 0.005));
+        assert_eq!((s.sections[0].start_bar, s.sections[0].end_bar, s.length_s), (5.0, 30.0, 100.25));
+        s.slip(40.0, -0.25);
+        let got: Vec<(f64, f64, f64)> = s.tracks[0].clips().iter().map(|c| (c.start_s, c.src_s, c.len_s)).collect();
+        assert_eq!(got, vec![(0.0, 0.0, 40.0), (40.0, 40.0, 60.0)]);
+    }
+
+    #[test]
+    fn removing_the_lead_in_starts_the_song_on_bar_1() {
+        let mut s = song();
+        s.bpm = 120.0;
+        s.beats_per_bar = 4;
+        s.bar1_offset_s = 0.5;
+        s.length_s = 100.0;
+        let mut t: Track = serde_json::from_str(r#"{"id":1,"name":"Drums","role":"drums","source":"stem","file":"a.wav","gain_db":0.0,"pan":0.0,"mute":false,"solo":false}"#).unwrap();
+        t.clips = Some(vec![Clip::whole(100.0)]);
+        s.tracks.push(t);
+        s.sections = vec![
+            Section { name: "Intro".into(), start_bar: 1.0, end_bar: 5.0, note: String::new() },
+            Section { name: "Verse".into(), start_bar: 5.0, end_bar: 9.0, note: String::new() },
+        ];
+        s.remove_time(0.0, 0.5);
+        let c = &s.tracks[0].clips()[0];
+        assert_eq!((c.start_s, c.src_s, c.len_s, c.fade_in_s), (0.0, 0.5, 99.5, 0.005));
+        assert_eq!((s.bar1_offset_s, s.length_s), (0.0, 99.5));
+        assert_eq!((s.sections[0].start_bar, s.sections[0].end_bar), (1.0, 5.0));
+        // A bar taken out later moves what follows up and shrinks the section it was in.
+        s.remove_time(2.0, 4.0);
+        assert_eq!((s.sections[0].end_bar, s.sections[1].start_bar, s.sections[1].end_bar), (4.0, 4.0, 8.0));
+        assert_eq!(s.length_s, 97.5);
     }
 
     #[test]

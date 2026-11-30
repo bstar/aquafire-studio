@@ -3,7 +3,7 @@
 
 use crate::fonts;
 use crate::theme::Theme;
-use crate::tone::{BLOCKS, Block};
+use crate::tone::{Block, SIGNAL_ORDER};
 use crate::widgets::{self, badge, card};
 use eframe::egui::{self, Color32, CornerRadius, RichText, Ui, Vec2};
 use starfire_engine::Command;
@@ -315,6 +315,7 @@ fn block_label(b: Block) -> &'static str {
         Block::Pedal => "Pedal",
         Block::Amp => "Amp",
         Block::Eq => "EQ",
+        Block::Tube => "Tube",
         Block::Cab => "Cab",
         Block::Echo => "Echo",
         Block::Room => "Room",
@@ -346,9 +347,9 @@ fn tone_card(ui: &mut Ui, v: &View, out: &mut Vec<Action>) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
             // The steps share the card's width.
-            let n = BLOCKS.len() as f32;
+            let n = SIGNAL_ORDER.len() as f32;
             let step_w = ((ui.available_width() - 3.0 * (n - 1.0)) / n).floor().clamp(34.0, 120.0);
-            for b in BLOCKS.iter().copied() {
+            for b in SIGNAL_ORDER.iter().copied() {
                 let on = b.is_on(v.tone);
                 let face = if on { crate::fl::Face::Lit } else { crate::fl::Face::Step };
                 let (r, _) = ui.allocate_exact_size(Vec2::new(step_w, 36.0), egui::Sense::hover());

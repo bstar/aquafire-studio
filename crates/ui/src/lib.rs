@@ -35,6 +35,8 @@ mod tab;
 mod theme;
 mod tone;
 mod track;
+mod knobs;
+mod tubes;
 mod tuner;
 mod update;
 mod widgets;
@@ -724,6 +726,7 @@ impl App {
                 self.songs.album = a;
             }
             self.songs.filter.clear();
+            self.songs.adding = false;
         }
         self.songs.open = open;
     }
@@ -1824,6 +1827,11 @@ impl App {
 
     /// Restarts into a new release build when one has landed and nothing is going on.
     fn maybe_update(&mut self, ctx: &egui::Context) {
+        // A worker that hit a bug while holding the engine leaves the lock marked; without this
+        // every `try_lock` after it would fail and the window would stop following the song.
+        if self.engine.is_poisoned() {
+            self.engine.clear_poison();
+        }
         if ctx.input(|i| !i.events.is_empty() || i.pointer.any_down()) {
             self.last_input = Instant::now();
         }
@@ -2360,7 +2368,13 @@ impl App {
                 } else {
                     (t.raised, "Play (Space)")
                 };
-                if widgets::icon_button(ui, &t, large, fill, t.text, widgets::Glyph::Play, tip).clicked() {
+                let play = widgets::icon_button(ui, &t, large, fill, t.text, widgets::Glyph::Play, tip);
+                if playing {
+                    // A faint green edge while it plays.
+                    let p = ui.painter();
+                    p.rect_stroke(play.rect, CornerRadius::same(4), Stroke::new(1.0, t.ok.gamma_multiply(0.35)), egui::StrokeKind::Inside);
+                }
+                if play.clicked() {
                     self.toggle_play();
                 }
                 let recording = self.snap.recording.is_some();
@@ -2484,9 +2498,14 @@ impl App {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                widgets::group(ui, &t, Vec2::splat(4.0), 3.0, |ui| {
-                    self.settings_pill(ui, &t);
-                    self.devices_pill(ui, &t);
+                // A well only as tall as its buttons, not the whole row.
+                let avail = ui.available_rect_before_wrap();
+                let slot = Rect::from_center_size(avail.center(), Vec2::new(avail.width(), 32.0));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(slot).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
+                    widgets::group(ui, &t, Vec2::splat(4.0), 3.0, |ui| {
+                        self.settings_pill(ui, &t);
+                        self.devices_pill(ui, &t);
+                    });
                 });
                 // The album and the song, in a readout that opens the Songs panel, between
                 // buttons for the song before and after on the album. Dropped when the
@@ -2975,14 +2994,6 @@ impl App {
                     clip_actions = inspector::clip_card(ui, &t, song, sel, self.range_all_tracks);
                     ui.add_space(CARD_GAP);
                 }
-                if self.mode == Mode::Arrange
-                    && let Some(song) = self.snap.song.as_deref()
-                {
-                    section_cmds = inspector::section_card(ui, &t, song, self.play_s(), self.saved.snap);
-                    if !section_cmds.is_empty() || song.section_at_bar(song.s_to_bar(self.play_s())).is_some() {
-                        ui.add_space(CARD_GAP);
-                    }
-                }
                 match self.mode {
                     Mode::Arrange => {
                         let c = inspector::Ctx {
@@ -3001,7 +3012,7 @@ impl App {
                     }
                     Mode::Practice => {
                         if let Some(song) = self.snap.song.as_deref() {
-                            let counting = self.transport.counting_in().map(|f| (f / (song.beat_s() * song.sample_rate as f64)).ceil() as u32);
+                            let counting = self.transport.counting_in().map(|f| (f / (60.0 / song.bpm_at(self.play_s()) * song.sample_rate as f64)).ceil() as u32);
                             let pv = inspector::PracticeView { song, play_s: self.play_s(), loop_bars: self.snap.loop_bars, comparing: self.snap.comparing, counting_in: counting };
                             section_cmds = inspector::practice_card(ui, &t, &pv);
                             if counting.is_some() {
@@ -3039,7 +3050,7 @@ impl App {
                         if let Some(song) = self.snap.song.as_deref() {
                             let st = self.audio.status();
                             let l = starfire_audio::Latency::for_buffer(st.buffer);
-                            let counting = self.transport.counting_in().map(|f| (f / (song.beat_s() * song.sample_rate as f64)).ceil() as u32);
+                            let counting = self.transport.counting_in().map(|f| (f / (60.0 / song.bpm_at(self.play_s()) * song.sample_rate as f64)).ceil() as u32);
                             let rv = record::View {
                                 t: &t,
                                 song,

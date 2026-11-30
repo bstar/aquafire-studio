@@ -291,11 +291,30 @@ pub struct RenderClip {
     pub fade_in: u64,
     pub fade_out: u64,
     pub gain: f32,
+    /// The fade in (out) is one half of a crossfade with the clip before (after): shaped to
+    /// keep the loudness level through the join, where a plain fade keeps the amplitude.
+    pub cross_in: bool,
+    pub cross_out: bool,
 }
 
 impl RenderClip {
+    /// The fades' gain at frame `k` of the clip.
+    #[inline]
+    pub fn fade_gain(&self, k: u64) -> f32 {
+        let mut g = 1.0;
+        if k < self.fade_in {
+            let x = fade_curve(k as f32 / self.fade_in as f32);
+            g *= if self.cross_in { x.sqrt() } else { x };
+        }
+        let left_to_end = self.len - k;
+        if left_to_end <= self.fade_out {
+            let x = fade_curve((left_to_end - 1) as f32 / self.fade_out as f32);
+            g *= if self.cross_out { x.sqrt() } else { x };
+        }
+        g
+    }
     pub fn whole(frames: u64) -> RenderClip {
-        RenderClip { start: 0, src: 0, len: frames, fade_in: 0, fade_out: 0, gain: 1.0 }
+        RenderClip { start: 0, src: 0, len: frames, fade_in: 0, fade_out: 0, gain: 1.0, cross_in: false, cross_out: false }
     }
 }
 
@@ -362,13 +381,7 @@ pub(crate) fn mix_tracks(state: &RenderState, p0: u64, left: &mut [f32], right: 
                 if let Some(p) = pg {
                     g *= (p.g0 + p.step * (f - p0) as f32).max(0.0);
                 }
-                if k < c.fade_in {
-                    g *= fade_curve(k as f32 / c.fade_in as f32);
-                }
-                let left_to_end = c.len - k;
-                if left_to_end <= c.fade_out {
-                    g *= fade_curve((left_to_end - 1) as f32 / c.fade_out as f32);
-                }
+                g *= c.fade_gain(k);
                 let s = (c.src + k) as usize;
                 let i = (f - p0) as usize;
                 if let Some(&x) = l_src.get(s) {
@@ -386,6 +399,24 @@ pub struct ClickParams {
     pub beat_frames: f64,
     pub beats_per_bar: u32,
     pub gain: f32,
+    /// Stretches with their own tempo: (first frame, end frame, frames per beat). Their first
+    /// beat is on their first frame. An empty slot has no length.
+    pub sections: [(f64, f64, f64); starfire_model::MAX_TEMPO_SECTIONS],
+}
+
+impl ClickParams {
+    pub fn new(bar1_frame: f64, beat_frames: f64, beats_per_bar: u32, gain: f32) -> Self {
+        ClickParams { bar1_frame, beat_frames, beats_per_bar, gain, sections: [(0.0, 0.0, 0.0); starfire_model::MAX_TEMPO_SECTIONS] }
+    }
+    /// The grid a count-in into `frame` clicks on: where its beats count from and how long
+    /// they are. A stretch with its own tempo that starts within a beat counts as begun.
+    fn grid_toward(&self, frame: f64) -> (f64, f64) {
+        self.sections.iter().find(|(a, b, beat)| b > a && frame >= *a - *beat && frame < *b).map_or((self.bar1_frame, self.beat_frames), |(a, _, beat)| (*a, *beat))
+    }
+    /// How much longer a beat of that grid is than one on the song's own tempo.
+    pub fn stretch_toward(&self, frame: f64) -> f64 {
+        self.grid_toward(frame).1 / self.beat_frames
+    }
 }
 
 /// Playback position and loop, shared between the UI and the audio thread.
@@ -650,13 +681,37 @@ fn overlap_add(state: &RenderState, grain: [u64; 2], phase: u64, l: &mut [f32], 
 
 /// The click at song frame `x` (fractional), with the song playing at `speed`: the click
 /// itself is never slowed, only spaced out.
-fn click_at(c: &ClickParams, frame: f64, speed: f64, sr: f64, before_bar1: bool) -> f32 {
-    let x = frame - c.bar1_frame;
-    if x < 0.0 && !before_bar1 {
+///
+/// The grid runs back before bar 1 as well, so a lead-in (a pickup, a part that starts
+/// early) has its click on the same beats.
+///
+/// A stretch with its own tempo clicks on its own beats, the first where it starts.
+fn click_at(c: &ClickParams, frame: f64, speed: f64, sr: f64) -> f32 {
+    for (a, b, beat) in c.sections.iter().filter(|(a, b, _)| b > a && frame >= *a) {
+        // Its last click rings out past its end.
+        let start = a + ((frame - a) / beat).floor() * beat;
+        if start < *b && (frame < *b || (frame - start) / speed < 0.06 * sr) {
+            return click_on(c, (*a, *beat), frame, speed, sr);
+        }
+    }
+    // A beat of the song's grid just before such a stretch would stumble into its first.
+    let start = c.bar1_frame + ((frame - c.bar1_frame) / c.beat_frames).floor() * c.beat_frames;
+    if c.sections.iter().any(|(a, b, _)| b > a && start < *a && a - start < 0.1 * sr) {
         return 0.0;
     }
-    let beat = (x / c.beat_frames).floor();
-    let since = (x - beat * c.beat_frames) / speed;
+    click_on(c, (c.bar1_frame, c.beat_frames), frame, speed, sr)
+}
+
+/// The click at `frame` on the grid that holds at `at`, carried on past that grid's own ends:
+/// what a count-in into `at` clicks on.
+fn click_toward(c: &ClickParams, at: f64, frame: f64, speed: f64, sr: f64) -> f32 {
+    click_on(c, c.grid_toward(at), frame, speed, sr)
+}
+
+fn click_on(c: &ClickParams, (first, beat_frames): (f64, f64), frame: f64, speed: f64, sr: f64) -> f32 {
+    let x = frame - first;
+    let beat = (x / beat_frames).floor();
+    let since = (x - beat * beat_frames) / speed;
     let accent = (beat as i64).rem_euclid(c.beats_per_bar.max(1) as i64) == 0;
     click_sample(since, accent, sr) * c.gain
 }
@@ -833,7 +888,7 @@ fn render_song(state: &RenderState, transport: &Transport, left: &mut [f32], rig
     let mut count = f64::from_bits(transport.count_in_left.load(Ordering::Relaxed));
     let mut live = transport.stretch_live.load(Ordering::Relaxed) && speed < 1.0;
     if started {
-        count = state.count_in.map(|c| c.frames).unwrap_or(0.0);
+        count = state.count_in.map(|c| c.frames * c.grid.stretch_toward(transport.position.load(Ordering::Relaxed) as f64)).unwrap_or(0.0);
         live = false;
     }
     if state.count_in.is_none() {
@@ -870,7 +925,7 @@ fn render_song(state: &RenderState, transport: &Transport, left: &mut [f32], rig
             }
             if let Some(ci) = state.count_in {
                 for j in 0..out {
-                    let v = click_at(&ci.grid, head - count + j as f64 * speed, speed, sr, true);
+                    let v = click_toward(&ci.grid, head, head - count + j as f64 * speed, speed, sr);
                     left[i + j] += v;
                     right[i + j] += v;
                 }
@@ -893,7 +948,7 @@ fn render_song(state: &RenderState, transport: &Transport, left: &mut [f32], rig
                 {
                     p = a;
                     if let Some(ci) = state.count_in.filter(|c| c.wrap > 0.0) {
-                        count = ci.wrap;
+                        count = ci.wrap * ci.grid.stretch_toward(p as f64);
                         head = p as f64;
                         continue 'block;
                     }
@@ -917,7 +972,7 @@ fn render_song(state: &RenderState, transport: &Transport, left: &mut [f32], rig
                 }
                 if let Some(c) = state.click {
                     for j in 0..run {
-                        let v = click_at(&c, (p + j as u64) as f64, 1.0, sr, false);
+                        let v = click_at(&c, (p + j as u64) as f64, 1.0, sr);
                         left[i + j] += v;
                         right[i + j] += v;
                     }
@@ -945,7 +1000,7 @@ fn render_song(state: &RenderState, transport: &Transport, left: &mut [f32], rig
             {
                 if let Some(ci) = state.count_in.filter(|c| c.wrap > 0.0) {
                     head = a as f64;
-                    count = ci.wrap;
+                    count = ci.wrap * ci.grid.stretch_toward(head);
                     live = false;
                     continue 'block;
                 }
@@ -964,7 +1019,7 @@ fn render_song(state: &RenderState, transport: &Transport, left: &mut [f32], rig
             overlap_add(state, grain, phase, &mut left[i..i + c], &mut right[i..i + c], part.map(|g| g.at(i)));
             if let Some(ck) = state.click {
                 for j in 0..c {
-                    let v = click_at(&ck, head + j as f64 * speed, speed, sr, false);
+                    let v = click_at(&ck, head + j as f64 * speed, speed, sr);
                     left[i + j] += v;
                     right[i + j] += v;
                 }
@@ -1188,7 +1243,7 @@ mod tests {
     fn clips_place_audio_and_leave_gaps_silent() {
         let mut s = state(1000);
         // File frames 500.. played at song frame 100, for 50 frames; nothing else.
-        s.tracks[0].clips = vec![RenderClip { start: 100, src: 500, len: 50, fade_in: 0, fade_out: 0, gain: 1.0 }];
+        s.tracks[0].clips = vec![RenderClip { start: 100, src: 500, len: 50, fade_in: 0, fade_out: 0, gain: 1.0, cross_in: false, cross_out: false }];
         let t = Transport::default();
         t.set_playing(true);
         let (mut l, mut r) = (vec![0.0; 200], vec![0.0; 200]);
@@ -1201,7 +1256,7 @@ mod tests {
     #[test]
     fn fades_ramp_smoothly_from_and_to_silence() {
         let mut s = state(1000);
-        s.tracks[0].clips = vec![RenderClip { start: 0, src: 0, len: 200, fade_in: 100, fade_out: 50, gain: 1.0 }];
+        s.tracks[0].clips = vec![RenderClip { start: 0, src: 0, len: 200, fade_in: 100, fade_out: 50, gain: 1.0, cross_in: false, cross_out: false }];
         let t = Transport::default();
         t.set_playing(true);
         let (mut l, mut r) = (vec![0.0; 256], vec![0.0; 256]);
@@ -1217,7 +1272,7 @@ mod tests {
     #[test]
     fn clips_play_across_a_loop_wrap() {
         let mut s = state(10_000);
-        s.tracks[0].clips = vec![RenderClip { start: 0, src: 0, len: 120, fade_in: 0, fade_out: 0, gain: 1.0 }];
+        s.tracks[0].clips = vec![RenderClip { start: 0, src: 0, len: 120, fade_in: 0, fade_out: 0, gain: 1.0, cross_in: false, cross_out: false }];
         let t = Transport::default();
         t.set_playing(true);
         t.set_loop(100, 200);
@@ -1286,7 +1341,7 @@ mod tests {
     fn click_accents_bar_starts() {
         let mut s = state(48_000 * 3);
         s.tracks.clear();
-        s.click = Some(ClickParams { bar1_frame: 0.0, beat_frames: 24_000.0, beats_per_bar: 4, gain: 1.0 });
+        s.click = Some(ClickParams::new(0.0, 24_000.0, 4, 1.0));
         let t = Transport::default();
         t.set_playing(true);
         let (mut l, mut r) = (vec![0.0; 48_000], vec![0.0; 48_000]);
@@ -1297,7 +1352,7 @@ mod tests {
     }
 
     fn grid() -> ClickParams {
-        ClickParams { bar1_frame: 0.0, beat_frames: 24_000.0, beats_per_bar: 4, gain: 1.0 }
+        ClickParams::new(0.0, 24_000.0, 4, 1.0)
     }
 
     #[test]
@@ -1463,5 +1518,35 @@ mod tests {
             assert!((g[0] * g[0] + g[1] * g[1] - 2.0).abs() < 1e-5);
         }
         assert_eq!(pan_gains(f32::NAN, false), [1.0, 1.0]);
+    }
+
+    #[test]
+    fn a_stretch_with_its_own_tempo_clicks_on_its_own_beats() {
+        // Song beats every 24 000 frames; from 50 ms after beat 10, three beats of 36 000.
+        let mut c = ClickParams::new(0.0, 24_000.0, 4, 1.0);
+        let a = 242_400.0;
+        c.sections[0] = (a, a + 108_000.0, 36_000.0);
+        let on = |f: f64| click_at(&c, f + 1.0, 1.0, 48_000.0).abs() > 0.0;
+        assert!(on(216_000.0), "the song's own beat before it");
+        assert!(on(a) && on(a + 36_000.0) && on(a + 72_000.0), "its beats count from where it starts");
+        assert!(!on(264_000.0) && !on(288_000.0), "the song's beats are silent inside it");
+        assert!(!on(240_000.0), "a song beat 50 ms before its first beat would stumble into it");
+        assert_eq!(click_at(&c, a + 1.0, 1.0, 48_000.0), click_at(&c, 1.0, 1.0, 48_000.0), "its first beat is an accent");
+        assert!(on(360_000.0) && on(384_000.0), "the song's grid again after it");
+        // A count-in into it is on its tempo, so as many beats long.
+        assert_eq!(c.stretch_toward(a), 1.5);
+        assert_eq!(c.stretch_toward(a - 30_000.0), 1.5, "starting within a beat of it counts as starting in it");
+        assert_eq!(c.stretch_toward(100_000.0), 1.0);
+        assert!(click_toward(&c, a, a - 36_000.0 + 1.0, 1.0, 48_000.0).abs() > 0.0, "the beat before its first, on its tempo");
+    }
+
+    #[test]
+    fn the_click_runs_through_the_lead_in_on_the_same_beats() {
+        // Bar 1 is two and a half beats in: the beats before it click too, and the one a
+        // whole bar before bar 1 would be the accent.
+        let c = ClickParams::new(2500.0, 1000.0, 4, 1.0);
+        assert!(click_at(&c, 500.0, 1.0, 48_000.0).abs() > 0.0 || click_at(&c, 501.0, 1.0, 48_000.0).abs() > 0.0, "no click on the beat two before bar 1");
+        assert_eq!(click_at(&c, 1500.0, 1.0, 48_000.0), click_at(&c, 3500.0, 1.0, 48_000.0), "a lead-in beat sounds like the same beat of a later bar");
+        assert_eq!(click_at(&c, 2500.0 - 4000.0, 1.0, 48_000.0), click_at(&c, 2500.0, 1.0, 48_000.0), "a bar before bar 1 is an accent");
     }
 }

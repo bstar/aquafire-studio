@@ -32,6 +32,7 @@ pub enum Block {
     #[default]
     Amp,
     Eq,
+    Tube,
     Cab,
     Echo,
     Room,
@@ -39,8 +40,11 @@ pub enum Block {
 }
 
 /// The chain's blocks in signal order (hotkeys 1–9, then 0).
-/// Spread is last so the number keys of the others stay as they were; it has no key.
-pub const BLOCKS: [Block; 11] = [Block::Gate, Block::Comp, Block::Boost, Block::Phaser, Block::Pedal, Block::Amp, Block::Eq, Block::Cab, Block::Echo, Block::Room, Block::Spread];
+/// Spread and Tube are last so the number keys of the others stay as they were; they have no key.
+pub const BLOCKS: [Block; 12] = [Block::Gate, Block::Comp, Block::Boost, Block::Phaser, Block::Pedal, Block::Amp, Block::Eq, Block::Cab, Block::Echo, Block::Room, Block::Spread, Block::Tube];
+
+/// The same blocks in the order the guitar passes through them.
+pub const SIGNAL_ORDER: [Block; 12] = [Block::Gate, Block::Comp, Block::Boost, Block::Phaser, Block::Pedal, Block::Amp, Block::Eq, Block::Tube, Block::Cab, Block::Spread, Block::Echo, Block::Room];
 
 impl Block {
     /// The tone setting that switches this block on and off.
@@ -53,6 +57,7 @@ impl Block {
             Block::Pedal => "pedal.on",
             Block::Amp => "amp.on",
             Block::Eq => "eq.on",
+            Block::Tube => "tube.on",
             Block::Cab => "cab.on",
             Block::Echo => "delay.on",
             Block::Room => "reverb.on",
@@ -71,6 +76,7 @@ impl Block {
             Block::Pedal => tone.pedal.on && tone.pedal.model.is_some(),
             Block::Amp => tone.amp.on && tone.amp.model.is_some(),
             Block::Eq => tone.eq.on,
+            Block::Tube => tone.tube.on,
             Block::Cab => tone.cab.on && (tone.cab.ir.is_some() || tone.cab.ir_b.is_some()),
             Block::Echo => tone.delay.on,
             Block::Room => tone.reverb.on,
@@ -98,7 +104,7 @@ impl Page {
     pub fn blocks(self) -> &'static [Block] {
         match self {
             Page::Front => &[Block::Gate, Block::Comp, Block::Boost, Block::Phaser, Block::Pedal],
-            Page::Amp => &[Block::Amp, Block::Eq],
+            Page::Amp => &[Block::Amp, Block::Eq, Block::Tube],
             Page::Cab => &[Block::Cab],
             Page::Effects => &[Block::Spread, Block::Echo, Block::Room],
             Page::Chain | Page::Library => &[],
@@ -189,6 +195,11 @@ pub struct View<'a> {
 /// The phaser's colour: between the pedal's magenta and the compressor's blue.
 fn phaser_col(t: &Theme) -> Color32 {
     mix(t.mag, t.blue, 0.5)
+}
+
+/// The tube stage's colour: a warm glow between the amp's and the cab's.
+fn tube_col(t: &Theme) -> Color32 {
+    mix(t.orange, t.accent, 0.5)
 }
 
 fn set(path: &str, v: serde_json::Value) -> Action {
@@ -285,16 +296,9 @@ pub fn knob(ui: &mut Ui, t: &Theme, label: &str, v: f32, lo: f32, hi: f32, defau
     let frac = ((shown - lo) / (hi - lo)).clamp(0.0, 1.0);
     let c = Pos2::new(rect.center().x, rect.top() + S / 2.0);
     let r = S / 2.0 - 6.0;
-    let arc = |a0: f32, a1: f32| -> Vec<Pos2> {
-        let n = 40;
-        (0..=n).map(|i| {
-            let a = (a0 + (a1 - a0) * i as f32 / n as f32).to_radians();
-            Pos2::new(c.x + r * a.cos(), c.y + r * a.sin())
-        }).collect()
-    };
+    let zero = (lo < 0.0 && hi > 0.0).then(|| -lo / (hi - lo));
+    crate::knobs::draw(ui.painter(), t, c, r, frac, zero, color, resp.hovered() || resp.dragged());
     if crate::hw::on() {
-        let zero = (lo < 0.0 && hi > 0.0).then(|| -lo / (hi - lo));
-        hw_knob(ui.painter(), t, c, r, frac, zero, resp.hovered() || resp.dragged());
         let p = ui.painter();
         let g = crate::hw::engrave_galley(p, t, label, 10.0);
         crate::hw::engrave(p, t, Pos2::new(c.x - g.size().x / 2.0, rect.top() + S + 8.0), label, 10.0);
@@ -302,70 +306,9 @@ pub fn knob(ui: &mut Ui, t: &Theme, label: &str, v: f32, lo: f32, hi: f32, defau
         return out;
     }
     let p = ui.painter();
-    p.add(Shape::line(arc(135.0, 405.0), Stroke::new(7.0, t.line)));
-    if frac > 0.005 {
-        p.add(Shape::line(arc(135.0, 135.0 + 270.0 * frac), Stroke::new(7.0, color)));
-    }
-    let hot = resp.hovered() || resp.dragged();
-    p.circle_filled(c, S * 0.25, if hot { mix(t.raised, t.bright, 0.08) } else { t.raised });
-    let a = (135.0 + 270.0 * frac).to_radians();
-    p.line_segment([c, Pos2::new(c.x + (r - 18.0) * a.cos(), c.y + (r - 18.0) * a.sin())], Stroke::new(3.0, t.bright));
     p.text(Pos2::new(c.x, rect.top() + S + 8.0), Align2::CENTER_CENTER, label, fonts::ui(12.0), t.dim);
     p.text(Pos2::new(c.x, rect.top() + S + 26.0), Align2::CENTER_CENTER, text, fonts::mono_medium(13.0), t.bright);
     out
-}
-
-/// The knob in the hardware look (BASELINE › Styling › Hardware look › Knobs): tick scale, lit
-/// LED arc, dark knurled body and a metal cap with a pointer.
-fn hw_knob(p: &egui::Painter, t: &Theme, c: Pos2, r: f32, frac: f32, zero: Option<f32>, hot: bool) {
-    // Drawn on the A2 board's 100-unit grid: ticks 44–48.5, arc 39, body 31, knurl 28.5, cap 20.
-    let u = (r + 6.0) / 50.0;
-    let dir = |deg: f32| Vec2::new(deg.to_radians().cos(), deg.to_radians().sin());
-    let led = crate::hw::led_color(t);
-    let tick = mix(t.dim, t.bg, 0.12);
-    for i in 0..=10 {
-        let d = dir(135.0 + 27.0 * i as f32);
-        let r1 = if i % 5 == 0 { 48.5 } else { 47.0 };
-        p.line_segment([c + d * 44.0 * u, c + d * r1 * u], Stroke::new(1.5 * u, tick));
-    }
-    // A knob whose range spans zero lights its arc from zero (the centre for ±24 dB).
-    let from = zero.unwrap_or(0.0);
-    if (frac - from).abs() > 0.005 {
-        let (a0, a1) = (135.0 + 270.0 * from, 135.0 + 270.0 * frac);
-        let arc: Vec<Pos2> = (0..=48).map(|i| c + dir(a0 + (a1 - a0) * i as f32 / 48.0) * 39.0 * u).collect();
-        p.add(Shape::line(arc.clone(), Stroke::new(7.0 * u, led.gamma_multiply(0.25))));
-        p.add(Shape::line(arc, Stroke::new(2.5 * u, led)));
-    }
-    // Shadow, then the body: a radial gradient lit from the upper left.
-    let rb = 31.0 * u;
-    p.circle_filled(c + Vec2::new(0.0, 2.0 * u), rb, Color32::from_black_alpha(115));
-    let focal = c + Vec2::new((0.38 - 0.5) * 2.0 * rb, (0.30 - 0.5) * 2.0 * rb);
-    let span = 0.75 * 2.0 * rb;
-    let lift = if hot { 0.03 } else { 0.0 };
-    let (s0, s1, s2) = (crate::hw::tone(t, 0.27 + lift), crate::hw::tone(t, 0.06 + lift), crate::hw::tone(t, -0.42));
-    let body = |q: Pos2| {
-        let f = ((q - focal).length() / span).clamp(0.0, 1.0);
-        if f < 0.55 { mix(s0, s1, f / 0.55) } else { mix(s1, s2, (f - 0.55) / 0.45) }
-    };
-    p.add(disc(c, rb, body));
-    p.circle_stroke(c, rb, Stroke::new(1.0, crate::hw::edge(t)));
-    // Knurling: a ring of short dark grooves.
-    for i in 0..72 {
-        let d = dir(i as f32 * 5.0);
-        p.line_segment([c + d * (28.5 - 1.75) * u, c + d * (28.5 + 1.75) * u], Stroke::new(0.9 * u, Color32::from_rgba_unmultiplied(13, 13, 17, 200)));
-    }
-    // The metal cap: a diagonal brushed gradient.
-    let rc = 20.0 * u;
-    let m = [(0.0, Color32::from_rgb(0xe9, 0xe6, 0xda)), (0.45, Color32::from_rgb(0x9c, 0x9a, 0x92)), (0.55, Color32::from_rgb(0x7d, 0x7b, 0x74)), (1.0, Color32::from_rgb(0xc9, 0xc6, 0xbb))];
-    let cap = |q: Pos2| {
-        let f = (((q.x - (c.x - rc)) + (q.y - (c.y - rc))) / (4.0 * rc)).clamp(0.0, 1.0);
-        let i = m.iter().rposition(|(k, _)| *k <= f).unwrap_or(0).min(m.len() - 2);
-        mix(m[i].1, m[i + 1].1, (f - m[i].0) / (m[i + 1].0 - m[i].0))
-    };
-    p.add(disc(c, rc, cap));
-    p.circle_stroke(c, rc, Stroke::new(0.8 * u, Color32::from_rgb(0x55, 0x54, 0x4e)));
-    let d = dir(135.0 + 270.0 * frac);
-    p.line_segment([c + d * 7.0 * u, c + d * 18.0 * u], Stroke::new(3.0 * u, Color32::from_rgb(0x1a, 0x1a, 0x20)));
 }
 
 /// A filled circle whose colour at each point is `col(point)`.
@@ -542,6 +485,10 @@ fn describe(b: Block, v: &View) -> (String, String, Color32, bool) {
             let (n, s, e) = cap(v.amp, &tn.amp, "Amp");
             (n, s, t.accent, e)
         }
+        Block::Tube => {
+            let tb = &tn.tube;
+            ("Tube".into(), format!("{} · drive {} · sag {:.0}", tb.kind.label(), db(tb.drive_db), tb.sag * 100.0), tube_col(t), false)
+        }
         Block::Eq => {
             let e = &tn.eq;
             let mut parts = Vec::new();
@@ -592,7 +539,7 @@ fn chain(ui: &mut Ui, st: &mut State, v: &View, out: &mut Vec<Action>) {
         const GAP: f32 = 20.0;
         let stages: [Stage; 4] = [
             ("FRONT", "before the amp", t.dim, &[(Block::Gate, 196.0), (Block::Comp, 214.0), (Block::Boost, 196.0), (Block::Phaser, 226.0), (Block::Pedal, 230.0)]),
-            ("AMP", "capture + EQ", t.accent, &[(Block::Amp, 430.0), (Block::Eq, 270.0)]),
+            ("AMP", "capture + EQ + tube", t.accent, &[(Block::Amp, 430.0), (Block::Eq, 270.0), (Block::Tube, 250.0)]),
             ("CAB", "speaker IRs", t.orange, &[(Block::Cab, 430.0)]),
             ("EFFECTS", "after the cab", t.dim, &[(Block::Spread, 250.0), (Block::Echo, 250.0), (Block::Room, 250.0)]),
         ];
@@ -819,6 +766,7 @@ fn editor(ui: &mut Ui, st: &mut State, v: &View, out: &mut Vec<Action>, b: Block
             Block::Pedal => "PEDAL · NAM CAPTURE",
             Block::Amp => "AMP",
             Block::Eq => "EQ · AFTER THE AMP",
+            Block::Tube => "TUBE · POWER STAGE",
             Block::Cab => "CAB · SPEAKER IRS",
             Block::Echo => "ECHO · IN TIME WITH THE SONG",
             Block::Room => "ROOM",
@@ -896,6 +844,21 @@ fn editor(ui: &mut Ui, st: &mut State, v: &View, out: &mut Vec<Action>, b: Block
             }
             Block::Pedal | Block::Amp if crate::hw::on() => amp_unit(ui, b, v, out),
             Block::Pedal | Block::Amp => capture_editor(ui, b, col, v, out),
+            Block::Tube => {
+                let tb = &tn.tube;
+                if let Some(kind) = crate::tubes::show(ui, t, tb, v.levels[2]) {
+                    out.push(set("tube.kind", json!(kind.id())));
+                }
+                ui.add_space(8.0);
+                dim(ui, t, "A tube power stage between the EQ and the cab. Each tube has its own voice. Drive thickens (the level is made up); Bias goes from smooth to gritty; Sag lets hard picking give and recover; Body is the low thump of a speaker on a tube amp.");
+                knob_row(ui, t, col, &[
+                    ("Drive", tb.drive_db, 0.0, 24.0, 6.0, db(tb.drive_db), "tube.drive_db"),
+                    ("Bias", tb.bias, 0.0, 1.0, 0.3, pct(tb.bias), "tube.bias"),
+                    ("Sag", tb.sag, 0.0, 1.0, 0.4, pct(tb.sag), "tube.sag"),
+                    ("Body", tb.body_db, 0.0, 12.0, 2.0, db(tb.body_db), "tube.body_db"),
+                    ("Mix", tb.mix, 0.0, 1.0, 1.0, pct(tb.mix), "tube.mix"),
+                ], out);
+            }
             Block::Eq => {
                 let e = &tn.eq;
                 knob_row(ui, t, col, &[
@@ -1575,7 +1538,27 @@ pub struct InputView<'a> {
     pub gate_open: bool,
 }
 
-fn meter(ui: &mut Ui, t: &Theme, name: &str, dbfs: f32, color: Color32) {
+/// A reading that jitters, shown calmly: what is shown changes only once the new reading has
+/// lasted `dwell_s`, so a level hovering at a threshold does not make the card flicker.
+fn settled<T: Clone + PartialEq + Send + Sync + 'static>(ui: &Ui, key: &'static str, now: T, dwell_s: f64) -> T {
+    let id = ui.scope_id().with(("settled", key));
+    let time = ui.input(|i| i.time);
+    // (shown, the reading waiting to replace it, since when it has been waiting)
+    let (shown, waiting, since): (T, T, f64) = ui.data(|d| d.get_temp(id)).unwrap_or((now.clone(), now.clone(), time));
+    let next = if now == shown {
+        (shown, now, time)
+    } else if now != waiting {
+        (shown, now, time)
+    } else if time - since >= dwell_s {
+        (now.clone(), now, time)
+    } else {
+        (shown, waiting, since)
+    };
+    ui.data_mut(|d| d.insert_temp(id, next.clone()));
+    next.0
+}
+
+fn meter(ui: &mut Ui, t: &Theme, name: &'static str, dbfs: f32, color: Color32) {
     ui.horizontal(|ui| {
         ui.set_height(20.0);
         ui.label(RichText::new(name).font(fonts::semi(11.0)).color(t.dim).extra_letter_spacing(1.0));
@@ -1591,8 +1574,18 @@ fn meter(ui: &mut Ui, t: &Theme, name: &str, dbfs: f32, color: Color32) {
         }
         let mark = x(-12.0);
         p.line_segment([Pos2::new(mark, r.top() - 3.0), Pos2::new(mark, r.bottom() + 3.0)], Stroke::new(2.0, mix(t.bright, t.panel, 0.5)));
-        let txt = if dbfs <= -90.0 { "−∞ dB".to_string() } else { format!("{dbfs:.1} dB").replace('-', "−") };
-        ui.label(RichText::new(txt).font(fonts::mono(12.0)).color(t.bright));
+        // The number: whole dB, the loudest of the last moment, and silence below −60 (hum
+        // and hiss are not worth reading out).
+        let id = ui.scope_id().with(("meter-read", name));
+        let time = ui.input(|i| i.time);
+        let (mut read, mut at): (f32, f64) = ui.data(|d| d.get_temp(id)).unwrap_or((dbfs, time));
+        let whole = dbfs.round();
+        if whole > read || time - at > 0.6 {
+            (read, at) = (whole, time);
+        }
+        ui.data_mut(|d| d.insert_temp(id, (read, at)));
+        let txt = if read <= -60.0 { "  −∞ dB".to_string() } else { format!("{read:>4.0} dB").replace('-', "−") };
+        ui.label(RichText::new(txt).font(fonts::mono(12.0)).color(if read <= -60.0 { t.dim } else { t.bright }));
     });
 }
 
@@ -1625,16 +1618,28 @@ pub fn input_card(ui: &mut Ui, v: &InputView) -> Vec<InputAction> {
         }
         meter(ui, t, "IN ", v.in_db, t.ok);
         meter(ui, t, "OUT", v.out_db, t.accent);
+        // Which advice: a cable with no guitar on it hums somewhere under −45 dB, which is
+        // no signal, not a quiet guitar. Too hot shows at once; the rest only once it has
+        // lasted, so a level at an edge does not flip the line back and forth.
+        let level = if v.in_hold_db > -3.0 {
+            3
+        } else if v.in_hold_db >= -30.0 {
+            2
+        } else if v.in_hold_db >= -45.0 {
+            1
+        } else {
+            0
+        };
+        let level = if level == 3 { level } else { settled(ui, "advice", level, 2.0) };
         let (advice, col) = if v.port.is_none() {
             ("No capture port matched the rig's input. Is the Scarlett on and in Pro Audio?", t.rec)
-        } else if v.in_hold_db < -70.0 {
-            ("No signal. Is the guitar in input 1 with INST on, and its volume up?", t.dim)
-        } else if v.in_hold_db < -30.0 {
-            ("Quiet. Turn the Scarlett's gain knob up until hard playing peaks near the mark.", t.orange)
-        } else if v.in_hold_db > -3.0 {
-            ("Too hot: it'll clip. Turn the Scarlett's gain knob down a little.", t.rec)
         } else {
-            ("Good level: hard playing peaks near the mark (−12 dB).", t.ok)
+            match level {
+                0 => ("No signal. Is the guitar in input 1 with INST on, and its volume up?", t.dim),
+                1 => ("Quiet. Turn the Scarlett's gain knob up until hard playing peaks near the mark.", t.text),
+                3 => ("Too hot: it'll clip. Turn the Scarlett's gain knob down a little.", t.rec),
+                _ => ("Good level: hard playing peaks near the mark (−12 dB).", t.ok),
+            }
         };
         ui.label(RichText::new(advice).font(fonts::ui(13.0)).color(col));
         ui.horizontal(|ui| {
@@ -1660,7 +1665,15 @@ pub fn input_card(ui: &mut Ui, v: &InputView) -> Vec<InputAction> {
             }
             ui.vertical(|ui| {
                 ui.add_space(14.0);
-                let (txt, col) = if v.gate_open { ("Gate open", t.ok) } else { ("Gate closed", t.dim) };
+                // Opening shows at once; closing only after it has stayed closed a while, so
+                // hum chattering at the gate's threshold does not blink the label.
+                let id = ui.scope_id().with("gate-last-open");
+                let time = ui.input(|i| i.time);
+                if v.gate_open {
+                    ui.data_mut(|d| d.insert_temp(id, time));
+                }
+                let open = v.gate_open || ui.data(|d| d.get_temp::<f64>(id)).is_some_and(|at| time - at < 1.5);
+                let (txt, col) = if open { ("Gate open", t.text) } else { ("Gate closed", t.dim) };
                 ui.label(RichText::new(txt).font(fonts::semi(13.0)).color(col));
                 if v.rig.interface_dbu.is_some() && widgets::pill_small(ui, t, "Clear interface level").clicked() {
                     out.push(InputAction::Run(Command::SetInterfaceLevel { dbu: None }));

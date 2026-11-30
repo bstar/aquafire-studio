@@ -43,6 +43,11 @@ pub struct Theme {
     /// A raised face, top to bottom.
     pub b1: Color32,
     pub b2: Color32,
+    /// A control's dark face (buttons, knob bodies), top to bottom, and the darker ground
+    /// under it (a held-in button, a knob's ring, troughs).
+    pub c1: Color32,
+    pub c2: Color32,
+    pub c0: Color32,
     /// A lit step button, top to bottom.
     pub l1: Color32,
     pub l2: Color32,
@@ -88,6 +93,9 @@ pub const FL: Theme = Theme {
     ink: rgb(0x14181a),
     b1: rgb(0x727d84),
     b2: rgb(0x5a656c),
+    c1: rgb(0x3d4249),
+    c2: rgb(0x2d3137),
+    c0: rgb(0x1d2024),
     l1: rgb(0xf2f5f6),
     l2: rgb(0xb4bec4),
     wt: rgb(0x434c52),
@@ -131,16 +139,14 @@ mod tests {
     #[test]
     fn text_is_readable_on_every_surface() {
         let t = FL;
-        for (name, surface) in [("lanes", t.bg), ("window", t.panel), ("column", t.col), ("toolbar", t.tb), ("button", t.b2), ("well", t.well)] {
+        for (name, surface) in [("lanes", t.bg), ("window", t.panel), ("column", t.col), ("toolbar", t.tb), ("button", t.c1), ("well", t.well)] {
             assert!(contrast(t.text, surface) >= 4.5, "text on {name}: {:.2}", contrast(t.text, surface));
             assert!(contrast(t.dim, surface) >= 3.0, "dim on {name}: {:.2}", contrast(t.dim, surface));
         }
-        // A button's face runs from `b1` at its top edge down to `b2`: the lightest point is the floor.
-        assert!(contrast(t.text, t.b1) >= 3.5, "text at the top of a button: {:.2}", contrast(t.text, t.b1));
         assert!(contrast(t.lt, t.lcd) >= 7.0);
         for (name, face) in [("orange", t.accent), ("green", t.ok), ("red", t.rec), ("lit", t.l2)] {
             assert!(contrast(t.ink, face) >= 4.5, "ink on {name}: {:.2}", contrast(t.ink, face));
         }
-        assert!(contrast(t.accent, t.inp) >= 4.5, "orange label on a held-in button");
+        assert!(contrast(t.accent, t.c0) >= 4.5, "orange label on a held-in button");
     }
 }

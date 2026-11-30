@@ -9,7 +9,7 @@ use crate::widgets::{
 };
 use eframe::egui::{self, Align2, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
 use starfire_engine::{Command, Who};
-use starfire_model::{Section, Snap, Song};
+use starfire_model::{Section, Song};
 use starfire_project::StemZip;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -821,105 +821,6 @@ pub fn clip_card(
                 .font(fonts::ui(12.0))
                 .color(t.dim),
         );
-    });
-    out
-}
-
-/// The section under the playhead: rename it, or slice it in two at the bar line nearest the
-/// playhead and name the new part.
-pub fn section_card(ui: &mut Ui, t: &Theme, s: &Song, play_s: f64, snap: Snap) -> Vec<Command> {
-    let mut out = Vec::new();
-    let play_bar = s.s_to_bar(play_s);
-    let Some((k, sec)) = s
-        .sections
-        .iter()
-        .enumerate()
-        .find(|(_, x)| play_bar >= x.start_bar && play_bar < x.end_bar)
-    else {
-        return out;
-    };
-    let field = |ui: &mut Ui, buf: &mut String, hint: &str| {
-        ui.add(
-            egui::TextEdit::singleline(buf)
-                .hint_text(RichText::new(hint).color(t.dim))
-                .font(fonts::ui(13.0))
-                .text_color(t.text)
-                .margin(egui::Margin::symmetric(10, 6))
-                .desired_width(ui.available_width() - 90.0),
-        )
-    };
-    card(ui, t, |ui| {
-        ui.horizontal(|ui| {
-            crate::widgets::card_fold(ui, t, "Section", true);
-            let (r, _) = ui.allocate_exact_size(Vec2::new(5.0, 18.0), Sense::hover());
-            ui.painter()
-                .rect_filled(r, CornerRadius::same(3), crate::lanes::section_color(t, &sec.name, k));
-            ui.label(RichText::new(&sec.name).font(fonts::semi(13.0)).color(t.bright));
-            ui.label(
-                RichText::new(sec.span(s.beats_per_bar))
-                    .font(fonts::mono_medium(12.0))
-                    .color(t.dim),
-            );
-        });
-        if crate::widgets::folded(ui) {
-            return;
-        }
-        // Rename. The buffer follows the section under the playhead.
-        let rename_id = ui.make_persistent_id("section_rename");
-        let mut rename: (String, String) = ui
-            .data(|d| d.get_temp(rename_id))
-            .filter(|(of, _): &(String, String)| of == &sec.name)
-            .unwrap_or_else(|| (sec.name.clone(), sec.name.clone()));
-        ui.horizontal(|ui| {
-            let r = field(ui, &mut rename.1, "Section name");
-            let changed = !rename.1.trim().is_empty() && rename.1.trim() != sec.name;
-            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if changed && (pill(ui, t, "Rename").clicked() || enter) {
-                out.push(Command::RenameSection { from: sec.name.clone(), to: rename.1.trim().to_string() });
-            } else if !changed {
-                pill_later(ui, t, "Rename");
-            }
-        });
-        ui.data_mut(|d| d.insert_temp(rename_id, rename));
-        // Split at the snap line nearest the playhead.
-        let bpb = s.beats_per_bar;
-        let at = snap.apply(play_bar, bpb);
-        if at > sec.start_bar + 1e-6 && at < sec.end_bar - 1e-6 {
-            let first = Section { end_bar: at, ..sec.clone() };
-            let second = Section { start_bar: at, ..sec.clone() };
-            let split_id = ui.make_persistent_id("section_split_name");
-            let mut name: String = ui.data(|d| d.get_temp(split_id)).unwrap_or_default();
-            ui.label(
-                RichText::new(format!(
-                    "Split at {}: {} keeps {}, the new section gets {}",
-                    starfire_model::fmt_position(at, bpb),
-                    sec.name,
-                    first.span(bpb),
-                    second.span(bpb)
-                ))
-                .font(fonts::ui(12.0))
-                .color(t.dim),
-            );
-            ui.horizontal(|ui| {
-                let r = field(ui, &mut name, "New section's name");
-                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if !name.trim().is_empty() {
-                    if pill_accent(ui, t, "Split").clicked() || enter {
-                        out.push(Command::SplitSection { at_bar: at.into(), name: name.trim().to_string(), snap });
-                        name.clear();
-                    }
-                } else {
-                    pill_later(ui, t, "Split");
-                }
-            });
-            ui.data_mut(|d| d.insert_temp(split_id, name));
-        } else {
-            ui.label(
-                RichText::new("To split it, put the playhead inside the section, away from its edges (click or drag it there).")
-                    .font(fonts::ui(12.0))
-                    .color(t.dim),
-            );
-        }
     });
     out
 }

@@ -189,11 +189,11 @@ pub fn button(p: &Painter, t: &Theme, r: Rect, pressed: bool, hovered: bool, fac
             p.extend(gradient(f, rad, |k| mix(a, b, k)));
         }
         (None, false) => {
-            let (a, m, b) = (tone(t, 0.105 + lift), tone(t, 0.085 + lift), tone(t, 0.072 + lift));
-            p.extend(gradient(f, rad, |k| if k < 0.5 { mix(a, m, k * 2.0) } else { mix(m, b, (k - 0.5) * 2.0) }));
+            let (a, b) = (mix(t.c1, WHITE, lift * 3.0), mix(t.c2, WHITE, lift * 3.0));
+            p.extend(gradient(f, rad, |k| mix(a, b, k)));
         }
         (None, true) => {
-            let (a, b) = (tone(t, 0.07 + lift), tone(t, 0.085 + lift));
+            let (a, b) = (mix(t.c0, WHITE, lift * 2.0), mix(mix(t.c0, t.c2, 0.45), WHITE, lift * 2.0));
             p.extend(gradient(f, rad, |k| mix(a, b, k)));
         }
     }

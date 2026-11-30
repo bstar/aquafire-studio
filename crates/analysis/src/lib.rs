@@ -10,6 +10,7 @@
 //! Everything here is pure computation on mono `f32` samples, so it is tested without audio
 //! hardware and runs off the audio thread.
 
+pub mod repeats;
 pub mod drums;
 pub mod kitmatch;
 
@@ -313,11 +314,14 @@ impl Activity {
     }
 
     fn has(&self, role: Role, bars: std::ops::Range<usize>) -> bool {
+        let bars = bars.start.min(self.bars())..bars.end.min(self.bars());
         self.roles.iter().zip(&self.active).any(|(r, a)| *r == role && a[bars.clone()].iter().filter(|x| **x).count() * 2 > bars.len())
     }
 
     /// One-line summary of a bar range for the assistant ("drums bass guitar lead_vocal").
     pub fn describe(&self, bars: std::ops::Range<usize>) -> String {
+        // The song can have grown since this was measured (bars put in, an undo).
+        let bars = bars.start.min(self.bars())..bars.end.min(self.bars());
         let mut v: Vec<String> = Vec::new();
         for (r, a) in self.roles.iter().zip(&self.active) {
             let on = a[bars.clone()].iter().filter(|x| **x).count();
@@ -439,6 +443,13 @@ fn change_note(act: &Activity, prev: std::ops::Range<usize>, cur: std::ops::Rang
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn describing_bars_past_the_measured_end_does_not_panic() {
+        let a = Activity { roles: vec![Role::Drums], active: vec![vec![true; 4]] };
+        assert_eq!(a.describe(2..6), "drums");
+        assert_eq!(a.describe(5..6), "silence");
+    }
 
     /// A kick on every beat 1 and 3, a snare on 2 and 4, hats on eighths: `bars` bars at `bpm`
     /// starting at `offset` seconds.

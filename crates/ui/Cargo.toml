@@ -21,3 +21,4 @@ serde.workspace = true
 serde_json.workspace = true
 log.workspace = true
 jiff = "1"
+png = "0.18"

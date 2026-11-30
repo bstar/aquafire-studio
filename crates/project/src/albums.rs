@@ -242,10 +242,10 @@ mod tests {
         assert_eq!(lib.albums[0].songs, ["A Song", "B Song", "C Song"]);
         assert!(!root.join(FILE).exists(), "loading writes nothing");
 
-        lib.new_album("Altair").unwrap();
-        assert!(lib.new_album("altair").is_err());
-        assert_eq!(lib.move_song("c song", Some("Altair"), None).unwrap(), ("Altair".into(), 1));
-        assert_eq!(lib.move_song("B", Some("altair"), Some(1)).unwrap(), ("Altair".into(), 1));
+        lib.new_album("Second").unwrap();
+        assert!(lib.new_album("second").is_err());
+        assert_eq!(lib.move_song("c song", Some("Second"), None).unwrap(), ("Second".into(), 1));
+        assert_eq!(lib.move_song("B", Some("second"), Some(1)).unwrap(), ("Second".into(), 1));
         lib.save(&root).unwrap();
 
         // A song imported later joins the first album; a deleted folder drops out.
@@ -254,7 +254,7 @@ mod tests {
         let lib = Library::load(&root);
         assert_eq!(lib.albums[0].songs, ["A Song", "D Song"]);
         assert_eq!(lib.albums[1].songs, ["B Song"]);
-        assert_eq!(lib.album_of("B Song").unwrap().name, "Altair");
+        assert_eq!(lib.album_of("B Song").unwrap().name, "Second");
         assert_eq!(lib.neighbour("A Song", 1).as_deref(), Some("D Song"));
         assert_eq!(lib.neighbour("A Song", -1), None);
         assert_eq!(lib.neighbour("D Song", 1), None);

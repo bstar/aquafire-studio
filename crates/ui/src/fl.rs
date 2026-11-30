@@ -53,7 +53,7 @@ pub fn ink(t: &Theme, face: Face) -> Color32 {
         Face::On => t.accent,
         Face::Lit | Face::Tint(_) => t.ink,
         Face::Step => t.dim,
-        Face::Off => mix(t.dim, t.b2, 0.45),
+        Face::Off => mix(t.dim, t.c2, 0.55),
     }
 }
 
@@ -61,19 +61,19 @@ pub fn ink(t: &Theme, face: Face) -> Color32 {
 pub fn button(p: &Painter, t: &Theme, r: Rect, rad: f32, face: Face, hovered: bool) {
     let lift = if hovered { 0.07 } else { 0.0 };
     let (a, b) = match face {
-        Face::Up => (mix(t.b1, WHITE, lift), mix(t.b2, WHITE, lift)),
-        Face::On => (mix(t.inp, WHITE, lift * 0.5), mix(t.well, WHITE, lift * 0.5)),
+        Face::Up => (mix(t.c1, WHITE, lift), mix(t.c2, WHITE, lift)),
+        Face::On => (mix(t.c0, WHITE, lift * 0.4), mix(mix(t.c0, t.c2, 0.45), WHITE, lift * 0.4)),
         Face::Lit => (mix(t.l1, WHITE, lift), mix(t.l2, WHITE, lift)),
-        Face::Step => (mix(t.b2, WHITE, lift), mix(t.well, WHITE, lift)),
+        Face::Step => (mix(mix(t.c2, t.c0, 0.3), WHITE, lift), mix(mix(t.c2, t.c0, 0.6), WHITE, lift)),
         Face::Tint(c) => (mix(c, WHITE, 0.12 + lift), mix(c, BLACK, 0.10)),
-        Face::Off => (mix(t.b2, t.col, 0.35), mix(t.b2, t.col, 0.5)),
+        Face::Off => (mix(t.c2, t.col, 0.45), mix(t.c2, t.col, 0.6)),
     };
     p.extend(gradient(r, rad, |k| mix(a, b, k)));
     match face {
         Face::On => p.extend(inset_top(r, rad, 3.0, 0.55)),
         Face::Off => {}
         _ => {
-            p.line_segment([Pos2::new(r.left() + rad * 0.7, r.top() + 1.5), Pos2::new(r.right() - rad * 0.7, r.top() + 1.5)], Stroke::new(1.0, white(if matches!(face, Face::Lit) { 0.5 } else { 0.2 })));
+            p.line_segment([Pos2::new(r.left() + rad * 0.7, r.top() + 1.5), Pos2::new(r.right() - rad * 0.7, r.top() + 1.5)], Stroke::new(1.0, white(match face { Face::Lit => 0.5, Face::Tint(_) => 0.2, _ => 0.09 })));
         }
     }
     p.rect_stroke(r, cr(rad), Stroke::new(1.0, t.line), StrokeKind::Inside);
@@ -215,7 +215,8 @@ pub fn spaced(p: &Painter, text: &str, font: egui::FontId, color: Color32, spaci
 /// thumb at `pos`. `r` is the trough's row: the trough is centred in it.
 pub fn slider(p: &Painter, t: &Theme, r: Rect, from: f32, pos: f32, fill: Color32, thick: f32, thumb: Vec2) {
     let tr = Rect::from_center_size(r.center(), Vec2::new(r.width(), thick));
-    p.rect_filled(tr, cr(thick / 2.0), t.inp);
+    p.rect_filled(tr.expand(1.5), cr(thick / 2.0 + 1.5), t.c2);
+    p.rect_stroke(tr.expand(1.5), cr(thick / 2.0 + 1.5), Stroke::new(1.0, black(0.22)), StrokeKind::Inside);
     let (a, b) = (from.min(pos), from.max(pos));
     let f = Rect::from_min_max(Pos2::new(tr.left() + tr.width() * a, tr.top()), Pos2::new(tr.left() + tr.width() * b, tr.bottom()));
     if f.width() > 0.5 {
@@ -223,8 +224,12 @@ pub fn slider(p: &Painter, t: &Theme, r: Rect, from: f32, pos: f32, fill: Color3
     }
     let x = (tr.left() + tr.width() * pos).clamp(tr.left() + thumb.x / 2.0, tr.right() - thumb.x / 2.0);
     let th = Rect::from_center_size(Pos2::new(x, tr.center().y), thumb);
-    p.rect_filled(th.translate(Vec2::new(0.0, 1.0)), cr(1.0), black(0.35));
-    p.rect_filled(th, cr(1.0), t.text);
+    // A grey cap with a line across its middle.
+    let th = th.expand2(Vec2::new(1.0, 0.0));
+    p.rect_filled(th.translate(Vec2::new(0.0, 1.5)), cr(2.5), black(0.4));
+    let (a, b) = (mix(t.dim, t.c1, 0.25), mix(t.dim, t.c1, 0.6));
+    p.extend(gradient(th, 2.5, |k| mix(a, b, k)));
+    p.line_segment([Pos2::new(th.center().x, th.top() + 3.0), Pos2::new(th.center().x, th.bottom() - 3.0)], Stroke::new(1.0, black(0.3)));
 }
 
 /// A meter ladder in `r`: `n` segments 1 px apart, lit up to `level` (0..1); the last `hot`
@@ -235,7 +240,12 @@ pub fn meter(p: &Painter, t: &Theme, r: Rect, n: usize, level: f32, hot: usize) 
         let on = level * n as f32 >= i as f32 + 0.5;
         let col = if !on { t.lo } else if i + hot >= n { t.accent } else { t.ok };
         let x = r.left() + i as f32 * (w + 1.0);
-        p.rect_filled(Rect::from_min_max(Pos2::new(x, r.top()), Pos2::new(x + w, r.bottom())), CornerRadius::ZERO, col);
+        let s = Rect::from_min_max(Pos2::new(x, r.top()), Pos2::new(x + w, r.bottom()));
+        let rad = (w.min(r.height()) * 0.4).min(2.0);
+        if on {
+            p.rect_filled(s.expand(1.0), cr(rad + 1.0), col.gamma_multiply(0.22));
+        }
+        p.rect_filled(s, cr(rad), col);
     }
 }
 
