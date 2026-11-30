@@ -1,20 +1,20 @@
-//! `starfire-cli`: the engine without the window.
+//! `aquafire-studio-cli`: the engine without the window.
 //!
 //! ```text
-//! starfire-cli zips [STEMS_DIR]                 list stem zips, preferred first
-//! starfire-cli import ZIP [--album DIR]         import and sync a song, print the report
-//! starfire-cli show SONG_DIR [--album DIR]      print a song's sync report and sections
-//! starfire-cli run SONG_DIR 'JSON COMMAND'      run one engine command (as the assistant would)
-//! starfire-cli ask SONG_DIR 'REQUEST'           one-shot: ask for commands, then run them
-//! starfire-cli chat SONG_DIR 'REQUEST'...       the assistant with STAR/FIRE's tools (MCP), one
+//! aquafire-studio-cli zips [STEMS_DIR]                 list stem zips, preferred first
+//! aquafire-studio-cli import ZIP [--album DIR]         import and sync a song, print the report
+//! aquafire-studio-cli show SONG_DIR [--album DIR]      print a song's sync report and sections
+//! aquafire-studio-cli run SONG_DIR 'JSON COMMAND'      run one engine command (as the assistant would)
+//! aquafire-studio-cli ask SONG_DIR 'REQUEST'           one-shot: ask for commands, then run them
+//! aquafire-studio-cli chat SONG_DIR 'REQUEST'...       the assistant with Aquafire Studio's tools (MCP), one
 //!                                               turn per REQUEST in one conversation (a scratch copy is best)
-//! starfire-cli mcp [--socket PATH]              the stdio MCP server (the assistant's CLI starts it)
-//! starfire-cli ctl COMMAND [ARGS]               drive the running app: everything on screen
+//! aquafire-studio-cli mcp [--socket PATH]              the stdio MCP server (the assistant's CLI starts it)
+//! aquafire-studio-cli ctl COMMAND [ARGS]               drive the running app: everything on screen
 //!                                               (`ctl help` lists the commands)
 //! ```
 
-use starfire_engine::{Command, Engine, Who};
-use starfire_project as project;
+use aquafire_studio_engine::{Command, Engine, Who};
+use aquafire_studio_project as project;
 use std::path::PathBuf;
 
 fn main() {
@@ -116,8 +116,8 @@ fn main() {
                     }
                     let _ = e.execute(Command::SetClickGain { db: -60.0 }, Who::You);
                 }
-                let _profile = starfire_audio::ProfileGuard::engage(starfire_audio::SCARLETT_CARD);
-                let audio = starfire_audio::Audio::start(e.render_state(), e.transport(), frames, None, None);
+                let _profile = aquafire_studio_audio::ProfileGuard::engage(aquafire_studio_audio::SCARLETT_CARD);
+                let audio = aquafire_studio_audio::Audio::start(e.render_state(), e.transport(), frames, None, None);
                 std::thread::sleep(std::time::Duration::from_millis(800));
                 audio.reset_counters();
                 let _ = e.execute(Command::Locate { bar: from_bar.into() }, Who::You);
@@ -156,7 +156,7 @@ fn main() {
             // [--rate HZ] [--stems] [--normalize DB]. F: wav16 wav24 wav32f flac16 flac24 mp3_320 mp3_v0.
             let (Some(dir), Some(folder)) = (pos.get(1), pos.get(2)) else { return usage() };
             let flag = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
-            let mut o = starfire_engine::bounce::Options { folder: Some(PathBuf::from(folder)), ..Default::default() };
+            let mut o = aquafire_studio_engine::bounce::Options { folder: Some(PathBuf::from(folder)), ..Default::default() };
             if let Some(f) = flag("--format") {
                 match serde_json::from_value(serde_json::Value::String(f.clone())) {
                     Ok(f) => o.format = f,
@@ -174,7 +174,7 @@ fn main() {
             e.execute(Command::OpenSong { path: PathBuf::from(dir) }, Who::You).and_then(|_| {
                 let t0 = std::time::Instant::now();
                 let job = e.bounce_job(&o)?;
-                let r = starfire_engine::bounce::run(&job, &o, &std::sync::atomic::AtomicU32::new(0)).map_err(starfire_engine::Error::Invalid)?;
+                let r = aquafire_studio_engine::bounce::run(&job, &o, &std::sync::atomic::AtomicU32::new(0)).map_err(aquafire_studio_engine::Error::Invalid)?;
                 println!("{} ({:.1} s)", r.summary(), t0.elapsed().as_secs_f64());
                 for f in &r.files {
                     println!("  {}", f.display());
@@ -190,7 +190,7 @@ fn main() {
             let seconds = num("--seconds", 20) as u32;
             let outp = sflag("--out", "Scarlett.*Pro:playback_AUX[01]");
             let inp = sflag("--in", "Scarlett.*Pro:capture_AUX0");
-            match starfire_audio::diag::glitch_test(&outp, &inp, frames, seconds) {
+            match aquafire_studio_audio::diag::glitch_test(&outp, &inp, frames, seconds) {
                 Ok(r) => {
                     let verdict = if r.level_db < -40.0 { "NO SIGNAL (cable / Line mode / gain?)".to_string() } else if r.glitches.is_empty() { "CLEAN".to_string() } else { format!("{} GLITCHES", r.glitches.len()) };
                     println!(
@@ -210,38 +210,38 @@ fn main() {
             }
         }
         Some("mcp") => {
-            let sock = flag("--socket").unwrap_or_else(starfire_control::default_socket);
-            starfire_control::mcp_stdio(&sock).map_err(|e| starfire_engine::Error::Invalid(e.to_string()))
+            let sock = flag("--socket").unwrap_or_else(aquafire_studio_control::default_socket);
+            aquafire_studio_control::mcp_stdio(&sock).map_err(|e| aquafire_studio_engine::Error::Invalid(e.to_string()))
         }
         Some("chat") => {
             let (Some(dir), true) = (pos.get(1), pos.len() > 2) else { return usage() };
             let mut e = Engine::new(album.clone());
             e.execute(Command::OpenSong { path: PathBuf::from(dir) }, Who::You).map(|_| {
                 let zips = project::find_stem_zips(&project::default_stems_dir()).into_iter().map(|g| (g[0].title.clone(), g[0].path.display().to_string())).collect();
-                let extra = starfire_control::Extra { zips, mode: "Arrange".into(), ..Default::default() };
+                let extra = aquafire_studio_control::Extra { zips, mode: "Arrange".into(), ..Default::default() };
                 let engine = std::sync::Arc::new(std::sync::Mutex::new(e));
                 let en = engine.clone();
-                let sock = std::env::temp_dir().join(format!("starfire-cli-{}.sock", std::process::id()));
-                let _srv = starfire_control::serve(&sock, std::sync::Arc::new(move |tool: &str, args: &serde_json::Value| starfire_control::call(&mut en.lock().unwrap(), tool, args, &extra))).expect("control socket");
-                let mcp = starfire_ai::chat::McpServer { command: self_exe(), args: vec!["mcp".into(), "--socket".into(), sock.display().to_string()] };
+                let sock = std::env::temp_dir().join(format!("aquafire-studio-cli-{}.sock", std::process::id()));
+                let _srv = aquafire_studio_control::serve(&sock, std::sync::Arc::new(move |tool: &str, args: &serde_json::Value| aquafire_studio_control::call(&mut en.lock().unwrap(), tool, args, &extra))).expect("control socket");
+                let mcp = aquafire_studio_ai::chat::McpServer { command: self_exe(), args: vec!["mcp".into(), "--socket".into(), sock.display().to_string()] };
                 let cancel = std::sync::atomic::AtomicBool::new(false);
-                let mut session = starfire_ai::chat::Session::new();
+                let mut session = aquafire_studio_ai::chat::Session::new();
                 for request in &pos[2..] {
                     println!("\n> {request}");
-                    let r = starfire_ai::chat::turn(&starfire_ai::Settings::default(), &session, request, &mcp, &cancel, |ev| match ev {
-                        starfire_ai::chat::Event::Text(t) => {
+                    let r = aquafire_studio_ai::chat::turn(&aquafire_studio_ai::Settings::default(), &session, request, &mcp, &cancel, |ev| match ev {
+                        aquafire_studio_ai::chat::Event::Text(t) => {
                             use std::io::Write;
                             print!("{t}");
                             let _ = std::io::stdout().flush();
                         }
-                        starfire_ai::chat::Event::ToolCall { name, input, .. } => println!("\n  [tool] {name} {}", input),
-                        starfire_ai::chat::Event::ToolResult { text, is_error, .. } => println!("  [{}] {}", if is_error { "error" } else { "result" }, text.chars().take(600).collect::<String>().replace('\n', " ")),
-                        starfire_ai::chat::Event::Notice(n) => println!("  [notice] {n}"),
+                        aquafire_studio_ai::chat::Event::ToolCall { name, input, .. } => println!("\n  [tool] {name} {}", input),
+                        aquafire_studio_ai::chat::Event::ToolResult { text, is_error, .. } => println!("  [{}] {}", if is_error { "error" } else { "result" }, text.chars().take(600).collect::<String>().replace('\n', " ")),
+                        aquafire_studio_ai::chat::Event::Notice(n) => println!("  [notice] {n}"),
                     });
                     match r {
                         Ok(f) => {
                             println!("\n  ({:.1?}, {} turns, ${:.4})", f.elapsed, f.turns.unwrap_or(0), f.cost_usd.unwrap_or(0.0));
-                            session = starfire_ai::chat::Session { id: f.session_id, resume: true };
+                            session = aquafire_studio_ai::chat::Session { id: f.session_id, resume: true };
                         }
                         Err(err) => {
                             eprintln!("assistant: {err}");
@@ -257,8 +257,8 @@ fn main() {
             let mut e = Engine::new(album.clone());
             e.execute(Command::OpenSong { path: PathBuf::from(dir) }, Who::You).map(|_| {
                 let zips = project::find_stem_zips(&project::default_stems_dir()).into_iter().map(|g| (g[0].title.clone(), g[0].path.display().to_string())).collect();
-                let ctx = starfire_ai::Context { summary: e.summary(), zips, album_songs: vec![], mode: "Arrange".into() };
-                match starfire_ai::ask(&starfire_ai::Settings::default(), request, &ctx) {
+                let ctx = aquafire_studio_ai::Context { summary: e.summary(), zips, album_songs: vec![], mode: "Arrange".into() };
+                match aquafire_studio_ai::ask(&aquafire_studio_ai::Settings::default(), request, &ctx) {
                     Ok(reply) => {
                         println!("assistant ({:.1?}): {}", reply.elapsed, reply.say);
                         for r in &reply.rejected {
@@ -284,7 +284,7 @@ fn main() {
     }
 }
 
-const CTL_USAGE: &str = "starfire-cli ctl: drive the running STAR/FIRE (every button has a command here)
+const CTL_USAGE: &str = "aquafire-studio-cli ctl: drive the running Aquafire Studio (every button has a command here)
 
   ctl help                      the app's commands (layout, transport, settings, assistant, bounce, …)
   ctl help run                  the song-edit commands `ctl run` takes
@@ -298,10 +298,10 @@ const CTL_USAGE: &str = "starfire-cli ctl: drive the running STAR/FIRE (every bu
   ctl notes read WHERE NAME     one note; write / append WHERE NAME TEXT save one
   ctl raw TOOL ['JSON']         any control-socket tool
 
-  --socket PATH                 another app's socket (default $XDG_RUNTIME_DIR/starfire/control.sock)
+  --socket PATH                 another app's socket (default $XDG_RUNTIME_DIR/aquafire-studio/control.sock)
 ";
 
-/// `starfire-cli ctl …`: one call to the running app's control socket. Prints the result (JSON)
+/// `aquafire-studio-cli ctl …`: one call to the running app's control socket. Prints the result (JSON)
 /// or the error; the exit code is 0 on success, 1 when the app said no, 2 for bad usage.
 fn ctl(args: &[String]) -> i32 {
     let mut args = args.to_vec();
@@ -315,7 +315,7 @@ fn ctl(args: &[String]) -> i32 {
             eprintln!("--socket needs a path");
             return 2;
         }
-        None => starfire_control::default_socket(),
+        None => aquafire_studio_control::default_socket(),
     };
     let levels = args.iter().position(|a| a == "--levels").map(|i| args.remove(i)).is_some();
     let json = |s: &str| serde_json::from_str::<serde_json::Value>(s).map_err(|e| format!("not JSON: {s} ({e})"));
@@ -325,12 +325,12 @@ fn ctl(args: &[String]) -> i32 {
             return 0;
         }
         Some("help") if args.get(1).map(String::as_str) == Some("run") => {
-            println!("{}", starfire_control::REFERENCE);
+            println!("{}", aquafire_studio_control::REFERENCE);
             return 0;
         }
         Some("help") => {
             print!("{CTL_USAGE}");
-            println!("{}", starfire_control::ui::help_text());
+            println!("{}", aquafire_studio_control::ui::help_text());
             return 0;
         }
         Some("state") => Ok(("app_state", serde_json::json!({}))),
@@ -352,7 +352,7 @@ fn ctl(args: &[String]) -> i32 {
             Some(tool) => args.get(2).map(|a| json(a)).unwrap_or(Ok(serde_json::json!({}))).map(|v| (tool.as_str(), v)),
             None => Err("raw needs a tool name".into()),
         },
-        Some(_) => starfire_control::ui::from_words(&args).map(|v| ("app_command", v)),
+        Some(_) => aquafire_studio_control::ui::from_words(&args).map(|v| ("app_command", v)),
     };
     let (tool, a) = match call {
         Ok(c) => c,
@@ -361,7 +361,7 @@ fn ctl(args: &[String]) -> i32 {
             return 2;
         }
     };
-    match starfire_control::request(&socket, tool, &a) {
+    match aquafire_studio_control::request(&socket, tool, &a) {
         Ok(text) => {
             println!("{text}");
             0
@@ -401,12 +401,12 @@ fn report(e: &Engine) {
 
 /// This program's own path (for the MCP server command), even after a rebuild replaced the file.
 fn self_exe() -> PathBuf {
-    let p = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("starfire-cli"));
+    let p = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("aquafire-studio-cli"));
     let s = p.display().to_string();
     s.strip_suffix(" (deleted)").map(PathBuf::from).unwrap_or(p)
 }
 
 fn usage() {
-    eprintln!("usage:\n  starfire-cli zips [STEMS_DIR]\n  starfire-cli import ZIP [--album DIR]\n  starfire-cli show SONG_DIR\n  starfire-cli bounce SONG_DIR FOLDER [--format wav24|flac24|mp3_320|…] [--rate HZ] [--stems] [--normalize DB]\n  starfire-cli run SONG_DIR 'JSON COMMAND'\n  starfire-cli ask SONG_DIR 'REQUEST'\n  starfire-cli chat SONG_DIR 'REQUEST'...\n  starfire-cli mcp [--socket PATH]\n  starfire-cli ctl help   (drive the running app)");
+    eprintln!("usage:\n  aquafire-studio-cli zips [STEMS_DIR]\n  aquafire-studio-cli import ZIP [--album DIR]\n  aquafire-studio-cli show SONG_DIR\n  aquafire-studio-cli bounce SONG_DIR FOLDER [--format wav24|flac24|mp3_320|…] [--rate HZ] [--stems] [--normalize DB]\n  aquafire-studio-cli run SONG_DIR 'JSON COMMAND'\n  aquafire-studio-cli ask SONG_DIR 'REQUEST'\n  aquafire-studio-cli chat SONG_DIR 'REQUEST'...\n  aquafire-studio-cli mcp [--socket PATH]\n  aquafire-studio-cli ctl help   (drive the running app)");
     std::process::exit(2);
 }

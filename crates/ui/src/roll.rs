@@ -8,9 +8,9 @@ use crate::lanes;
 use crate::theme::Theme;
 use crate::widgets;
 use eframe::egui::{self, Align2, Color32, CornerRadius, Key, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
-use starfire_engine::{Command, NoteAt, NoteIn};
-use starfire_model::{FEEL_PRESETS, Note, Pattern, Song, Track};
-use starfire_plugins::Kit;
+use aquafire_studio_engine::{Command, NoteAt, NoteIn};
+use aquafire_studio_model::{FEEL_PRESETS, Note, Pattern, Song, Track};
+use aquafire_studio_plugins::Kit;
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::Instant;
@@ -84,12 +84,12 @@ pub fn columns(kit: Option<&Kit>, notes: &[Note], only_used: bool) -> Vec<Col> {
         }
     } else {
         for key in [36u8, 38, 42, 46, 44, 48, 45, 43, 51, 49, 57] {
-            cols.push(Col { name: starfire_model::gm_drum_name(key).unwrap_or("Drum").to_string(), key, keys: vec![key] });
+            cols.push(Col { name: aquafire_studio_model::gm_drum_name(key).unwrap_or("Drum").to_string(), key, keys: vec![key] });
         }
     }
     for n in notes {
         if !cols.iter().any(|c| c.keys.contains(&n.key)) {
-            cols.push(Col { name: starfire_model::gm_drum_name(n.key).map_or_else(|| format!("Note {}", n.key), str::to_string), key: n.key, keys: vec![n.key] });
+            cols.push(Col { name: aquafire_studio_model::gm_drum_name(n.key).map_or_else(|| format!("Note {}", n.key), str::to_string), key: n.key, keys: vec![n.key] });
         }
     }
     for c in &mut cols {
@@ -495,7 +495,7 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View, st: &mut State) -> Vec<Action> {
         let nudged = notes.iter().filter(|n| n.nudge_ms != 0.0).count();
         let off = notes.iter().filter(|n| {
             let b = v.beat_of(n.t_s);
-            (b - starfire_model::Grid::Auto.nearest(b)).abs() * song.beat_s() > 0.0005
+            (b - aquafire_studio_model::Grid::Auto.nearest(b)).abs() * song.beat_s() > 0.0005
         }).count();
         ui.menu_button(egui::RichText::new("Grid ▾").font(fonts::semi(13.0)).color(if off > 0 { t.orange } else { t.bright }), |ui| {
             ui.set_min_width(320.0);

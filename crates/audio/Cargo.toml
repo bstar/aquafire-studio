@@ -1,6 +1,6 @@
 [package]
-name = "starfire-audio"
-description = "STAR/FIRE audio I/O: JACK client on PipeWire, Scarlett Pro Audio profile handling"
+name = "aquafire-studio-audio"
+description = "Aquafire Studio audio I/O: JACK client on PipeWire, Scarlett Pro Audio profile handling"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,11 +8,11 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
-starfire-engine.workspace = true
-starfire-devices.workspace = true
+aquafire-studio-engine.workspace = true
+aquafire-studio-devices.workspace = true
 jack.workspace = true
 rtrb.workspace = true
-starfire-plugins.workspace = true
+aquafire-studio-plugins.workspace = true
 arc-swap.workspace = true
 log.workspace = true
 thiserror.workspace = true

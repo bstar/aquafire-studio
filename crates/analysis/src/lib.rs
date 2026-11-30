@@ -1,4 +1,4 @@
-//! Audio analysis for STAR/FIRE.
+//! Audio analysis for Aquafire Studio.
 //!
 //! - [`onsets`]: drum hits from a spectral-flux novelty curve (1024-point frames, 128 hop),
 //!   with sub-frame peak times and a low-band (kick) strength per hit.
@@ -15,7 +15,7 @@ pub mod drums;
 pub mod kitmatch;
 
 use rustfft::{FftPlanner, num_complex::Complex};
-use starfire_model::{Role, Section};
+use aquafire_studio_model::{Role, Section};
 
 const FRAME: usize = 1024;
 const HOP: usize = 128;

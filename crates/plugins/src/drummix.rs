@@ -197,7 +197,7 @@ enum Voice {
 /// The most filters a mic's voice takes: its model's, then its placement's.
 const VOICE: usize = 9;
 
-/// Each mic model's voice, in `starfire_model::MicModel::ALL` order: how it colours the kit's
+/// Each mic model's voice, in `aquafire_studio_model::MicModel::ALL` order: how it colours the kit's
 /// recording, and how it takes a hit's front (dB on the attack: a condenser is fast, a ribbon
 /// slow). The curves follow the published responses but are drawn about twice as deep, so a
 /// swap is heard in a full mix and not only soloed.

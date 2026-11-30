@@ -14,10 +14,10 @@ use eframe::egui::{
     StrokeKind, Ui, Vec2,
 };
 use serde_json::json;
-use starfire_devices::CaptureInfo;
-use starfire_engine::Command;
-use starfire_engine::tone::Library;
-use starfire_model::tone::{CaptureLevel, Rig, Tone};
+use aquafire_studio_devices::CaptureInfo;
+use aquafire_studio_engine::Command;
+use aquafire_studio_engine::tone::Library;
+use aquafire_studio_model::tone::{CaptureLevel, Rig, Tone};
 use std::path::{Path, PathBuf};
 
 /// One block of the signal chain. `Io` is the IN/OUT ends (input and output level).
@@ -461,7 +461,7 @@ fn star_shape(p: &egui::Painter, c: Pos2, r: f32, color: Color32, filled: bool) 
 fn describe(b: Block, v: &View) -> (String, String, Color32, bool) {
     let t = v.t;
     let tn = v.tone;
-    let cap = |info: Option<&CaptureInfo>, c: &starfire_model::tone::Capture, what: &str| -> (String, String, bool) {
+    let cap = |info: Option<&CaptureInfo>, c: &aquafire_studio_model::tone::Capture, what: &str| -> (String, String, bool) {
         match (info, &c.model) {
             (Some(i), _) => (i.name.clone(), format!("{} · {} · in {}", i.architecture, level_name(c.level), db(c.input_db)), false),
             (None, Some(m)) => (stem(m), "file missing".into(), false),
@@ -980,7 +980,7 @@ fn capture_editor(ui: &mut Ui, b: Block, col: Color32, v: &View, out: &mut Vec<A
                 if let Some(d) = i.input_dbu {
                     chip(ui, t, &format!("input calibrated at {d:+.1} dBu"), t.text);
                 }
-                let lv = starfire_devices::level_db(v.rig, c.level, Some(i));
+                let lv = aquafire_studio_devices::level_db(v.rig, c.level, Some(i));
                 chip(ui, t, &format!("{} · {}", level_name(c.level), db(lv)), t.ok);
             });
             ui.horizontal(|ui| {
@@ -1110,7 +1110,7 @@ fn amp_unit(ui: &mut Ui, b: Block, v: &View, out: &mut Vec<Action>) {
     }
     let pos = sibs.iter().position(|(p, _)| model.is_some_and(|m| same_file(m, p, v.album)));
     let folder = model.and_then(|m| m.parent()).and_then(|d| d.file_name()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let plays = starfire_devices::level_db(v.rig, c.level, Some(i));
+    let plays = aquafire_studio_devices::level_db(v.rig, c.level, Some(i));
 
     // The display.
     let w = ui.available_width();
@@ -1322,7 +1322,7 @@ fn library_card(ui: &mut Ui, st: &mut State, v: &View, out: &mut Vec<Action>, ta
             } else {
                 ui.add(egui::TextEdit::singleline(&mut st.search).hint_text("Search name, gear, who captured it…").desired_width((ui.available_width() - 230.0).max(120.0)));
             }
-            let dir = v.album.join(if st.tab == LibTab::Cabs || (st.tab == LibTab::Tone3000 && st.t3k.kind.is_ir()) { starfire_model::tone::CABS_DIR } else { starfire_model::tone::AMPS_DIR });
+            let dir = v.album.join(if st.tab == LibTab::Cabs || (st.tab == LibTab::Tone3000 && st.t3k.kind.is_ir()) { aquafire_studio_model::tone::CABS_DIR } else { aquafire_studio_model::tone::AMPS_DIR });
             if widgets::pill(ui, t, "Open folder").clicked() {
                 out.push(Action::OpenFolder(dir));
             }
@@ -1614,7 +1614,7 @@ pub fn input_card(ui: &mut Ui, v: &InputView) -> Vec<InputAction> {
             return;
         }
         if !v.running {
-            ui.label(RichText::new("The guitar input isn't running (no audio, or the tone didn't start). See starfire.log.").font(fonts::ui(13.0)).color(t.rec));
+            ui.label(RichText::new("The guitar input isn't running (no audio, or the tone didn't start). See aquafire-studio.log.").font(fonts::ui(13.0)).color(t.rec));
         }
         meter(ui, t, "IN ", v.in_db, t.ok);
         meter(ui, t, "OUT", v.out_db, t.accent);

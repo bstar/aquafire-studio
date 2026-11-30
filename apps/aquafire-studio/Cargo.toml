@@ -1,0 +1,17 @@
+[package]
+name = "aquafire-studio"
+description = "Aquafire Studio: a personal Linux DAW for recording albums"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+aquafire-studio-ui.workspace = true
+aquafire-studio-model.workspace = true
+aquafire-studio-control.workspace = true
+aquafire-studio-audio.workspace = true
+ctrlc.workspace = true
+log.workspace = true
+env_logger.workspace = true

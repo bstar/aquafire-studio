@@ -1,4 +1,4 @@
-07:38:46 STAR/FIRE Scarlett sweep · results in /home/bstar/projects/starfire/spikes/scarlett-sweep-20261121-0738.txt
+07:38:46 Aquafire Studio Scarlett sweep · results in /home/bstar/projects/aquafire-studio/spikes/scarlett-sweep-20261121-0738.txt
 07:38:53 ── probe (stock settings)  [disable-tsched=True]
 07:38:59      512 frames (10.67 ms) · 4 s · level -28.8 dBFS · noise 0.00007 · xruns 0 · CLEAN
 07:39:06 ── stock (IRQ, period 1024 × 3)  [disable-tsched=True]

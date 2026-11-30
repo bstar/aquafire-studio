@@ -1,20 +1,20 @@
 //! Audio I/O.
 //!
-//! STAR/FIRE is one JACK client on PipeWire's JACK. Its process callback renders the engine's
-//! mix ([`starfire_engine::render::render_block`]) straight into the interface outputs.
+//! Aquafire Studio is one JACK client on PipeWire's JACK. Its process callback renders the engine's
+//! mix ([`aquafire_studio_engine::render::render_block`]) straight into the interface outputs.
 //!
 //! The Scarlett 2i2 must be in PipeWire's `pro-audio` profile: the default `HiFi` profile splits
 //! input and output onto separate clocks, and the round trip then drifts 11–15 ms (see
 //! `spikes/RESULTS.md`). [`ProfileGuard`] switches the card when the app starts and restores the
 //! previous profile when it is dropped. The previous profile is also written to
-//! `~/.local/state/starfire/card-profile`, so a crash can be undone on the next start.
+//! `~/.local/state/aquafire-studio/card-profile`, so a crash can be undone on the next start.
 
 pub mod diag;
 
 use arc_swap::ArcSwap;
-use starfire_devices::ToneProcessor;
-use starfire_engine::record::Capture;
-use starfire_engine::render::{RenderState, Transport, render_block_full, safety};
+use aquafire_studio_devices::ToneProcessor;
+use aquafire_studio_engine::record::Capture;
+use aquafire_studio_engine::render::{RenderState, Transport, render_block_full, safety};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
@@ -33,7 +33,7 @@ pub enum Error {
 
 fn state_file() -> PathBuf {
     let base = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).unwrap_or_else(|| std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(".local/state"));
-    base.join("starfire").join("card-profile")
+    base.join("aquafire-studio").join("card-profile")
 }
 
 /// The active profile of a PipeWire/Pulse card, from `pactl list cards`.
@@ -158,7 +158,7 @@ pub struct Latency {
 impl Latency {
     /// PipeWire's JACK layer reports 1024 frames for every port whatever the buffer, so the
     /// numbers come from loopback measurements on the Scarlett in pro-audio
-    /// (`starfire-cli glitch-test`, 2026-11-21): 64 → 165 frames, 128 → 299 frames. Other sizes
+    /// (`aquafire-studio-cli glitch-test`, 2026-11-21): 64 → 165 frames, 128 → 299 frames. Other sizes
     /// use the fit: two buffers plus about 40 frames of converter and USB delay.
     pub fn for_buffer(buffer: u32) -> Latency {
         let (round_trip_frames, measured) = match buffer {
@@ -209,7 +209,7 @@ impl jack::ProcessHandler for Process {
                     && vel > 0
                     && self.midi_events.len() < self.midi_events.capacity()
                 {
-                    self.midi_events.push(starfire_plugins::Event { at: (m.time as usize).min(n_out.saturating_sub(1)) as u32, data: [0x99, key & 0x7f, vel & 0x7f] });
+                    self.midi_events.push(aquafire_studio_plugins::Event { at: (m.time as usize).min(n_out.saturating_sub(1)) as u32, data: [0x99, key & 0x7f, vel & 0x7f] });
                 }
             }
         }
@@ -221,7 +221,7 @@ impl jack::ProcessHandler for Process {
             let lat = Latency::for_buffer(n_out as u32).round_trip_frames as u64;
             for e in &self.midi_events {
                 let p = self.positions[e.at as usize];
-                if p < starfire_engine::record::LEAD {
+                if p < aquafire_studio_engine::record::LEAD {
                     let _ = tx.push((p.saturating_sub(lat), e.data[1], e.data[2]));
                 }
             }
@@ -283,7 +283,7 @@ struct Process {
     positions: Vec<u64>,
     capture: Option<Capture>,
     midi_in: Option<jack::Port<jack::MidiIn>>,
-    midi_events: Vec<starfire_plugins::Event>,
+    midi_events: Vec<aquafire_studio_plugins::Event>,
     midi_rec: Option<rtrb::Producer<(u64, u8, u8)>>,
     render: Arc<ArcSwap<RenderState>>,
     transport: Arc<Transport>,
@@ -310,12 +310,12 @@ pub struct Audio {
 pub struct Guitar {
     pub tone: ToneProcessor,
     pub port: String,
-    /// Where recordings go (see [`starfire_engine::record`]).
+    /// Where recordings go (see [`aquafire_studio_engine::record`]).
     pub capture: Option<Capture>,
 }
 
 /// The MIDI side of [`Audio::start`]: where notes played while recording go
-/// ([`starfire_engine::Engine::midi_capture`]).
+/// ([`aquafire_studio_engine::Engine::midi_capture`]).
 pub struct MidiIn {
     pub record: rtrb::Producer<(u64, u8, u8)>,
 }
@@ -344,7 +344,7 @@ impl Audio {
         // PipeWire's JACK takes the period from here when the client connects.
         // SAFETY: called once at startup before audio or other threads read the environment.
         unsafe { std::env::set_var("PIPEWIRE_QUANTUM", format!("{frames}/48000")) };
-        let (client, _) = jack::Client::new("starfire", jack::ClientOptions::NO_START_SERVER)?;
+        let (client, _) = jack::Client::new("aquafire-studio", jack::ClientOptions::NO_START_SERVER)?;
         let rate = client.sample_rate();
         let out_l = client.register_port("out_L", jack::AudioOut::default())?;
         let out_r = client.register_port("out_R", jack::AudioOut::default())?;
@@ -415,7 +415,7 @@ impl Audio {
         let mut midi_ports = Vec::new();
         for src in c.ports(None, Some("8 bit raw midi"), jack::PortFlags::IS_OUTPUT | jack::PortFlags::IS_PHYSICAL) {
             let l = src.to_lowercase();
-            if l.contains("through") || l.contains("starfire") {
+            if l.contains("through") || l.contains("aquafire-studio") {
                 continue;
             }
             match c.connect_ports_by_name(&src, &format!("{me}:midi_in")) {
@@ -426,7 +426,7 @@ impl Audio {
         // Give the realtime module a moment, then check it left a usable budget.
         std::thread::sleep(Duration::from_millis(300));
         if let Some(0) = rt_time_limit_us() {
-            log::error!("the realtime time limit (RLIMIT_RTTIME) is 0: the kernel will kill STAR/FIRE; run it from `nix develop` (its PipeWire config fixes this)");
+            log::error!("the realtime time limit (RLIMIT_RTTIME) is 0: the kernel will kill Aquafire Studio; run it from `nix develop` (its PipeWire config fixes this)");
             return Err(Error::RtLimit);
         }
         Ok((active, device, rate, guitar_port, midi_ports))
@@ -446,7 +446,7 @@ impl Audio {
         }
     }
 
-    /// The MIDI devices playing into STAR/FIRE.
+    /// The MIDI devices playing into Aquafire Studio.
     pub fn midi_ports(&self) -> &[String] {
         &self.midi_ports
     }

@@ -1,6 +1,6 @@
 [package]
-name = "starfire-model"
-description = "STAR/FIRE song document: tracks, tempo grid, sections, sync report; plain serde data"
+name = "aquafire-studio-model"
+description = "Aquafire Studio song document: tracks, tempo grid, sections, sync report; plain serde data"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

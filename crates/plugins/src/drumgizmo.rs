@@ -107,7 +107,7 @@ fn state_ttl(kit: &Kit) -> String {
         escape(&midimap)
     );
     format!(
-        "@prefix lv2: <http://lv2plug.in/ns/lv2core#> .\n@prefix pset: <http://lv2plug.in/ns/ext/presets#> .\n@prefix state: <http://lv2plug.in/ns/ext/state#> .\n@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n<urn:starfire:drumgizmo> a pset:Preset ;\n lv2:appliesTo <{URI}> ;\n state:state [ <http://drumgizmo.org/lv2/atom#config> \"{}\"^^xsd:base64Binary ] .\n",
+        "@prefix lv2: <http://lv2plug.in/ns/lv2core#> .\n@prefix pset: <http://lv2plug.in/ns/ext/presets#> .\n@prefix state: <http://lv2plug.in/ns/ext/state#> .\n@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n<urn:aquafire-studio:drumgizmo> a pset:Preset ;\n lv2:appliesTo <{URI}> ;\n state:state [ <http://drumgizmo.org/lv2/atom#config> \"{}\"^^xsd:base64Binary ] .\n",
         b64(cfg.as_bytes())
     )
 }

@@ -6,13 +6,13 @@ use crate::theme::Theme;
 use crate::tone::{Block, SIGNAL_ORDER};
 use crate::widgets::{self, badge, card};
 use eframe::egui::{self, Color32, CornerRadius, RichText, Ui, Vec2};
-use starfire_engine::Command;
-use starfire_model::tone::{Rig, Tone};
-use starfire_model::{Song, Take, Track};
+use aquafire_studio_engine::Command;
+use aquafire_studio_model::tone::{Rig, Tone};
+use aquafire_studio_model::{Song, Take, Track};
 
 /// "9–17" (bars, rounded to a hundredth).
 pub(crate) fn fmt_bar_span(a: f64, b: f64) -> String {
-    let r = |x: f64| starfire_engine::fmt_bar((x * 100.0).round() / 100.0);
+    let r = |x: f64| aquafire_studio_engine::fmt_bar((x * 100.0).round() / 100.0);
     // Before bar 1 (the lead-in) there are no bar numbers worth reading.
     if a < 1.0 - 1e-6 { format!("start–{}", r(b)) } else { format!("{}–{}", r(a), r(b)) }
 }
@@ -203,7 +203,7 @@ fn now_card(ui: &mut Ui, v: &View, out: &mut Vec<Action>) {
             }
             match v.loop_bars {
                 Some((a, z)) => {
-                    let named = s.sections.iter().find(|x| starfire_model::same_line(x.start_bar, a) && starfire_model::same_line(x.end_bar, z));
+                    let named = s.sections.iter().find(|x| aquafire_studio_model::same_line(x.start_bar, a) && aquafire_studio_model::same_line(x.end_bar, z));
                     let label = match named {
                         Some(x) => format!("Loop: {}", x.name),
                         None => format!("Loop: bars {}", fmt_bar_span(a, z)),

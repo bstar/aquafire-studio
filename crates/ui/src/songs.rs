@@ -5,8 +5,8 @@ use crate::fonts;
 use crate::theme::Theme;
 use crate::widgets;
 use eframe::egui::{self, Align2, CornerRadius, Pos2, Rect, RichText, Sense, Vec2};
-use starfire_project::StemZip;
-use starfire_project::albums::{Library, SongInfo};
+use aquafire_studio_project::StemZip;
+use aquafire_studio_project::albums::{Library, SongInfo};
 use std::collections::HashMap;
 use std::path::PathBuf;
 

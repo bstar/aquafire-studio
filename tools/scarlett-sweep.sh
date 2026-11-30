@@ -2,7 +2,7 @@
 # Finds ALSA node settings that let the Scarlett 2i2 play glitch-free at low latency.
 #
 # Needs: a loopback cable from the Scarlett headphone output into Input 1 (Line), the
-# STAR/FIRE CLI built in release mode, and to be run inside `nix develop` (realtime config).
+# Aquafire Studio CLI built in release mode, and to be run inside `nix develop` (realtime config).
 #
 #   nix develop -c tools/scarlett-sweep.sh [--wait-until HH:MM] [--seconds N]
 #
@@ -12,9 +12,9 @@
 
 set -u
 CARD=alsa_card.usb-Focusrite_Scarlett_2i2_USB-00
-RULE="$HOME/.config/wireplumber/wireplumber.conf.d/90-starfire-scarlett-test.conf"
+RULE="$HOME/.config/wireplumber/wireplumber.conf.d/90-aquafire-studio-scarlett-test.conf"
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
-CLI="$HERE/target/release/starfire-cli"
+CLI="$HERE/target/release/aquafire-studio-cli"
 OUT="${SWEEP_OUT:-$HERE/spikes/scarlett-sweep-$(date +%Y%m%d-%H%M).txt}"
 WAIT_UNTIL=""
 SECONDS_PER_TEST=15
@@ -58,7 +58,7 @@ apply() { # name props
     rm -f "$RULE"
   else
     cat > "$RULE" <<EOF
-## TEMPORARY (STAR/FIRE Scarlett sweep, candidate "$name"). Removed when the sweep ends.
+## TEMPORARY (Aquafire Studio Scarlett sweep, candidate "$name"). Removed when the sweep ends.
 monitor.alsa.rules = [
   {
     matches = [ { node.name = "~alsa_(input|output).usb-Focusrite_Scarlett_2i2_USB-00.pro-.*" } ]
@@ -89,7 +89,7 @@ test_at() { # frames seconds
   echo "$line"
 }
 
-log "STAR/FIRE Scarlett sweep · results in $OUT"
+log "Aquafire Studio Scarlett sweep · results in $OUT"
 apply "probe (stock settings)" ""
 probe=$(test_at 512 4)
 if echo "$probe" | grep -q "NO SIGNAL"; then

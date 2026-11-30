@@ -201,7 +201,7 @@ fn fl_segmented(ui: &mut Ui, t: &Theme, items: &[&str], selected: usize, h: f32,
 /// Where the inspector's cards were drawn this frame (screen rects), so the column can line its
 /// border with the assistant up with card edges and round off cards cut by scrolling.
 pub fn card_rects_id() -> egui::Id {
-    egui::Id::unique("starfire_card_rects")
+    egui::Id::unique("aquafire_studio_card_rects")
 }
 
 pub fn card<R>(ui: &mut Ui, t: &Theme, add: impl FnOnce(&mut Ui) -> R) -> R {
@@ -211,7 +211,7 @@ pub fn card<R>(ui: &mut Ui, t: &Theme, add: impl FnOnce(&mut Ui) -> R) -> R {
 }
 
 fn title_mark_id() -> egui::Id {
-    egui::Id::unique("starfire_card_title_y")
+    egui::Id::unique("aquafire_studio_card_title_y")
 }
 
 /// A window in the app's look: `panel` body with an edge; the row that holds its
@@ -242,13 +242,13 @@ pub fn window<R>(ui: &mut Ui, t: &Theme, margin: Margin, add: impl FnOnce(&mut U
 }
 
 fn folded_mark_id() -> egui::Id {
-    egui::Id::unique("starfire_card_folded")
+    egui::Id::unique("aquafire_studio_card_folded")
 }
 
 /// Which cards are folded or opened by hand, by title (lower case); cards not in it are as
 /// their `open` default says. The app keeps it with its settings.
 pub fn folds_id() -> egui::Id {
-    egui::Id::unique("starfire_card_folds")
+    egui::Id::unique("aquafire_studio_card_folds")
 }
 
 /// True right after a folded card's title row: the card's body returns without drawing.

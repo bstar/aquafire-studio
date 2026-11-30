@@ -1,13 +1,13 @@
-//! M5 spike: load a DrumGizmo kit through starfire-plugins and play a few notes into a WAV.
+//! M5 spike: load a DrumGizmo kit through aquafire-studio-plugins and play a few notes into a WAV.
 //! `cargo run -p spike-drumgizmo -- <drumkit.xml> <out.wav> [offline 0|1]`
-use starfire_plugins::Event;
+use aquafire_studio_plugins::Event;
 use std::time::Instant;
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let offline = a.get(3).map(|s| s == "1").unwrap_or(false);
     let t0 = Instant::now();
-    let mut dg = starfire_plugins::open_kit(a[1].as_ref(), 48_000, 64, offline).expect("load");
+    let mut dg = aquafire_studio_plugins::open_kit(a[1].as_ref(), 48_000, 64, offline).expect("load");
     println!("loaded in {:?}", t0.elapsed());
     const B: usize = 64;
     let (mut l, mut r) = (vec![0f32; B], vec![0f32; B]);

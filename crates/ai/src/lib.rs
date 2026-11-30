@@ -1,6 +1,6 @@
 //! The assistant.
 //!
-//! STAR/FIRE never holds an API key. It runs the `claude` CLI that is already logged in to the
+//! Aquafire Studio never holds an API key. It runs the `claude` CLI that is already logged in to the
 //! user's subscription, headless and with no tools:
 //!
 //! ```text
@@ -9,14 +9,14 @@
 //! ```
 //!
 //! The reply is a JSON object `{ "say": "…", "commands": [ {"cmd": …}, … ] }`. The commands are
-//! the same [`starfire_engine::Command`]s the buttons use; the app runs them as `Who::Ai`, so
+//! the same [`aquafire_studio_engine::Command`]s the buttons use; the app runs them as `Who::Ai`, so
 //! every change shows in Recent changes and can be undone. Commands that don't parse are
 //! reported back instead of being guessed at.
 
 pub mod chat;
 
 use serde::{Deserialize, Serialize};
-use starfire_engine::{Command, Summary};
+use aquafire_studio_engine::{Command, Summary};
 use std::process::Command as Proc;
 use std::time::{Duration, Instant};
 
@@ -68,7 +68,7 @@ pub enum Error {
     Timeout(&'static str, Duration),
     #[error("{0} failed: {1}")]
     Failed(&'static str, String),
-    #[error("{0} sent an answer STAR/FIRE could not read: {1}")]
+    #[error("{0} sent an answer Aquafire Studio could not read: {1}")]
     BadReply(&'static str, String),
 }
 
@@ -88,12 +88,12 @@ pub struct Context {
 pub struct Reply {
     pub say: String,
     pub commands: Vec<Command>,
-    /// Commands the assistant sent that STAR/FIRE does not understand (with the reason).
+    /// Commands the assistant sent that Aquafire Studio does not understand (with the reason).
     pub rejected: Vec<String>,
     pub elapsed: Duration,
 }
 
-const ONE_SHOT: &str = r#"You are the assistant inside STAR/FIRE, a small Linux DAW one musician uses to record albums. Songs start as generated stems (drums, bass, guitar, keys, synth, vocals) that the musician replaces part by part.
+const ONE_SHOT: &str = r#"You are the assistant inside Aquafire Studio, a small Linux DAW one musician uses to record albums. Songs start as generated stems (drums, bass, guitar, keys, synth, vocals) that the musician replaces part by part.
 
 You change the song ONLY by returning commands; the app runs them exactly as if the musician pressed the buttons, and every one can be undone. Keep "say" to one or two plain sentences: what you did, or what you need. If the request is unclear or impossible, return no commands and say why.
 
@@ -101,7 +101,7 @@ You change the song ONLY by returning commands; the app runs them exactly as if 
 
 /// The one-shot system prompt (Codex): the intro and the command reference.
 fn system() -> String {
-    ONE_SHOT.replace("{REFERENCE}", starfire_control::REFERENCE)
+    ONE_SHOT.replace("{REFERENCE}", aquafire_studio_control::REFERENCE)
 }
 
 fn schema() -> String {
@@ -193,7 +193,7 @@ fn run_claude(settings: &Settings, request: &str, ctx: &Context) -> Result<serde
 }
 
 fn run_codex(settings: &Settings, request: &str, ctx: &Context) -> Result<serde_json::Value, Error> {
-    let dir = std::env::temp_dir().join(format!("starfire-codex-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("aquafire-studio-codex-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     let schema_path = dir.join("schema.json");
     let out_path = dir.join("reply.json");

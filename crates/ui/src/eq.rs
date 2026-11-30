@@ -6,10 +6,10 @@ use crate::theme::Theme;
 use crate::tone::knob;
 use crate::widgets::{self, card};
 use eframe::egui::{self, Color32, Pos2, RichText, Sense, Stroke, Ui, Vec2};
-use starfire_devices::dsp;
-use starfire_engine::Command;
-use starfire_model::eq::{EQ_MAX_DB, EQ_MAX_HZ, EQ_MAX_Q, EQ_MIN_HZ, EQ_MIN_Q, MAX_BANDS};
-use starfire_model::{BandKind, Eq, EqBand, Track};
+use aquafire_studio_devices::dsp;
+use aquafire_studio_engine::Command;
+use aquafire_studio_model::eq::{EQ_MAX_DB, EQ_MAX_HZ, EQ_MAX_Q, EQ_MIN_HZ, EQ_MIN_Q, MAX_BANDS};
+use aquafire_studio_model::{BandKind, Eq, EqBand, Track};
 
 /// What the card remembers while one track is shown.
 #[derive(Default)]

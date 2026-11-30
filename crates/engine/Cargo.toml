@@ -1,6 +1,6 @@
 [package]
-name = "starfire-engine"
-description = "STAR/FIRE engine: commands with undo, sync analysis, transport and the realtime mix renderer"
+name = "aquafire-studio-engine"
+description = "Aquafire Studio engine: commands with undo, sync analysis, transport and the realtime mix renderer"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,11 +8,11 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
-starfire-model.workspace = true
-starfire-analysis.workspace = true
-starfire-project.workspace = true
-starfire-devices.workspace = true
-starfire-plugins.workspace = true
+aquafire-studio-model.workspace = true
+aquafire-studio-analysis.workspace = true
+aquafire-studio-project.workspace = true
+aquafire-studio-devices.workspace = true
+aquafire-studio-plugins.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

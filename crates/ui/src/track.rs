@@ -6,8 +6,8 @@ use crate::theme::Theme;
 use crate::tone::{caps, dim, toggle_chip};
 use crate::widgets::{self, badge, card};
 use eframe::egui::{self, RichText, Ui, Vec2};
-use starfire_engine::Command;
-use starfire_model::{Group, Role, Song, Source, Track};
+use aquafire_studio_engine::Command;
+use aquafire_studio_model::{Group, Role, Song, Source, Track};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -162,7 +162,7 @@ pub fn card_ui(ui: &mut Ui, v: &View, st: &mut State) -> Vec<Action> {
             if widgets::fl_button(ui, t, "Arm", None, if v.armed { Face::Tint(t.rec) } else { Face::Up }, 24.0).on_hover_text("Record onto this track").clicked() {
                 out.push(Action::Run(Command::Arm { track: if v.armed { None } else { Some(name.clone()) } }));
             }
-            if tr.role == starfire_model::Role::Guitar && !tr.is_midi() && btn(ui, if tr.tab.is_some() { "Tab" } else { "Tab (none yet)" }, v.tab_open).clicked() {
+            if tr.role == aquafire_studio_model::Role::Guitar && !tr.is_midi() && btn(ui, if tr.tab.is_some() { "Tab" } else { "Tab (none yet)" }, v.tab_open).clicked() {
                 out.push(Action::Tab(if v.tab_open { None } else { Some(tr.id) }));
             }
             ui.add_space(8.0);
@@ -170,7 +170,7 @@ pub fn card_ui(ui: &mut Ui, v: &View, st: &mut State) -> Vec<Action> {
             if btn(ui, &level, false).on_hover_text("Level (the fader on the track). Click: back to 0 dB").clicked() && tr.gain_db != 0.0 {
                 out.push(Action::Run(Command::SetGain { track: name.clone(), db: 0.0 }));
             }
-            if btn(ui, &format!("pan {}", starfire_model::pan_label(tr.pan)), false).on_hover_text("Pan. Click: back to the centre").clicked() && tr.pan != 0.0 {
+            if btn(ui, &format!("pan {}", aquafire_studio_model::pan_label(tr.pan)), false).on_hover_text("Pan. Click: back to the centre").clicked() && tr.pan != 0.0 {
                 out.push(Action::Run(Command::SetPan { track: name.clone(), pan: 0.0 }));
             }
         });
@@ -365,7 +365,7 @@ pub fn group_card_ui(ui: &mut Ui, v: &GroupView, st: &mut GroupState) -> Vec<Act
             return;
         }
         ui.add_space(4.0);
-        ui.label(RichText::new(format!("{} track{} · level {:+.1} dB · pan {}", members.len(), if members.len() == 1 { "" } else { "s" }, g.gain_db, starfire_model::pan_label(g.pan)).replace('-', "−")).font(fonts::mono(12.0)).color(t.text));
+        ui.label(RichText::new(format!("{} track{} · level {:+.1} dB · pan {}", members.len(), if members.len() == 1 { "" } else { "s" }, g.gain_db, aquafire_studio_model::pan_label(g.pan)).replace('-', "−")).font(fonts::mono(12.0)).color(t.text));
         dim(ui, t, "Its mute, solo, level and pan act on all its tracks, on top of their own.");
         ui.add_space(8.0);
 
@@ -397,7 +397,7 @@ pub fn group_card_ui(ui: &mut Ui, v: &GroupView, st: &mut GroupState) -> Vec<Act
                 if l.on_hover_text("Show this track").clicked() {
                     out.push(Action::ShowTrack(m.id));
                 }
-                dim(ui, t, &format!("{:+.1} dB · {}", m.gain_db, starfire_model::pan_label(m.pan)).replace('-', "−"));
+                dim(ui, t, &format!("{:+.1} dB · {}", m.gain_db, aquafire_studio_model::pan_label(m.pan)).replace('-', "−"));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if widgets::pill_small(ui, t, "Take out").clicked() {
                         out.push(Action::Run(Command::UngroupTracks { tracks: vec![m.name.clone()] }));

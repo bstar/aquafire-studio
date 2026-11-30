@@ -1,10 +1,10 @@
 //! Measures a kit mix against a drum recording offline, the way the `match_kit` command does,
-//! from a part's kept raw mics (`~/.cache/starfire/drums/raw_….f32`), so many mixes can be tried
+//! from a part's kept raw mics (`~/.cache/aquafire-studio/drums/raw_….f32`), so many mixes can be tried
 //! quickly: `kit_match RAW.f32 SONG.json RECORDING.wav [MIX.json …]`. Each MIX.json is a kit mix
 //! as in the song file (the drum track's `midi.mix`); with none, the song's own mix is used.
 //! `FROM`/`TO` (bars) limit it; `GAIN` (dB) replaces the track's fader; `OUT=dir` keeps each
 //! mix as a WAV.
-use starfire_analysis::kitmatch::{Stereo, compare};
+use aquafire_studio_analysis::kitmatch::{Stereo, compare};
 use std::io::Read;
 
 fn raw(file: &str) -> (Vec<String>, Vec<Vec<f32>>) {
@@ -35,7 +35,7 @@ fn raw(file: &str) -> (Vec<String>, Vec<Vec<f32>>) {
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let (channels, mics) = raw(&a[1]);
-    let song: starfire_model::Song = serde_json::from_str(&std::fs::read_to_string(&a[2]).unwrap()).unwrap();
+    let song: aquafire_studio_model::Song = serde_json::from_str(&std::fs::read_to_string(&a[2]).unwrap()).unwrap();
     let tr = song.tracks.iter().find(|t| t.midi.is_some()).expect("a drum track");
     let m = tr.midi.as_ref().unwrap();
     let sr = song.sample_rate;
@@ -58,12 +58,12 @@ fn main() {
     let span = (env("FROM").map_or(first - 0.1, |b| song.bar_to_s(b)).max(0.0), env("TO").map_or(last + 2.0, |b| song.bar_to_s(b)).min(song.length_s));
     let sections: Vec<(String, f64, f64)> = song.sections.iter().map(|x| (x.name.clone(), song.bar_to_s(x.start_bar), song.bar_to_s(x.end_bar))).collect();
     let gain = 10f32.powf(env("GAIN").map_or(tr.gain_db, |g| g as f32) / 20.0);
-    let mixes: Vec<(String, starfire_model::KitMix)> = if a.len() > 4 { a[4..].iter().map(|f| (f.clone(), serde_json::from_str(&std::fs::read_to_string(f).unwrap()).unwrap())).collect() } else { vec![("the song's mix".into(), m.mix.clone())] };
+    let mixes: Vec<(String, aquafire_studio_model::KitMix)> = if a.len() > 4 { a[4..].iter().map(|f| (f.clone(), serde_json::from_str(&std::fs::read_to_string(f).unwrap()).unwrap())).collect() } else { vec![("the song's mix".into(), m.mix.clone())] };
     let n = mics[0].len();
     for (name, mix) in mixes {
-        let control = starfire_plugins::drummix::Control::new();
-        control.set_all(starfire_engine::instrument::mix_of(&mix));
-        let mut dm = starfire_plugins::drummix::DrumMix::new(&channels, sr as f32, control);
+        let control = aquafire_studio_plugins::drummix::Control::new();
+        control.set_all(aquafire_studio_engine::instrument::mix_of(&mix));
+        let mut dm = aquafire_studio_plugins::drummix::DrumMix::new(&channels, sr as f32, control);
         let (mut l, mut r) = (vec![0.0f32; n], vec![0.0f32; n]);
         let mut bufs: Vec<Vec<f32>> = vec![vec![0.0; 8192]; channels.len()];
         let mut i = 0;
@@ -72,7 +72,7 @@ fn main() {
             for (b, src) in bufs.iter_mut().zip(&mics) {
                 b[..c].copy_from_slice(&src[i..i + c]);
             }
-            dm.run(&mut bufs, &mut l[i..i + c], &mut r[i..i + c], starfire_plugins::drumgizmo::MIX_GAIN);
+            dm.run(&mut bufs, &mut l[i..i + c], &mut r[i..i + c], aquafire_studio_plugins::drumgizmo::MIX_GAIN);
             i += c;
         }
         l.iter_mut().chain(r.iter_mut()).for_each(|x| *x *= gain);

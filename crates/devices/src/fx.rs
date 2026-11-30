@@ -75,7 +75,7 @@ pub struct SpreadParams {
 }
 
 impl SpreadParams {
-    pub fn from(s: &starfire_model::tone::Spread, sr: f32) -> SpreadParams {
+    pub fn from(s: &aquafire_studio_model::tone::Spread, sr: f32) -> SpreadParams {
         let time = s.time_ms.clamp(5.0, 40.0) * 0.001 * sr;
         SpreadParams {
             on: s.on,

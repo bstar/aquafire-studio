@@ -2,8 +2,8 @@
 //! the user picks into the album's Tone library.
 //!
 //! Signing in uses the OAuth device flow with the app's publishable key
-//! (`~/.config/starfire/tone3000-client-id`); the token is kept in
-//! `~/.config/starfire/tone3000-token.json` (mode 600) and refreshed when it runs out.
+//! (`~/.config/aquafire-studio/tone3000-client-id`); the token is kept in
+//! `~/.config/aquafire-studio/tone3000-token.json` (mode 600) and refreshed when it runs out.
 //!
 //! TONE3000's terms: no bulk downloads, scraping or mirroring; download only what the user asks
 //! for, and keep creator names and licences. So nothing here runs unless the user clicks, and
@@ -29,7 +29,7 @@ fn config_dir() -> PathBuf {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
         .unwrap_or_else(|| PathBuf::from(".config"))
-        .join("starfire")
+        .join("aquafire-studio")
 }
 
 fn token_path() -> PathBuf {
@@ -56,7 +56,7 @@ fn q(s: &str) -> String {
 
 /// One HTTP request through curl. `form` makes it a POST. With `out`, the body goes to that file.
 fn http(url: &str, form: &[(&str, &str)], bearer: Option<&str>, out: Option<&Path>) -> Result<(u16, Vec<u8>), String> {
-    let mut cfg = format!("url = {}\nsilent\nshow-error\nlocation\nmax-time = 120\nuser-agent = \"starfire\"\nwrite-out = \"\\n%{{http_code}}\"\n", q(url));
+    let mut cfg = format!("url = {}\nsilent\nshow-error\nlocation\nmax-time = 120\nuser-agent = \"aquafire-studio\"\nwrite-out = \"\\n%{{http_code}}\"\n", q(url));
     if let Some(t) = bearer {
         cfg += &format!("header = {}\n", q(&format!("Authorization: Bearer {t}")));
     }
@@ -430,7 +430,7 @@ fn safe_name(s: &str) -> String {
 
 /// The folder a tone downloads into: `amps/<title>` or `cabs/<title>`.
 pub fn folder_for(album: &Path, tone: &Tone) -> PathBuf {
-    let base = if tone.is_ir() { starfire_model::tone::CABS_DIR } else { starfire_model::tone::AMPS_DIR };
+    let base = if tone.is_ir() { aquafire_studio_model::tone::CABS_DIR } else { aquafire_studio_model::tone::AMPS_DIR };
     album.join(base).join(safe_name(&tone.title))
 }
 
@@ -511,7 +511,7 @@ pub fn download(album: &Path, tone: &Tone, all: bool, progress: &dyn Fn(usize, u
 
 /// The folder a tone was downloaded into before (found by its sidecar), if any.
 fn existing_folder(album: &Path, id: u64) -> Option<PathBuf> {
-    [starfire_model::tone::AMPS_DIR, starfire_model::tone::CABS_DIR].iter().find_map(|base| {
+    [aquafire_studio_model::tone::AMPS_DIR, aquafire_studio_model::tone::CABS_DIR].iter().find_map(|base| {
         std::fs::read_dir(album.join(base)).ok()?.flatten().map(|e| e.path()).find(|d| {
             std::fs::read(d.join(SIDECAR)).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|v| v.get("tone_id").and_then(Value::as_u64)) == Some(id)
         })
@@ -521,7 +521,7 @@ fn existing_folder(album: &Path, id: u64) -> Option<PathBuf> {
 /// What's already downloaded: tone id → (models here, models in the pack).
 pub fn downloaded(album: &Path) -> std::collections::HashMap<u64, (usize, usize)> {
     let mut m = std::collections::HashMap::new();
-    for base in [starfire_model::tone::AMPS_DIR, starfire_model::tone::CABS_DIR] {
+    for base in [aquafire_studio_model::tone::AMPS_DIR, aquafire_studio_model::tone::CABS_DIR] {
         let Ok(rd) = std::fs::read_dir(album.join(base)) else { continue };
         for e in rd.flatten() {
             let Some(v) = std::fs::read(e.path().join(SIDECAR)).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { continue };
@@ -565,7 +565,7 @@ mod tests {
         assert_eq!(t.makes, ["Marshall JCM800"]);
     }
 
-    /// Talks to tone3000.com with the saved sign-in: `cargo test -p starfire-project -- --ignored live`.
+    /// Talks to tone3000.com with the saved sign-in: `cargo test -p aquafire-studio-project -- --ignored live`.
     #[test]
     #[ignore]
     fn live_search() {

@@ -5,7 +5,7 @@
 use crate::fonts;
 use crate::theme::{Theme, mix};
 use eframe::egui::{self, Align2, Color32, CornerRadius, Mesh, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2};
-use starfire_model::tone::{Tube, TubeKind};
+use aquafire_studio_model::tone::{Tube, TubeKind};
 use std::sync::Arc;
 
 /// A soft light: `color` at the centre of an ellipse, fading to nothing at its edge.

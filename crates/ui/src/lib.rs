@@ -1,8 +1,8 @@
-//! The STAR/FIRE window, built to docs/design/BASELINE.md (LG SDQHD geometry).
+//! The Aquafire Studio window, built to docs/design/BASELINE.md (LG SDQHD geometry).
 //!
 //! ```text
 //! ┌ toolbar 76 ─ transport · bar.beat · tempo · click/repeat/tuner · song · settings ─┐
-//! ├ command bar 76 ─ ✦ Tell STAR/FIRE what you want…  · suggestions ─────────────────┤
+//! ├ command bar 76 ─ ✦ Tell Aquafire Studio what you want…  · suggestions ─────────────────┤
 //! │ song area (1028)                         │ inspector (rest)                       │
 //! │  section map 260 │ one column per track  │  cards for the current mode            │
 //! ├ status bar 28 ─ device · rate · buffer · snap · click · assistant ────────────────┤
@@ -42,9 +42,9 @@ mod update;
 mod widgets;
 
 use eframe::egui::{self, CornerRadius, Key, Pos2, Rect, RichText, Stroke, Vec2};
-use starfire_engine::{Command, Engine, Who, render::Transport};
-use starfire_model::Song;
-use starfire_project::{self as project, StemZip};
+use aquafire_studio_engine::{Command, Engine, Who, render::Transport};
+use aquafire_studio_model::Song;
+use aquafire_studio_project::{self as project, StemZip};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -127,7 +127,7 @@ struct Saved {
     output: Option<String>,
     /// App (listening) volume in dB.
     volume_db: Option<f32>,
-    /// The assistant's model (an id from `starfire_ai::MODELS`); `None`: the default.
+    /// The assistant's model (an id from `aquafire_studio_ai::MODELS`); `None`: the default.
     #[serde(default)]
     ai_model: Option<String>,
     /// Repeat: a song that reaches its end plays again from the beginning.
@@ -141,7 +141,7 @@ struct Saved {
     cards_h: Option<f32>,
     /// What dragged section borders and splits snap to (default: the beat).
     #[serde(default)]
-    snap: starfire_model::Snap,
+    snap: aquafire_studio_model::Snap,
     /// Cards folded or opened by hand, by title (lower case); the rest are as they start.
     #[serde(default)]
     folds: widgets::Folds,
@@ -161,7 +161,7 @@ fn saved_path() -> PathBuf {
                 .unwrap_or_default()
                 .join(".config")
         });
-    base.join("starfire").join("state.json")
+    base.join("aquafire-studio").join("state.json")
 }
 
 impl Saved {
@@ -231,10 +231,10 @@ fn free_track_name(song: Option<&Song>, kind: usize) -> String {
 /// The guitar rig as the Tone mode shows it.
 #[derive(Default)]
 struct ToneSnap {
-    tone: starfire_model::tone::Tone,
-    rig: starfire_model::tone::Rig,
-    amp: Option<starfire_devices::CaptureInfo>,
-    pedal: Option<starfire_devices::CaptureInfo>,
+    tone: aquafire_studio_model::tone::Tone,
+    rig: aquafire_studio_model::tone::Rig,
+    amp: Option<aquafire_studio_devices::CaptureInfo>,
+    pedal: Option<aquafire_studio_devices::CaptureInfo>,
     problems: Vec<String>,
     album: PathBuf,
 }
@@ -249,7 +249,7 @@ pub fn ai_log_path() -> PathBuf {
                 .unwrap_or_default()
                 .join(".local/state")
         });
-    base.join("starfire").join("ai-log.md")
+    base.join("aquafire-studio").join("ai-log.md")
 }
 
 fn log_exchange(text: &str, song: Option<&str>) {
@@ -280,7 +280,7 @@ fn log_exchange(text: &str, song: Option<&str>) {
 }
 
 /// Puts text on the system clipboard. On Wayland this goes through `wl-copy`, which keeps the
-/// text available after STAR/FIRE closes; egui's own clipboard is the fallback.
+/// text available after Aquafire Studio closes; egui's own clipboard is the fallback.
 /// Opens a web page in the default browser.
 fn open_url(url: &str) {
     if url.starts_with("https://") {
@@ -324,7 +324,7 @@ fn copy_to_clipboard(ctx: &egui::Context, text: String) {
 type PeakMap = HashMap<u32, Arc<Vec<f32>>>;
 
 enum Done {
-    /// An app command from the control socket (`starfire-cli ctl`, the assistant), run on the
+    /// An app command from the control socket (`aquafire-studio-cli ctl`, the assistant), run on the
     /// UI thread; the result goes back on the channel.
     App(serde_json::Value, Sender<Result<serde_json::Value, String>>),
     /// The control socket asks what the app shows (`app_state`).
@@ -337,15 +337,15 @@ enum Done {
         from_ai: bool,
     },
     /// The one-shot (Codex) assistant's reply.
-    Ai(Result<starfire_ai::Reply, String>),
+    Ai(Result<aquafire_studio_ai::Reply, String>),
     /// Something the chat assistant did, as it happens.
-    ChatEvent(starfire_ai::chat::Event),
+    ChatEvent(aquafire_studio_ai::chat::Event),
     /// The chat assistant's turn ended.
-    ChatEnded(Result<starfire_ai::chat::Finished, String>),
+    ChatEnded(Result<aquafire_studio_ai::chat::Finished, String>),
     /// The assistant opened or imported a song through the control socket.
     Remote { peaks: Option<(PathBuf, PeakMap)> },
     /// The album's tones, captures and IRs, read on a worker.
-    ToneLibrary(starfire_engine::tone::Library),
+    ToneLibrary(aquafire_studio_engine::tone::Library),
     /// TONE3000: the sign-in code to show (or why there isn't one).
     T3kCode(Result<(String, String), String>),
     /// TONE3000: sign-in finished.
@@ -357,20 +357,20 @@ enum Done {
     /// The bounce folder chooser closed (with a folder, or cancelled); bounce next if asked.
     BounceFolder(Result<Option<PathBuf>, String>, bool),
     /// A bounce finished.
-    Bounced(Result<starfire_engine::bounce::Report, String>),
+    Bounced(Result<aquafire_studio_engine::bounce::Report, String>),
 }
 
-use starfire_project::tone3000 as t3k3;
+use aquafire_studio_project::tone3000 as t3k3;
 
 /// Mix mode's Bounce card: the album's settings, and the bounce running now or last done.
 #[derive(Default)]
 struct Bouncing {
     /// Loaded from the album's bounce.json the first time the card is drawn.
-    opts: Option<starfire_engine::bounce::Options>,
+    opts: Option<aquafire_studio_engine::bounce::Options>,
     progress: Arc<std::sync::atomic::AtomicU32>,
     running: bool,
     choosing: bool,
-    last: Option<Result<starfire_engine::bounce::Report, String>>,
+    last: Option<Result<aquafire_studio_engine::bounce::Report, String>>,
     /// A track bounce waiting for the folder to be chosen.
     then_track: Option<u32>,
 }
@@ -403,10 +403,10 @@ fn song_peaks(e: &Engine) -> Option<(PathBuf, PeakMap)> {
     Some((dir, m))
 }
 
-/// This program's own path (the assistant's CLI starts `starfire mcp` from it), even after a
+/// This program's own path (the assistant's CLI starts `aquafire-studio mcp` from it), even after a
 /// rebuild replaced the file.
 fn self_exe() -> PathBuf {
-    let p = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("starfire"));
+    let p = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("aquafire-studio"));
     let s = p.display().to_string();
     s.strip_suffix(" (deleted)").map(PathBuf::from).unwrap_or(p)
 }
@@ -416,11 +416,11 @@ pub struct App {
     buffer_asked: Option<(u32, Instant)>,
     engine: Arc<Mutex<Engine>>,
     transport: Arc<Transport>,
-    _profile: starfire_audio::ProfileGuard,
-    audio: starfire_audio::Audio,
+    _profile: aquafire_studio_audio::ProfileGuard,
+    audio: aquafire_studio_audio::Audio,
     snap: Snapshot,
     /// What the engine is still loading (drum kits, a drum part rendering ahead).
-    loading: starfire_engine::Loading,
+    loading: aquafire_studio_engine::Loading,
     /// Drum tracks rendering ahead: track, how far through the song (0–1), and when it
     /// finished (the lane's tint then fades out).
     rendering: Vec<(u32, f32, Option<Instant>)>,
@@ -442,7 +442,7 @@ pub struct App {
     rx: Receiver<Done>,
     busy: Option<String>,
     mode: Mode,
-    ai: starfire_ai::Settings,
+    ai: aquafire_studio_ai::Settings,
     /// The open song's conversation with the assistant, and the song it belongs to.
     chat: chat::Chat,
     /// The conversation is showing over the cards (it opens when a question is asked).
@@ -454,9 +454,9 @@ pub struct App {
     /// Set while the assistant works; storing true stops it.
     chat_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// The control socket the assistant's tools reach the engine through.
-    control: Option<starfire_control::Server>,
+    control: Option<aquafire_studio_control::Server>,
     /// What the control socket knows about the app (refreshed before each request).
-    extra: Arc<Mutex<starfire_control::Extra>>,
+    extra: Arc<Mutex<aquafire_studio_control::Extra>>,
     /// The selected clip or range in the lanes.
     selection: Option<lanes::Selection>,
     /// Range edits apply to every track.
@@ -485,9 +485,9 @@ pub struct App {
     /// When this process took over from an older build (for the status bar).
     updated_at: Option<Instant>,
     /// The guitar input's level meters (read without the engine lock).
-    meters: Arc<starfire_devices::Meters>,
+    meters: Arc<aquafire_studio_devices::Meters>,
     tone_ui: tone::State,
-    library: Option<starfire_engine::tone::Library>,
+    library: Option<aquafire_studio_engine::tone::Library>,
     scanning: bool,
     t3k: T3k,
     bouncing: Bouncing,
@@ -506,9 +506,9 @@ pub struct App {
     tuner_open: bool,
     /// Under the Tuner button: where the panel hangs.
     tuner_at: Pos2,
-    tuner: Option<starfire_devices::tuner::Tuner>,
+    tuner: Option<aquafire_studio_devices::tuner::Tuner>,
     tuner_buf: Vec<f32>,
-    tuner_reading: Option<starfire_devices::tuner::Reading>,
+    tuner_reading: Option<aquafire_studio_devices::tuner::Reading>,
     /// The group picked in the lanes' group strip (its card leads the inspector).
     selected_group: Option<u32>,
     group_ui: track::GroupState,
@@ -525,7 +525,7 @@ pub struct App {
     /// Waveforms of recorded takes by (track id, take id), and the song they belong to.
     take_peaks: HashMap<(u32, u32), Arc<Vec<f32>>>,
     /// The audio each take's waveform was drawn from.
-    take_peaks_of: HashMap<(u32, u32), Arc<starfire_project::Audio>>,
+    take_peaks_of: HashMap<(u32, u32), Arc<aquafire_studio_project::Audio>>,
     take_peaks_for: Option<PathBuf>,
     /// The take being written (its number) and where it began (song seconds).
     live_from: Option<(u32, f64)>,
@@ -556,19 +556,19 @@ impl App {
         transport.set_volume_db(saved.volume_db.unwrap_or(0.0));
         transport.set_repeat(saved.repeat);
         // Pro Audio first, then the client (the Pro Audio ports only exist after the switch).
-        let profile = starfire_audio::ProfileGuard::engage(starfire_audio::SCARLETT_CARD);
+        let profile = aquafire_studio_audio::ProfileGuard::engage(aquafire_studio_audio::SCARLETT_CARD);
         let frames = saved
             .buffer
             .filter(|b| BUFFER_CHOICES.contains(b))
             .unwrap_or(DEFAULT_FRAMES);
         let meters = engine.tone.meters();
         let guitar = engine.tone.take_processor().map(|tone| {
-            let (recorder, capture) = starfire_engine::record::Recorder::new();
+            let (recorder, capture) = aquafire_studio_engine::record::Recorder::new();
             engine.attach_recorder(recorder);
-            starfire_audio::Guitar { tone, port: engine.tone.rig.input.clone(), capture: Some(capture) }
+            aquafire_studio_audio::Guitar { tone, port: engine.tone.rig.input.clone(), capture: Some(capture) }
         });
-        let midi = Some(starfire_audio::MidiIn { record: engine.midi_capture() });
-        let mut audio = starfire_audio::Audio::start(render, transport.clone(), frames, guitar, midi);
+        let midi = Some(aquafire_studio_audio::MidiIn { record: engine.midi_capture() });
+        let mut audio = aquafire_studio_audio::Audio::start(render, transport.clone(), frames, guitar, midi);
         // The playback device picked last time, while it is plugged in.
         if let Some(dev) = &saved.output
             && audio.outputs().iter().any(|d| &d.name == dev)
@@ -584,7 +584,7 @@ impl App {
             _profile: profile,
             audio,
             snap: Snapshot::default(),
-            loading: starfire_engine::Loading::default(),
+            loading: aquafire_studio_engine::Loading::default(),
             rendering: Vec::new(),
             kit_untouched: false,
             kit_without: None,
@@ -599,8 +599,8 @@ impl App {
             busy: None,
             mode: Mode::Arrange,
             ai: {
-                let mut ai = starfire_ai::Settings::default();
-                if let Some(m) = saved.ai_model.as_deref().and_then(starfire_ai::model_id) {
+                let mut ai = aquafire_studio_ai::Settings::default();
+                if let Some(m) = saved.ai_model.as_deref().and_then(aquafire_studio_ai::model_id) {
                     ai.model = Some(m.to_string());
                 }
                 ai
@@ -612,7 +612,7 @@ impl App {
             chat_queue: Default::default(),
             chat_cancel: None,
             control: None,
-            extra: Arc::new(Mutex::new(starfire_control::Extra::default())),
+            extra: Arc::new(Mutex::new(aquafire_studio_control::Extra::default())),
             selection: None,
             range_all_tracks: false,
             error: None,
@@ -682,7 +682,7 @@ impl App {
             .as_ref()
             .and_then(|r| r.song.clone())
             .or_else(|| app.saved.last_song.clone())
-            .filter(|p| p.join(starfire_model::SONG_FILE).is_file())
+            .filter(|p| p.join(aquafire_studio_model::SONG_FILE).is_file())
             .or_else(|| app.album_songs.first().cloned());
         if let Some(p) = last {
             app.run(
@@ -695,11 +695,11 @@ impl App {
 
     /// Puts the assistant on another model, from the next message on, and remembers it.
     fn set_ai_model(&mut self, said: &str) -> Result<(), String> {
-        let id = starfire_ai::model_id(said).ok_or_else(|| format!("no model called {said:?}: {}", starfire_ai::MODELS.iter().map(|m| m.0.trim_start_matches("claude-")).collect::<Vec<_>>().join(", ")))?;
+        let id = aquafire_studio_ai::model_id(said).ok_or_else(|| format!("no model called {said:?}: {}", aquafire_studio_ai::MODELS.iter().map(|m| m.0.trim_start_matches("claude-")).collect::<Vec<_>>().join(", ")))?;
         self.ai.model = Some(id.to_string());
         self.saved.ai_model = Some(id.to_string());
         self.saved.store();
-        self.info = Some((format!("Assistant: {} from the next message", starfire_ai::model_name(id)), Instant::now()));
+        self.info = Some((format!("Assistant: {} from the next message", aquafire_studio_ai::model_name(id)), Instant::now()));
         Ok(())
     }
 
@@ -821,7 +821,7 @@ impl App {
     /// Picking a track recorded here puts its tone in use. Other tracks leave the tone alone.
     fn follow_track_tone(&mut self) {
         let pick = self.selected_track.filter(|id| {
-            self.snap.song.as_ref().and_then(|s| s.track(*id)).is_some_and(|t| t.source == starfire_model::Source::Recorded && t.midi.is_none())
+            self.snap.song.as_ref().and_then(|s| s.track(*id)).is_some_and(|t| t.source == aquafire_studio_model::Source::Recorded && t.midi.is_none())
         });
         if pick == self.tone_synced {
             return;
@@ -860,7 +860,7 @@ impl App {
         let tx = self.tx.clone();
         let repaint = self.repaint.clone();
         std::thread::spawn(move || {
-            let lib = starfire_engine::tone::scan_library(&album);
+            let lib = aquafire_studio_engine::tone::scan_library(&album);
             let _ = tx.send(Done::ToneLibrary(lib));
             if let Some(c) = repaint.lock().ok().and_then(|g| g.clone()) {
                 c.request_repaint();
@@ -893,7 +893,7 @@ impl App {
         let Some(m) = &tr.midi else { return };
         let d = &mut self.drums;
         let player = d.player.clone().filter(|_| d.player_for == Some(tr.id));
-        let starfire_model::Instrument::DrumGizmo { kit: kit_file } = &m.instrument;
+        let aquafire_studio_model::Instrument::DrumGizmo { kit: kit_file } = &m.instrument;
         let kit = d.kits.iter().find(|k| &k.file == kit_file);
         let clock = self.transport.clock();
         let sr = self.audio.status().sample_rate.max(1) as f64;
@@ -916,7 +916,7 @@ impl App {
             kit_name: kit.map(|k| k.name.clone()).unwrap_or_else(|| m.instrument.label()),
             mics: kit.map_or(&[], |k| k.channels.as_slice()),
             pads: &pads,
-            ready: player.as_ref().is_some_and(|p| p.status() == starfire_engine::instrument::Status::Ready),
+            ready: player.as_ref().is_some_and(|p| p.status() == aquafire_studio_engine::instrument::Status::Ready),
             profiles: &d.profiles,
             untouched: self.kit_untouched,
             without: self.kit_without.as_deref(),
@@ -928,7 +928,7 @@ impl App {
         let names: Vec<String> = v.mics.to_vec();
         let can_focus = !self.transport.playing() && self.kit_cmp.status == "ready";
         // What Focus is on now: part, mic, only its own mics.
-        let mut on = self.kit_cmp.focus.as_ref().and_then(|f| Some((starfire_model::KIT_PARTS.iter().position(|p| *p == f.part)?, f.mic.clone(), f.solo)));
+        let mut on = self.kit_cmp.focus.as_ref().and_then(|f| Some((aquafire_studio_model::KIT_PARTS.iter().position(|p| *p == f.part)?, f.mic.clone(), f.solo)));
         for a in acts {
             match a {
                 kit::Action::Run(cmd) => {
@@ -943,13 +943,13 @@ impl App {
                             self.drums.kit_ui.auto = Some((part, own));
                             let solo = fresh.then_some(own);
                             on = Some((part, mic.clone(), solo.unwrap_or(on.as_ref().is_some_and(|c| c.2))));
-                            self.quick(Command::KitFocus { track: Some(track.clone()), part: Some(starfire_model::KIT_PARTS[part].to_string()), mic, on: true, solo });
+                            self.quick(Command::KitFocus { track: Some(track.clone()), part: Some(aquafire_studio_model::KIT_PARTS[part].to_string()), mic, on: true, solo });
                         }
                     }
                     let rescan = matches!(cmd, Command::SaveKitProfile { .. } | Command::RenameKitProfile { .. });
                     self.quick(cmd);
                     if rescan {
-                        self.drums.profiles = starfire_model::KitProfile::list(&self.snap.tone.album);
+                        self.drums.profiles = aquafire_studio_model::KitProfile::list(&self.snap.tone.album);
                     }
                 }
                 kit::Action::Hit(key, vel) => {
@@ -1023,9 +1023,9 @@ impl App {
         }
     }
 
-    fn bounce_opts(&mut self) -> starfire_engine::bounce::Options {
+    fn bounce_opts(&mut self) -> aquafire_studio_engine::bounce::Options {
         if self.bouncing.opts.is_none() {
-            self.bouncing.opts = Some(starfire_engine::bounce::Options::load(&self.album_dir()));
+            self.bouncing.opts = Some(aquafire_studio_engine::bounce::Options::load(&self.album_dir()));
         }
         self.bouncing.opts.clone().unwrap_or_default()
     }
@@ -1071,7 +1071,7 @@ impl App {
                 self.bouncing.running = true;
                 self.bouncing.progress.store(0, std::sync::atomic::Ordering::Relaxed);
                 let p = self.bouncing.progress.clone();
-                self.spawn_done(move || Done::Bounced(starfire_engine::bounce::run(&job, &o, &p)));
+                self.spawn_done(move || Done::Bounced(aquafire_studio_engine::bounce::run(&job, &o, &p)));
             }
             Err(e) => self.bouncing.last = Some(Err(e.to_string())),
         }
@@ -1094,7 +1094,7 @@ impl App {
                 self.bouncing.running = true;
                 self.bouncing.progress.store(0, std::sync::atomic::Ordering::Relaxed);
                 let p = self.bouncing.progress.clone();
-                self.spawn_done(move || Done::Bounced(starfire_engine::bounce::run(&job, &o, &p)));
+                self.spawn_done(move || Done::Bounced(aquafire_studio_engine::bounce::run(&job, &o, &p)));
             }
             Err(e) => self.error = Some((e.to_string(), Instant::now())),
         }
@@ -1208,19 +1208,19 @@ impl App {
                 let (rtx, rrx) = channel();
                 let sent = if tool == "app_command" { tx.send(Done::App(args.clone(), rtx)) } else { tx.send(Done::AppState(rtx)) };
                 if sent.is_err() {
-                    return Err("STAR/FIRE is closing".into());
+                    return Err("Aquafire Studio is closing".into());
                 }
                 if let Some(c) = repaint.lock().ok().and_then(|g| g.clone()) {
                     c.request_repaint();
                 }
                 return rrx.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|_| {
-                    Err("STAR/FIRE's window didn't answer within 5 s (is it hidden, or busy?)".into())
+                    Err("Aquafire Studio's window didn't answer within 5 s (is it hidden, or busy?)".into())
                 });
             }
             let extra = extra.lock().map(|x| x.clone()).unwrap_or_default();
             let mut e = engine.lock().unwrap_or_else(|p| p.into_inner());
             let before = e.song_dir().map(|p| p.to_path_buf());
-            let r = starfire_control::call(&mut e, tool, args, &extra);
+            let r = aquafire_studio_control::call(&mut e, tool, args, &extra);
             let loads = args.get("commands").and_then(|c| c.as_array()).is_some_and(|cs| {
                 cs.iter().any(|c| matches!(c.get("cmd").and_then(|v| v.as_str()), Some("import_zip" | "open_song" | "next_song" | "previous_song" | "merge_tracks")))
             });
@@ -1237,8 +1237,8 @@ impl App {
             }
             r
         };
-        let path = starfire_control::default_socket();
-        match starfire_control::serve(&path, Arc::new(handler)) {
+        let path = aquafire_studio_control::default_socket();
+        match aquafire_studio_control::serve(&path, Arc::new(handler)) {
             Ok(s) => self.control = Some(s),
             Err(e) => log::error!("the assistant's control socket could not start at {}: {e}", path.display()),
         }
@@ -1250,9 +1250,9 @@ impl App {
             (Some(sel), Some(s)) => {
                 let track = s.tracks.iter().find(|t| t.id == sel.track).map(|t| t.name.clone()).unwrap_or_default();
                 Some(if sel.is_range() {
-                    format!("{track}, a range from bar {} to bar {}", starfire_engine::fmt_bar((s.s_to_bar(sel.a_s) * 100.0).round() / 100.0), starfire_engine::fmt_bar((s.s_to_bar(sel.b_s) * 100.0).round() / 100.0))
+                    format!("{track}, a range from bar {} to bar {}", aquafire_studio_engine::fmt_bar((s.s_to_bar(sel.a_s) * 100.0).round() / 100.0), aquafire_studio_engine::fmt_bar((s.s_to_bar(sel.b_s) * 100.0).round() / 100.0))
                 } else {
-                    format!("{track}, the clip at bar {}", starfire_engine::fmt_bar((s.s_to_bar(sel.a_s) * 100.0).round() / 100.0))
+                    format!("{track}, the clip at bar {}", aquafire_studio_engine::fmt_bar((s.s_to_bar(sel.a_s) * 100.0).round() / 100.0))
                 })
             }
             _ => None,
@@ -1263,7 +1263,7 @@ impl App {
             (Some(a), Some(b)) => Some(format!("{a}; also {b}")),
             (a, b) => a.or(b),
         };
-        let x = starfire_control::Extra {
+        let x = aquafire_studio_control::Extra {
             zips: self.zips.iter().map(|g| (g[0].title.clone(), g[0].path.display().to_string())).collect(),
             album_songs: self.album_songs.iter().map(|p| (p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string(), p.display().to_string())).collect(),
             mode: format!("{:?}", self.mode),
@@ -1311,12 +1311,12 @@ impl App {
                 c.request_repaint();
             }
         };
-        if settings.backend == starfire_ai::Backend::Codex {
+        if settings.backend == aquafire_studio_ai::Backend::Codex {
             // Codex: the one-shot path (commands in the reply, run afterwards).
             let x = self.extra.lock().map(|x| x.clone()).unwrap_or_default();
-            let ctx = starfire_ai::Context { summary: self.engine.try_lock().ok().and_then(|e| e.summary()), zips: x.zips, album_songs: x.album_songs, mode: x.mode };
+            let ctx = aquafire_studio_ai::Context { summary: self.engine.try_lock().ok().and_then(|e| e.summary()), zips: x.zips, album_songs: x.album_songs, mode: x.mode };
             std::thread::spawn(move || {
-                let r = starfire_ai::ask(&settings, &request, &ctx).map_err(|e| e.to_string());
+                let r = aquafire_studio_ai::ask(&settings, &request, &ctx).map_err(|e| e.to_string());
                 let _ = tx.send(Done::Ai(r));
                 wake();
             });
@@ -1324,22 +1324,22 @@ impl App {
         }
         let Some(sock) = self.control.as_ref().map(|c| c.path().display().to_string()) else {
             if let Some(t) = self.chat.running() {
-                t.state = chat::State::Failed("the control socket isn't running, so the assistant can't reach the song (see starfire.log)".into());
+                t.state = chat::State::Failed("the control socket isn't running, so the assistant can't reach the song (see aquafire-studio.log)".into());
             }
             self.chat_cancel = None;
             return;
         };
-        let mcp = starfire_ai::chat::McpServer { command: self_exe(), args: vec!["mcp".into(), "--socket".into(), sock] };
+        let mcp = aquafire_studio_ai::chat::McpServer { command: self_exe(), args: vec!["mcp".into(), "--socket".into(), sock] };
         let session = match &self.chat.session {
-            Some(id) => starfire_ai::chat::Session { id: id.clone(), resume: true },
-            None => starfire_ai::chat::Session::new(),
+            Some(id) => aquafire_studio_ai::chat::Session { id: id.clone(), resume: true },
+            None => aquafire_studio_ai::chat::Session::new(),
         };
         // Long tool calls (an import) can be quiet for a while.
-        let settings = starfire_ai::Settings { timeout: settings.timeout.max(Duration::from_secs(240)), ..settings };
+        let settings = aquafire_studio_ai::Settings { timeout: settings.timeout.max(Duration::from_secs(240)), ..settings };
         std::thread::spawn(move || {
             let tx2 = tx.clone();
             let w2 = wake.clone();
-            let r = starfire_ai::chat::turn(&settings, &session, &request, &mcp, &cancel, move |ev| {
+            let r = aquafire_studio_ai::chat::turn(&settings, &session, &request, &mcp, &cancel, move |ev| {
                 let _ = tx2.send(Done::ChatEvent(ev));
                 w2();
             });
@@ -1549,7 +1549,7 @@ impl App {
                     self.scan_tone_library();
                 }
                 Done::ChatEvent(ev) => {
-                    use starfire_ai::chat::Event;
+                    use aquafire_studio_ai::chat::Event;
                     if let Some(t) = self.chat.running() {
                         match ev {
                             Event::Text(s) => t.push_text(&s),
@@ -1674,7 +1674,7 @@ impl App {
             match self.audio.set_input(&port) {
                 Ok(()) => {
                     if let Ok(mut e) = self.engine.lock()
-                        && let Err(err) = e.tone.set_input(&starfire_audio::exact(&port))
+                        && let Err(err) = e.tone.set_input(&aquafire_studio_audio::exact(&port))
                     {
                         log::warn!("saving the guitar input: {err}");
                     }
@@ -1756,7 +1756,7 @@ impl App {
                     let sr = e.song().map(|s| s.sample_rate).unwrap_or(48_000) as f64;
                     let now = self.transport.position() as f64 / sr;
                     let st = self.audio.status();
-                    let rt = starfire_audio::Latency::for_buffer(st.buffer).round_trip_frames as f64 / sr;
+                    let rt = aquafire_studio_audio::Latency::for_buffer(st.buffer).round_trip_frames as f64 / sr;
                     let from = match e.loop_bars().zip(e.song()) {
                         Some(((a, _), s)) if (now - s.bar_to_s(a)).abs() < 0.5 => s.bar_to_s(a),
                         _ => (now - rt).max(0.0),
@@ -1890,7 +1890,7 @@ impl App {
         }
         starts.push(1.0);
         starts.sort_by(f64::total_cmp);
-        starts.dedup_by(|a, b| starfire_model::same_line(*a, *b));
+        starts.dedup_by(|a, b| aquafire_studio_model::same_line(*a, *b));
         let target = if forward {
             starts.iter().copied().find(|b| *b > bar + 1e-6)
         } else {
@@ -1921,7 +1921,7 @@ impl App {
         self.tuner_reading = None;
         if open {
             let rate = self.audio.status().sample_rate.max(1) as f32;
-            self.tuner = Some(starfire_devices::tuner::Tuner::new(rate));
+            self.tuner = Some(aquafire_studio_devices::tuner::Tuner::new(rate));
             // What was waiting in the ring is old.
             self.meters.drain_tuner(&mut self.tuner_buf);
         } else {
@@ -1939,8 +1939,8 @@ impl App {
             self.tuner_reading = tu.feed(&self.tuner_buf);
         }
         let t = self.theme;
-        let port = self.audio.guitar_port().map(starfire_audio::pretty);
-        let v = tuner::View { t: &t, reading: self.tuner_reading, input: port.as_deref(), strings: &starfire_model::tab::STANDARD_TUNING };
+        let port = self.audio.guitar_port().map(aquafire_studio_audio::pretty);
+        let v = tuner::View { t: &t, reading: self.tuner_reading, input: port.as_deref(), strings: &aquafire_studio_model::tab::STANDARD_TUNING };
         if tuner::show(ctx, self.tuner_at, &v) {
             self.tuner_show(false);
         }
@@ -2006,10 +2006,10 @@ impl App {
         let Some(song) = self.snap.song.clone() else { return };
         let Some(tr) = song.track(track) else { return };
         if self.drums.kits.is_empty() && self.drums.scanned.is_none() {
-            self.drums.kits = starfire_plugins::find_kits(&starfire_plugins::kits_dir());
+            self.drums.kits = aquafire_studio_plugins::find_kits(&aquafire_studio_plugins::kits_dir());
         }
         let kit = tr.midi.as_ref().and_then(|m| {
-            let starfire_model::Instrument::DrumGizmo { kit } = &m.instrument;
+            let aquafire_studio_model::Instrument::DrumGizmo { kit } = &m.instrument;
             self.drums.kits.iter().find(|k| &k.file == kit).cloned()
         });
         let t = self.theme;
@@ -2024,7 +2024,7 @@ impl App {
 
     /// The Kit view's COMPARE keys: hold B for Before, D for the difference alone.
     fn kit_keys(&mut self, ctx: &egui::Context) {
-        use starfire_engine::focus::Listen;
+        use aquafire_studio_engine::focus::Listen;
         if !self.kit_view_shows() {
             return;
         }
@@ -2256,7 +2256,7 @@ impl App {
         };
         let (a, b) = (song.s_to_bar(sel.a_s), song.s_to_bar(sel.b_s));
         let clip =
-            starfire_model::clip_edit::at(tr.clips(), sel.a_s, 0.0).map(|i| tr.clips()[i].clone());
+            aquafire_studio_model::clip_edit::at(tr.clips(), sel.a_s, 0.0).map(|i| tr.clips()[i].clone());
         let cmd = match op {
             ClipOp::SplitAtPlayhead => Command::SplitClip {
                 track: name,
@@ -2458,11 +2458,11 @@ impl App {
             // Latency and glitches.
             let st = self.audio.status();
             if st.running {
-                use starfire_audio::Latency;
+                use aquafire_studio_audio::Latency;
                 let l = Latency::for_buffer(st.buffer);
                 let rt = Latency::ms(l.round_trip_frames, st.sample_rate);
                 let tip = format!(
-                    "Round trip, output jack to input jack: {rt:.1} ms ({} frames), {}.\nThis is what you feel when playing through STAR/FIRE, and what recordings are shifted back by.\nBuffer: {} frames ({:.2} ms). Change it in the Settings menu.",
+                    "Round trip, output jack to input jack: {rt:.1} ms ({} frames), {}.\nThis is what you feel when playing through Aquafire Studio, and what recordings are shifted back by.\nBuffer: {} frames ({:.2} ms). Change it in the Settings menu.",
                     l.round_trip_frames,
                     if l.measured { "measured with a loopback cable" } else { "estimated (measured only at 64 and 128 frames)" },
                     st.buffer,
@@ -2473,7 +2473,7 @@ impl App {
                 let g = st.xruns;
                 let gcol = if g == 0 { t.ok } else { t.rec };
                 let tip = format!(
-                    "{tip}\n\nThe second number: {g} glitches, audio cycles that missed their deadline (xruns) since STAR/FIRE started or this was last reset. Each one is a click or a short gap.\n{} cycles at {} frames · slowest {} µs\nClick to reset the glitches.",
+                    "{tip}\n\nThe second number: {g} glitches, audio cycles that missed their deadline (xruns) since Aquafire Studio started or this was last reset. Each one is a click or a short gap.\n{} cycles at {} frames · slowest {} µs\nClick to reset the glitches.",
                     st.callbacks, st.buffer, st.max_callback_us
                 );
                 if widgets::readout_with(ui, &t, "Latency · xruns", &value, t.lt, Some((&g.to_string(), gcol)), true, &tip).clicked() {
@@ -2483,9 +2483,9 @@ impl App {
                 widgets::readout(ui, &t, "Audio", "off", t.rec, &st.error.unwrap_or_else(|| "Audio did not start".into()));
             }
             // App volume: what you hear only, never the mix or a bounce.
-            let off = starfire_engine::render::VOLUME_OFF_DB;
+            let off = aquafire_studio_engine::render::VOLUME_OFF_DB;
             let db = self.transport.volume_db();
-            let tip = "STAR/FIRE's output volume. It sets what you hear and nothing else: the song's mix, \
+            let tip = "Aquafire Studio's output volume. It sets what you hear and nothing else: the song's mix, \
                        its meter and bounces are not affected.\nDrag or click to set · scroll for 1 dB steps · \
                        double-click for 0 dB.\nThe thin line under it is the level you are hearing.";
             let (_, edit) = widgets::volume_fader(ui, &t, "Volume", db, off, self.meter_peak * self.transport.volume_gain(), tip);
@@ -2674,7 +2674,7 @@ impl App {
         {
             if self.disk.is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(5)) {
                 let sr = self.snap.song.as_ref().map(|s| s.sample_rate).unwrap_or(48_000);
-                self.disk = Some((Instant::now(), starfire_engine::record::minutes_left(dir, sr).map(|m| m / 60.0)));
+                self.disk = Some((Instant::now(), aquafire_studio_engine::record::minutes_left(dir, sr).map(|m| m / 60.0)));
             }
             if let Some((_, Some(h))) = self.disk {
                 rec.push_str(&format!("Disk: {} of recording left   ·   ", if h >= 10.0 { format!("{h:.0} h") } else if h >= 1.0 { format!("{h:.1} h") } else { format!("{:.0} min", h * 60.0) }));
@@ -2691,8 +2691,8 @@ impl App {
                 format!(
                     "Assistant: {}",
                     match self.ai.backend {
-                        starfire_ai::Backend::Claude => "Claude",
-                        starfire_ai::Backend::Codex => "Codex",
+                        aquafire_studio_ai::Backend::Claude => "Claude",
+                        aquafire_studio_ai::Backend::Codex => "Codex",
                     }
                 ),
                 t.dim,
@@ -2860,11 +2860,11 @@ impl App {
         }
         let suggestions: &[&str] = if self.snap.song.is_none() { &["Import a song", "What can you do?"] } else { &["Name the sections", "What's in the chorus?", "Loop the solo"] };
         let backend = match self.ai.backend {
-            starfire_ai::Backend::Claude => format!("Claude · {}", self.ai.model.as_deref().map(starfire_ai::model_name).unwrap_or("default")),
-            starfire_ai::Backend::Codex => "Codex (one-shot)".to_string(),
+            aquafire_studio_ai::Backend::Claude => format!("Claude · {}", self.ai.model.as_deref().map(aquafire_studio_ai::model_name).unwrap_or("default")),
+            aquafire_studio_ai::Backend::Codex => "Codex (one-shot)".to_string(),
         };
         let queued: Vec<String> = self.chat_queue.iter().cloned().collect();
-        let view = chat::View { t: &t, chat: &self.chat, busy: self.chat_busy(), queued: &queued, can_undo_last: self.can_undo_last_turn(), suggestions, backend: &backend, model: (self.ai.backend == starfire_ai::Backend::Claude).then(|| self.ai.model.as_deref().unwrap_or_default()) };
+        let view = chat::View { t: &t, chat: &self.chat, busy: self.chat_busy(), queued: &queued, can_undo_last: self.can_undo_last_turn(), suggestions, backend: &backend, model: (self.ai.backend == aquafire_studio_ai::Backend::Claude).then(|| self.ai.model.as_deref().unwrap_or_default()) };
         let chat_acts = chat::panel(ui, chat_rect, &view, &mut self.chat_input, self.chat_open);
         for a in chat_acts {
             match a {
@@ -2926,15 +2926,15 @@ impl App {
                     if let Some(m) = &tr.midi {
                         let d = &mut self.drums;
                         if d.scanned.is_none_or(|at| at.elapsed().as_secs() >= 10) {
-                            d.kits = starfire_plugins::find_kits(&starfire_plugins::kits_dir());
-                            d.profiles = starfire_model::KitProfile::list(&self.snap.tone.album);
+                            d.kits = aquafire_studio_plugins::find_kits(&aquafire_studio_plugins::kits_dir());
+                            d.profiles = aquafire_studio_model::KitProfile::list(&self.snap.tone.album);
                             d.files = drums::midi_files(self.snap.song_dir.as_deref());
                             d.scanned = Some(Instant::now());
                         }
                         let player = self.engine.try_lock().ok().and_then(|e| e.player(tr.id).cloned()).or_else(|| d.player.clone().filter(|_| d.player_for == Some(tr.id)));
                         d.player = player.clone();
                         d.player_for = Some(tr.id);
-                        let starfire_model::Instrument::DrumGizmo { kit: kit_file } = &m.instrument;
+                        let aquafire_studio_model::Instrument::DrumGizmo { kit: kit_file } = &m.instrument;
                         let kit = d.kits.iter().find(|k| &k.file == kit_file);
                         let clock = self.transport.clock();
                         let sr = self.audio.status().sample_rate.max(1) as f64;
@@ -2954,7 +2954,7 @@ impl App {
                         let status = player.as_ref().map(|p| p.status());
                         if pads.iter().any(|p| p.lit > 0.0) {
                             ui.ctx().request_repaint();
-                        } else if status == Some(starfire_engine::instrument::Status::Loading) || status.is_none() {
+                        } else if status == Some(aquafire_studio_engine::instrument::Status::Loading) || status.is_none() {
                             ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
                         }
                         let dv = drums::View {
@@ -3049,7 +3049,7 @@ impl App {
                     Mode::Record => {
                         if let Some(song) = self.snap.song.as_deref() {
                             let st = self.audio.status();
-                            let l = starfire_audio::Latency::for_buffer(st.buffer);
+                            let l = aquafire_studio_audio::Latency::for_buffer(st.buffer);
                             let counting = self.transport.counting_in().map(|f| (f / (60.0 / song.bpm_at(self.play_s()) * song.sample_rate as f64)).ceil() as u32);
                             let rv = record::View {
                                 t: &t,
@@ -3062,7 +3062,7 @@ impl App {
                                 loop_bars: self.snap.loop_bars,
                                 counting_in: counting,
                                 in_db: self.tone_in_db,
-                                round_trip_ms: starfire_audio::Latency::ms(l.round_trip_frames, st.sample_rate.max(1)),
+                                round_trip_ms: aquafire_studio_audio::Latency::ms(l.round_trip_frames, st.sample_rate.max(1)),
                                 tone: &self.snap.tone.tone,
                                 rig: &self.snap.tone.rig,
                                 auditioning: self.snap.auditioning,
@@ -3384,7 +3384,7 @@ impl eframe::App for Shell {
                 song_rect.center() + Vec2::new(0.0, 14.0),
                 egui::Align2::CENTER_CENTER,
                 app.busy.clone().unwrap_or_else(|| {
-                    "Choose a stem zip in the Import card, or ask STAR/FIRE.".into()
+                    "Choose a stem zip in the Import card, or ask Aquafire Studio.".into()
                 }),
                 fonts::ui(14.0),
                 t.dim,
@@ -3513,18 +3513,18 @@ fn plugin_scope<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R
     add(ui)
 }
 
-/// Opens the STAR/FIRE window.
+/// Opens the Aquafire Studio window.
 pub fn run() -> eframe::Result {
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("STAR/FIRE")
-            .with_app_id("starfire")
+            .with_title("Aquafire Studio")
+            .with_app_id("aquafire-studio")
             .with_inner_size([1707.0 * 1.5, 1920.0 * 1.5])
             .with_min_inner_size([900.0, 700.0]),
         ..Default::default()
     };
     eframe::run_native(
-        "starfire",
+        "aquafire-studio",
         opts,
         Box::new(|cc| Ok(Box::new(Shell { app: App::new(cc) }))),
     )
@@ -3536,15 +3536,15 @@ pub fn run() -> eframe::Result {
 struct Drums {
     ui: drums::State,
     kit_ui: kit::State,
-    kits: Vec<starfire_plugins::Kit>,
-    profiles: Vec<starfire_model::KitProfile>,
+    kits: Vec<aquafire_studio_plugins::Kit>,
+    profiles: Vec<aquafire_studio_model::KitProfile>,
     files: Vec<std::path::PathBuf>,
     scanned: Option<Instant>,
-    player: Option<std::sync::Arc<starfire_engine::instrument::Player>>,
+    player: Option<std::sync::Arc<aquafire_studio_engine::instrument::Player>>,
     player_for: Option<u32>,
 }
 
 /// Tracks that can carry a tab: guitar parts that are audio.
-fn tab_track(t: &starfire_model::Track) -> bool {
-    t.role == starfire_model::Role::Guitar && !t.is_midi()
+fn tab_track(t: &aquafire_studio_model::Track) -> bool {
+    t.role == aquafire_studio_model::Role::Guitar && !t.is_midi()
 }

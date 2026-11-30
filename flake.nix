@@ -1,19 +1,19 @@
 {
-  description = "Starfire: a personal Linux DAW for recording albums";
+  description = "Aquafire Studio: a personal Linux DAW for recording albums";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
   outputs = { self, nixpkgs }:
     let
-      # Starfire targets this one Linux workstation only.
+      # Aquafire Studio targets this one Linux workstation only.
       system = "x86_64-linux";
       pkgs = import nixpkgs { inherit system; };
 
-      # The open-source plugins Starfire is developed and tested against.
+      # The open-source plugins Aquafire Studio is developed and tested against.
       # They come from Nixpkgs, not the host distro, so they link against the same
       # glibc and libraries as the binary that loads them.
       plugins = pkgs.symlinkJoin {
-        name = "starfire-plugins";
+        name = "aquafire-studio-plugins";
         paths = with pkgs; [
           lsp-plugins            # EQ, compressor, gate, de-esser, delay, chorus/flanger/phaser (CLAP/LV2/VST3)
           dragonfly-reverb       # plate / hall / room (CLAP/LV2/VST3)
@@ -28,13 +28,13 @@
         ];
       };
 
-      # PipeWire client config for STAR/FIRE's JACK connection. The stock jack.conf lets the
+      # PipeWire client config for Aquafire Studio's JACK connection. The stock jack.conf lets the
       # realtime module ask the desktop portal for the allowed realtime budget; on this host the
       # portal fails ("Could not map tid") and the module sets RLIMIT_RTTIME to 0, after which
       # rtkit grants RT anyway and the kernel SIGKILLs the app the first time its audio thread
       # is caught running. Skip the portal (rtkit answers with its 200 ms budget) and cap the
       # budget explicitly. Verified 2026-11-21: limit 0 → killed within seconds; see commit log.
-      pipewireConf = pkgs.runCommand "starfire-pipewire-conf" { } ''
+      pipewireConf = pkgs.runCommand "aquafire-studio-pipewire-conf" { } ''
         mkdir -p $out
         cp -r ${pkgs.pipewire}/share/pipewire/. $out/
         chmod -R u+w $out

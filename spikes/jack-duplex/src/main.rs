@@ -24,7 +24,7 @@ fn main() {
     // SAFETY: single-threaded at this point; nothing else reads the environment concurrently.
     unsafe { std::env::set_var("PIPEWIRE_QUANTUM", format!("{frames}/48000")) };
 
-    let (client, status) = jack::Client::new("starfire-spike", jack::ClientOptions::NO_START_SERVER).expect("JACK client (is PipeWire running?)");
+    let (client, status) = jack::Client::new("aquafire-studio-spike", jack::ClientOptions::NO_START_SERVER).expect("JACK client (is PipeWire running?)");
     println!("client up (status {status:?}): {} Hz, {} frames per period ({:.2} ms)", client.sample_rate(), client.buffer_size(), client.buffer_size() as f64 / client.sample_rate() as f64 * 1000.0);
 
     let in1 = client.register_port("in_1", jack::AudioIn::default()).unwrap();

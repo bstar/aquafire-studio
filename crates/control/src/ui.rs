@@ -2,7 +2,7 @@
 //! [`crate::REFERENCE`]'s commands, sent with `run_commands`).
 //!
 //! The socket's `app_command` tool takes one of these (`{"cmd":"mode","mode":"tone"}`); `app_state`
-//! returns what the app shows right now; `app_help` returns this table. `starfire-cli ctl` and the
+//! returns what the app shows right now; `app_help` returns this table. `aquafire-studio-cli ctl` and the
 //! assistant (over MCP) use the same table, so every button has a command and the
 //! help can't drift from what the app accepts (a test in the ui crate parses every example).
 
@@ -52,7 +52,7 @@ pub const COMMANDS: &[Spec] = &[
     s("Transport", "next_section", &[], "The next section (→).", r#"{"cmd":"next_section"}"#),
     s("Transport", "click", &["on?"], "Metronome on or off; no argument toggles (C).", r#"{"cmd":"click","on":false}"#),
     s("Transport", "repeat", &["on?"], "Repeat on or off; no argument toggles. On: a song that reaches its end plays again from the beginning. Off: it goes back to the beginning and stops.", r#"{"cmd":"repeat","on":true}"#),
-    s("Transport", "volume", &["db"], "STAR/FIRE's listening volume in dB (not the mix or bounces).", r#"{"cmd":"volume","db":-6}"#),
+    s("Transport", "volume", &["db"], "Aquafire Studio's listening volume in dB (not the mix or bounces).", r#"{"cmd":"volume","db":-6}"#),
     // Settings
     s("Settings", "ui_scale", &["percent"], "UI scale: 100, 125, 150, 175 or 200.", r#"{"cmd":"ui_scale","percent":125}"#),
     s("Settings", "buffer", &["mode", "frames"], "Audio buffer for record (Record and Tone) or playback (everywhere else), in frames.", r#"{"cmd":"buffer","mode":"record","frames":64}"#),
@@ -119,10 +119,10 @@ pub fn help_text() -> String {
 /// Builds a command from CLI words: `name pos1 pos2 key=value …`. Values are JSON when they
 /// parse as JSON (numbers, true/false, null), text otherwise.
 pub fn from_words(words: &[String]) -> Result<Value, String> {
-    let (name, rest) = words.split_first().ok_or("which command? (`starfire-cli ctl help` lists them)")?;
+    let (name, rest) = words.split_first().ok_or("which command? (`aquafire-studio-cli ctl help` lists them)")?;
     let spec = COMMANDS.iter().find(|c| c.name == name.as_str()).ok_or_else(|| {
         let near: Vec<&str> = COMMANDS.iter().map(|c| c.name).filter(|n| n.contains(name.as_str()) || name.contains(n)).collect();
-        format!("no app command called {name:?}{}. `starfire-cli ctl help` lists them; song edits go through `starfire-cli ctl run`.", if near.is_empty() { String::new() } else { format!(" (did you mean {}?)", near.join(", ")) })
+        format!("no app command called {name:?}{}. `aquafire-studio-cli ctl help` lists them; song edits go through `aquafire-studio-cli ctl run`.", if near.is_empty() { String::new() } else { format!(" (did you mean {}?)", near.join(", ")) })
     })?;
     let names: Vec<&str> = spec.args.iter().map(|a| a.trim_end_matches('?')).collect();
     let mut obj = serde_json::Map::new();

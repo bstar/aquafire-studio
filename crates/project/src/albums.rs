@@ -1,6 +1,6 @@
 //! Albums: the songs in the library, grouped and put in order.
 //!
-//! Every song is a folder in the library folder (`~/Music/STARFIRE/<song>/`); which album a
+//! Every song is a folder in the library folder (`~/Music/Aquafire Studio/<song>/`); which album a
 //! song is on, and where, is kept in `albums.json` beside them. Nothing is moved on disk when
 //! a song changes album, so tones, kits and caches keep working.
 //!
@@ -207,7 +207,7 @@ pub fn song_info(root: &Path, song: &str) -> Option<SongInfo> {
         #[serde(default)]
         tracks: Vec<serde::de::IgnoredAny>,
     }
-    let b = std::fs::read(root.join(song).join(starfire_model::SONG_FILE)).ok()?;
+    let b = std::fs::read(root.join(song).join(aquafire_studio_model::SONG_FILE)).ok()?;
     let p: Part = serde_json::from_slice(&b).ok()?;
     Some(SongInfo { bpm: p.bpm, length_s: p.length_s, tracks: p.tracks.len() })
 }
@@ -217,7 +217,7 @@ mod tests {
     use super::*;
 
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("starfire-albums-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("aquafire-studio-albums-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -226,7 +226,7 @@ mod tests {
     fn song(root: &Path, name: &str) {
         let d = root.join(name);
         std::fs::create_dir_all(&d).unwrap();
-        std::fs::write(d.join(starfire_model::SONG_FILE), r#"{"bpm":121.0,"length_s":200.5,"tracks":[{},{}]}"#).unwrap();
+        std::fs::write(d.join(aquafire_studio_model::SONG_FILE), r#"{"bpm":121.0,"length_s":200.5,"tracks":[{},{}]}"#).unwrap();
     }
 
     #[test]

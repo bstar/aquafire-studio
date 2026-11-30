@@ -1,6 +1,6 @@
 [package]
-name = "starfire-control"
-description = "STAR/FIRE control: the engine's tools over a local socket, and the stdio MCP server the assistant uses"
+name = "aquafire-studio-control"
+description = "Aquafire Studio control: the engine's tools over a local socket, and the stdio MCP server the assistant uses"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,8 +8,8 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
-starfire-engine.workspace = true
-starfire-model.workspace = true
+aquafire-studio-engine.workspace = true
+aquafire-studio-model.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 log.workspace = true

@@ -9,9 +9,9 @@
 
 use crate::instrument::Mix;
 use serde::Serialize;
-use starfire_plugins::drumgizmo::{MAX_BLOCK, MIX_GAIN};
-use starfire_plugins::drummix::{Control, DrumMix, MICS, PARTS, mic_part};
-use starfire_plugins::{Event, Instrument, Kit};
+use aquafire_studio_plugins::drumgizmo::{MAX_BLOCK, MIX_GAIN};
+use aquafire_studio_plugins::drummix::{Control, DrumMix, MICS, PARTS, mic_part};
+use aquafire_studio_plugins::{Event, Instrument, Kit};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -166,7 +166,7 @@ impl Clip {
 
     /// The kit's channel names and its raw mics over all of `ph`, gaps and all.
     pub fn render_raw(kit: &Kit, sample_rate: u32, ph: &Phrases) -> Result<(Vec<String>, Vec<Vec<f32>>), String> {
-        let mut dg = starfire_plugins::DrumGizmo::load(kit, sample_rate, MAX_BLOCK, true, std::time::Duration::from_secs(600))?;
+        let mut dg = aquafire_studio_plugins::DrumGizmo::load(kit, sample_rate, MAX_BLOCK, true, std::time::Duration::from_secs(600))?;
         dg.keep_raw();
         let (mut l, mut r) = (vec![0.0f32; MAX_BLOCK], vec![0.0f32; MAX_BLOCK]);
         let mut events = Vec::new();
@@ -761,7 +761,7 @@ pub fn make(track: u32, key: u64, kit: PathBuf, sample_rate: u32, ph: Phrases, d
         }
         let t0 = std::time::Instant::now();
         let folder = kit.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-        let found = starfire_plugins::kit::kits_in(&folder).into_iter().find(|k| k.file == kit).map(Ok).unwrap_or_else(|| starfire_plugins::read_kit(&kit, None));
+        let found = aquafire_studio_plugins::kit::kits_in(&folder).into_iter().find(|k| k.file == kit).map(Ok).unwrap_or_else(|| aquafire_studio_plugins::read_kit(&kit, None));
         let r = found.and_then(|k| Clip::render(&k, sample_rate, &ph));
         if r.is_ok() {
             log::info!("focus clip made in {:.1} s", t0.elapsed().as_secs_f64());

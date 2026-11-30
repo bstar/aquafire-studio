@@ -37,7 +37,7 @@ struct Rec {
 pub fn glitch_test(out_pattern: &str, in_pattern: &str, frames: u32, seconds: u32) -> Result<GlitchReport, Error> {
     // SAFETY: called before any other thread in this (diagnostic) process reads the environment.
     unsafe { std::env::set_var("PIPEWIRE_QUANTUM", format!("{frames}/48000")) };
-    let (client, _) = jack::Client::new("starfire-glitch", jack::ClientOptions::NO_START_SERVER)?;
+    let (client, _) = jack::Client::new("aquafire-studio-glitch", jack::ClientOptions::NO_START_SERVER)?;
     let rate = client.sample_rate() as u32;
     let mut out_l = client.register_port("out_L", jack::AudioOut::default())?;
     let mut out_r = client.register_port("out_R", jack::AudioOut::default())?;

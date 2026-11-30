@@ -1,13 +1,13 @@
 //! Plays a clean guitar recording through a saved tone, offline, to measure a tone.
-//! `cargo run --release -p starfire-engine --example tone_render -- ALBUM TONE DI.wav OUT.wav [BPM] [FROM_S] [LEN_S]`
+//! `cargo run --release -p aquafire-studio-engine --example tone_render -- ALBUM TONE DI.wav OUT.wav [BPM] [FROM_S] [LEN_S]`
 //! Nothing is saved: the album's tones and the rig file are only read.
-use starfire_project::{Audio, read_wav, write_wav};
+use aquafire_studio_project::{Audio, read_wav, write_wav};
 use std::path::Path;
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let num = |i: usize, d: f64| a.get(i).and_then(|s| s.parse().ok()).unwrap_or(d);
-    let mut rig = starfire_engine::tone::ToneRig::new(Path::new(&a[1]).to_path_buf(), false);
+    let mut rig = aquafire_studio_engine::tone::ToneRig::new(Path::new(&a[1]).to_path_buf(), false);
     rig.set_bpm(num(5, 120.0));
     println!("{}", rig.open(&a[2]).expect("tone"));
     let _ = rig.set_monitor(Some(true), Some(0.0));

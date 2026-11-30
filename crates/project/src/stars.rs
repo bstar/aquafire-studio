@@ -38,7 +38,7 @@ mod tests {
 
     #[test]
     fn round_trip() {
-        let dir = std::env::temp_dir().join(format!("starfire-stars-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("aquafire-studio-stars-{}", std::process::id()));
         let mut s = load(&dir);
         assert!(s.is_empty());
         assert!(toggle(&dir, &mut s, "amps/Mesa Mark V/a.nam").unwrap());

@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Aquafire Studio
+GenericName=Digital Audio Workstation
+Comment=Practise and record songs
+Exec=/home/bstar/.local/bin/aquafire-studio
+TryExec=/home/bstar/.local/bin/aquafire-studio
+Icon=aquafire-studio
+Terminal=false
+StartupNotify=true
+StartupWMClass=aquafire-studio
+Categories=AudioVideo;Audio;Recorder;
+Keywords=daw;audio;recording;aquafire-studio;

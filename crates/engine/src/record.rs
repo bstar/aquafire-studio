@@ -7,7 +7,7 @@
 //! earlier. Count-ins, stops and loop wraps then split the takes in the right places by
 //! themselves: a pass ends exactly where the player heard the loop wrap.
 
-use starfire_project::Audio;
+use aquafire_studio_project::Audio;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
@@ -135,7 +135,7 @@ impl Recorder {
         let (etx, erx) = mpsc::channel();
         let (s2, l2) = (session.clone(), live.clone());
         std::thread::Builder::new()
-            .name("starfire-recorder".into())
+            .name("aquafire-studio-recorder".into())
             .spawn(move || Writer { rx, session: s2, events: etx, open: None, live: l2 }.run())
             .expect("recorder thread");
         let cap = Capture { tx, delay: vec![NONE; DELAY].into_boxed_slice(), w: 0, active: false, dropped: dropped.clone() };
@@ -331,7 +331,7 @@ mod tests {
 
     #[test]
     fn takes_line_up_by_the_round_trip_and_split_at_the_loop_wrap() {
-        let dir = std::env::temp_dir().join(format!("starfire-rec-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("aquafire-studio-rec-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let (rec, mut cap) = Recorder::new();
@@ -364,14 +364,14 @@ mod tests {
             }
             assert!(dir.join(&t.file).is_file() && dir.join(&t.di).is_file());
         }
-        let back = starfire_project::read_wav(&dir.join(&takes[1].di)).unwrap();
+        let back = aquafire_studio_project::read_wav(&dir.join(&takes[1].di)).unwrap();
         assert_eq!(back.frames(), 1000);
         assert_eq!(back.channels[0][0], 500.0);
         let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
     fn a_lead_in_before_each_pass_is_part_of_its_take() {
-        let dir = std::env::temp_dir().join(format!("starfire-rec-lead-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("aquafire-studio-rec-lead-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let (rec, mut cap) = Recorder::new();

@@ -1,16 +1,16 @@
-//! STAR/FIRE control: the assistant's way in.
+//! Aquafire Studio control: the assistant's way in.
 //!
-//! The running app (or `starfire-cli ask`) listens on a Unix socket. The assistant's CLI starts
-//! `starfire mcp --socket PATH`, a small stdio [MCP](https://modelcontextprotocol.io) server that
+//! The running app (or `aquafire-studio-cli ask`) listens on a Unix socket. The assistant's CLI starts
+//! `aquafire-studio mcp --socket PATH`, a small stdio [MCP](https://modelcontextprotocol.io) server that
 //! forwards each tool call to that socket, so the assistant changes the song through the same
-//! [`starfire_engine::Command`]s the buttons use, sees every result, and can check its work:
+//! [`aquafire_studio_engine::Command`]s the buttons use, sees every result, and can check its work:
 //!
 //! ```text
-//! claude ──stdio/JSON-RPC──▶ starfire mcp ──socket/JSON lines──▶ STAR/FIRE (engine)
+//! claude ──stdio/JSON-RPC──▶ aquafire-studio mcp ──socket/JSON lines──▶ Aquafire Studio (engine)
 //! ```
 //!
 //! Tools: `song_state`, `run_commands`, `resolve_positions`, `undo` (see [`tools`]), and the
-//! app's own `app_state`, `app_command`, `app_help` (see [`ui`]); `starfire-cli ctl` sends the
+//! app's own `app_state`, `app_command`, `app_help` (see [`ui`]); `aquafire-studio-cli ctl` sends the
 //! same calls, so everything the app does can be done from the command line.
 //! Socket protocol: one JSON object per line each way, `{"tool":…,"args":{…}}` →
 //! `{"ok":bool,"text":"…"}`.
@@ -18,7 +18,7 @@
 pub mod ui;
 
 use serde_json::{Value, json};
-use starfire_engine::{Command, Engine, Pos, Who, fmt_bar, resolve_pos};
+use aquafire_studio_engine::{Command, Engine, Pos, Who, fmt_bar, resolve_pos};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -56,7 +56,7 @@ pub const REFERENCE: &str = r#"Commands (JSON objects with a "cmd" field; bars a
 - {"cmd":"locate","bar":POS}  {"cmd":"play"}  {"cmd":"stop"}
 
 
-Tracks, merging and bouncing (STAR/FIRE CAN do all of this; the musician also has these on the Track card, opened by clicking a track name, and the Bounce card in Mix mode):
+Tracks, merging and bouncing (Aquafire Studio CAN do all of this; the musician also has these on the Track card, opened by clicking a track name, and the Bounce card in Mix mode):
 - {"cmd":"merge_tracks","tracks":["Keyboard","Synth"],"name":"Keys + Synth","keep_originals":false}   combine two or more tracks into ONE new track: their clips, fades, levels and pan are rendered (bounced) into a new audio file, audio/<name> (merged).wav, and a new track plays it in the first track's place. Mute and solo are ignored. The originals are removed (keep_originals true keeps them, muted, for comparing). One undo step brings everything back. This is the answer to "merge", "combine", "join", "bounce down", "consolidate", "make X and Y one track", "glue the guitars together". Pick a short name from the parts ("Keys + Synth", "Guitars", "Vocals") unless the musician gives one. The new track starts at 0 dB, centre (the levels are already in the audio).
 - {"cmd":"bounce","range":"song","stems":false,"format":"flac24","rate":44100,"normalize_db":-1}   export a file: the mix through the master and limiter (or, with stems true, each audible track as its own file in a "<song> stems" folder) into the folder the musician chose; "bounce" in the state shows that folder and the saved settings. range "song" or "loop"; format "wav16", "wav24", "wav32f", "flac16", "flac24", "mp3_320" or "mp3_v0"; rate 44100 or 48000; normalize_db -1 or -0.3 peaks the file there (leave it out to keep the level as mixed). Give only what the musician asked for; anything left out uses the saved settings. If "bounce.folder" is null, it fails: ask them to pick a folder on the Bounce card in Mix mode (you can't choose one). It takes a few seconds; reply with the file it wrote. "Export", "render", "mixdown", "make an MP3" all mean bounce. Merging tracks inside the song is merge_tracks, not bounce.
 - {"cmd":"rename_track","track":NAME,"name":S}  {"cmd":"delete_track","track":NAME}   undoable; deleting leaves the audio file on disk
@@ -157,7 +157,7 @@ pub fn tools() -> Value {
     json!([
         {
             "name": "song_state",
-            "description": "The open song as STAR/FIRE has it right now: tempo, bar 1, bar count, tracks (gain, mute, solo), sections, clip edits, loop, playhead, what the musician has selected, recent changes (who made them), the stem zips that can be imported and the album's songs. With levels (default true) it adds every track's per-beat loudness map and the per-phrase activity, which is how you 'see' the audio. Call it before changing anything, and again afterwards if you need to check more than run_commands reports.",
+            "description": "The open song as Aquafire Studio has it right now: tempo, bar 1, bar count, tracks (gain, mute, solo), sections, clip edits, loop, playhead, what the musician has selected, recent changes (who made them), the stem zips that can be imported and the album's songs. With levels (default true) it adds every track's per-beat loudness map and the per-phrase activity, which is how you 'see' the audio. Call it before changing anything, and again afterwards if you need to check more than run_commands reports.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -167,7 +167,7 @@ pub fn tools() -> Value {
         },
         {
             "name": "run_commands",
-            "description": format!("Runs STAR/FIRE commands in order, exactly as if the musician pressed the buttons. Each one is undoable and shows in Recent changes as the assistant's. Stops at the first command that fails (later ones are skipped and listed). Returns what each command did or why it failed, then the song afterwards (sections, clips, tracks, loop) so you can check the result matches the request.\n\n{REFERENCE}"),
+            "description": format!("Runs Aquafire Studio commands in order, exactly as if the musician pressed the buttons. Each one is undoable and shows in Recent changes as the assistant's. Stops at the first command that fails (later ones are skipped and listed). Returns what each command did or why it failed, then the song afterwards (sections, clips, tracks, loop) so you can check the result matches the request.\n\n{REFERENCE}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -189,7 +189,7 @@ pub fn tools() -> Value {
         },
         {
             "name": "app_state",
-            "description": "What STAR/FIRE shows right now, apart from the song: the mode tab, which track or group card is open, the lane selection, the Tone page's block and library, transport (playing, recording, playhead, click, volume), theme, UI scale, audio devices and buffers, layout sizes, the assistant chat, bounce settings and TONE3000 results.",
+            "description": "What Aquafire Studio shows right now, apart from the song: the mode tab, which track or group card is open, the lane selection, the Tone page's block and library, transport (playing, recording, playhead, click, volume), theme, UI scale, audio devices and buffers, layout sizes, the assistant chat, bounce settings and TONE3000 results.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
@@ -259,7 +259,7 @@ fn brief(e: &Engine) -> Value {
         "bars": s.bar_count(),
         "length_s": (s.length_s * 100.0).round() / 100.0,
         "tracks": sum.as_ref().map(|x| x.tracks.clone()).unwrap_or_default(),
-        "groups": s.groups.iter().map(|g| json!({ "name": g.name, "tracks": s.members(g.id).map(|t| t.name.clone()).collect::<Vec<_>>(), "db": g.gain_db, "pan": starfire_model::pan_label(g.pan), "mute": g.mute, "solo": g.solo, "folded": g.folded })).collect::<Vec<_>>(),
+        "groups": s.groups.iter().map(|g| json!({ "name": g.name, "tracks": s.members(g.id).map(|t| t.name.clone()).collect::<Vec<_>>(), "db": g.gain_db, "pan": aquafire_studio_model::pan_label(g.pan), "mute": g.mute, "solo": g.solo, "folded": g.folded })).collect::<Vec<_>>(),
         "sections": s.sections.iter().map(|x| json!({ "name": x.name, "start_bar": x.start_bar, "end_bar": x.end_bar, "span": x.span(s.beats_per_bar), "note": x.note })).collect::<Vec<_>>(),
         "clips": sum.as_ref().map(|x| x.clips.clone()).unwrap_or_default(),
         "loop_bars": e.loop_bars(),
@@ -270,7 +270,7 @@ fn brief(e: &Engine) -> Value {
         "tabs": s.tracks.iter().filter_map(|t| t.tab.as_ref().map(|tab| json!({
             "track": t.name,
             "key": tab.key,
-            "tuning": tab.tuning.iter().map(|m| starfire_model::tab::pitch_name(*m)).collect::<Vec<_>>(),
+            "tuning": tab.tuning.iter().map(|m| aquafire_studio_model::tab::pitch_name(*m)).collect::<Vec<_>>(),
             "capo": tab.capo,
             "summary": tab.summary,
             "parts": tab.parts.iter().map(|p| format!("{}: {} notes", p.name, p.notes.len())).collect::<Vec<_>>(),
@@ -302,7 +302,7 @@ fn song_state(e: &Engine, args: &Value, extra: &Extra) -> Value {
     v["playhead"] = playhead(e);
     v["selection"] = json!(extra.selection);
     v["mode"] = json!(extra.mode);
-    let b = starfire_engine::bounce::Options::load(e.album_dir());
+    let b = aquafire_studio_engine::bounce::Options::load(e.album_dir());
     v["bounce"] = json!({
         "folder": b.folder.as_ref().map(|f| f.display().to_string()),
         "format": serde_json::to_value(b.format).unwrap_or_default(),
@@ -325,7 +325,7 @@ fn song_state(e: &Engine, args: &Value, extra: &Extra) -> Value {
     v["albums"] = json!(lib.albums.iter().map(|a| json!({
         "name": a.name,
         "songs": a.songs.iter().enumerate().map(|(i, s)| {
-            let info = starfire_engine::albums::song_info(e.album_dir(), s).unwrap_or_default();
+            let info = aquafire_studio_engine::albums::song_info(e.album_dir(), s).unwrap_or_default();
             json!({ "number": i + 1, "name": s, "open": here.as_deref() == Some(s.as_str()), "bpm": info.bpm, "length_s": info.length_s, "tracks": info.tracks })
         }).collect::<Vec<_>>(),
     })).collect::<Vec<_>>());
@@ -343,7 +343,7 @@ fn run_commands(e: &mut Engine, args: &Value) -> Result<Value, String> {
             continue;
         }
         let r = serde_json::from_value::<Command>(c.clone())
-            .map_err(|err| format!("not a STAR/FIRE command: {err}"))
+            .map_err(|err| format!("not a Aquafire Studio command: {err}"))
             .and_then(|cmd| e.execute(cmd, Who::Ai).map_err(|err| err.to_string()));
         match r {
             Ok(m) => results.push(json!({ "command": c, "ok": true, "result": m })),
@@ -486,14 +486,14 @@ pub fn call(e: &mut Engine, tool: &str, args: &Value, extra: &Extra) -> Result<V
         "undo" => Ok(undo(e, args)),
         "notes" => notes(e, args),
         "app_help" => Ok(ui::help()),
-        "app_state" | "app_command" => Err("the app's own commands need the STAR/FIRE window running".into()),
-        other => Err(format!("STAR/FIRE has no tool called {other}")),
+        "app_state" | "app_command" => Err("the app's own commands need the Aquafire Studio window running".into()),
+        other => Err(format!("Aquafire Studio has no tool called {other}")),
     }
 }
 
-/// `$XDG_RUNTIME_DIR/starfire/control.sock` (the running app's socket).
+/// `$XDG_RUNTIME_DIR/aquafire-studio/control.sock` (the running app's socket).
 pub fn default_socket() -> PathBuf {
-    std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("starfire").join("control.sock")
+    std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("aquafire-studio").join("control.sock")
 }
 
 /// Answers one tool call: `(tool, args) -> Ok(result) | Err(message)`.
@@ -552,7 +552,7 @@ fn serve_conn(conn: UnixStream, h: &Handler) {
                 log::info!("control call: {tool} {}", short(&args.to_string(), 300));
                 // A bug in one call must not take the connection (or the caller's reply) with it.
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h(tool, &args)))
-                    .unwrap_or_else(|_| Err("STAR/FIRE hit a bug running that (see its log); the song is as it was left".into()));
+                    .unwrap_or_else(|_| Err("Aquafire Studio hit a bug running that (see its log); the song is as it was left".into()));
                 match r {
                     Ok(v) => json!({ "ok": true, "text": serde_json::to_string_pretty(&v).unwrap_or_default() }),
                     Err(m) => {
@@ -574,18 +574,18 @@ fn short(s: &str, n: usize) -> String {
 }
 
 /// Sends one tool call to a control socket. `Ok(text)` on success, `Err(text)` when the tool
-/// failed or STAR/FIRE could not be reached.
+/// failed or Aquafire Studio could not be reached.
 pub fn request(socket: &Path, tool: &str, args: &Value) -> Result<String, String> {
-    let mut s = UnixStream::connect(socket).map_err(|e| format!("STAR/FIRE is not reachable at {} ({e}). Is it running?", socket.display()))?;
+    let mut s = UnixStream::connect(socket).map_err(|e| format!("Aquafire Studio is not reachable at {} ({e}). Is it running?", socket.display()))?;
     writeln!(s, "{}", json!({ "tool": tool, "args": args })).map_err(|e| e.to_string())?;
     let mut line = String::new();
     BufReader::new(s).read_line(&mut line).map_err(|e| e.to_string())?;
-    let v: Value = serde_json::from_str(&line).map_err(|e| format!("STAR/FIRE sent a bad reply: {e}"))?;
+    let v: Value = serde_json::from_str(&line).map_err(|e| format!("Aquafire Studio sent a bad reply: {e}"))?;
     let text = v.get("text").and_then(Value::as_str).unwrap_or("").to_string();
     if v.get("ok").and_then(Value::as_bool).unwrap_or(false) { Ok(text) } else { Err(text) }
 }
 
-const INSTRUCTIONS: &str = "STAR/FIRE's song. Call song_state first, change things only with run_commands, read every result, and check the song afterwards matches what the musician asked.";
+const INSTRUCTIONS: &str = "Aquafire Studio's song. Call song_state first, change things only with run_commands, read every result, and check the song afterwards matches what the musician asked.";
 
 /// The stdio MCP server: JSON-RPC 2.0, one message per line, forwarding tool calls to `socket`.
 /// Returns when stdin closes.
@@ -619,7 +619,7 @@ fn mcp_reply(socket: &Path, msg: &Value) -> Option<Value> {
         "initialize" => json!({
             "protocolVersion": params.get("protocolVersion").cloned().unwrap_or(json!("2025-06-18")),
             "capabilities": { "tools": { "listChanged": false } },
-            "serverInfo": { "name": "starfire", "version": env!("CARGO_PKG_VERSION") },
+            "serverInfo": { "name": "aquafire-studio", "version": env!("CARGO_PKG_VERSION") },
             "instructions": INSTRUCTIONS,
         }),
         "ping" => json!({}),
@@ -672,9 +672,9 @@ mod tests {
 
     #[test]
     fn mcp_lists_tools_and_reports_an_unreachable_app() {
-        let sock = std::env::temp_dir().join(format!("starfire-test-{}.sock", std::process::id()));
+        let sock = std::env::temp_dir().join(format!("aquafire-studio-test-{}.sock", std::process::id()));
         let init = mcp_reply(&sock, &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-06-18" } })).unwrap();
-        assert_eq!(init["result"]["serverInfo"]["name"], "starfire");
+        assert_eq!(init["result"]["serverInfo"]["name"], "aquafire-studio");
         assert!(mcp_reply(&sock, &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })).is_none());
         let list = mcp_reply(&sock, &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" })).unwrap();
         let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
@@ -685,7 +685,7 @@ mod tests {
 
     #[test]
     fn socket_round_trip_and_stop_at_first_failure() {
-        let sock = std::env::temp_dir().join(format!("starfire-test-rt-{}.sock", std::process::id()));
+        let sock = std::env::temp_dir().join(format!("aquafire-studio-test-rt-{}.sock", std::process::id()));
         let engine = Arc::new(std::sync::Mutex::new(Engine::new(std::env::temp_dir())));
         let e2 = engine.clone();
         let _srv = serve(&sock, Arc::new(move |tool: &str, args: &Value| call(&mut e2.lock().unwrap(), tool, args, &Extra::default()))).unwrap();
@@ -695,7 +695,7 @@ mod tests {
         assert_eq!(v["results"][0]["ok"], false);
         assert_eq!(v["skipped_after_failure"].as_array().unwrap().len(), 1);
         let bad = request(&sock, "run_commands", &json!({ "commands": [{ "cmd": "frobnicate" }] })).unwrap();
-        assert!(bad.contains("not a STAR/FIRE command"));
+        assert!(bad.contains("not a Aquafire Studio command"));
         assert!(request(&sock, "nope", &json!({})).is_err());
     }
 }

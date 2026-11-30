@@ -5,9 +5,9 @@
 //! fraction of a second); until then the copy before it keeps playing.
 
 use crate::render::RenderTrack;
-use starfire_devices::dsp;
-use starfire_model::{Eq, Song};
-use starfire_project::Audio;
+use aquafire_studio_devices::dsp;
+use aquafire_studio_model::{Eq, Song};
+use aquafire_studio_project::Audio;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};

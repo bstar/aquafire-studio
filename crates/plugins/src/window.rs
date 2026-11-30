@@ -5,7 +5,7 @@
 //! The UI lives on a thread of its own, which creates it, keeps it going (`idle`, about 30
 //! times a second) and destroys it. Dropping the [`PluginWindow`] closes it and waits for that
 //! thread, so it must be dropped before the instance it points at (see
-//! `starfire_engine::instrument::Player`).
+//! `aquafire_studio_engine::instrument::Player`).
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};

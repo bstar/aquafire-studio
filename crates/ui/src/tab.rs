@@ -9,7 +9,7 @@ use crate::lanes;
 use crate::theme::{self, Theme};
 use crate::widgets;
 use eframe::egui::{self, Align2, Color32, CornerRadius, Key, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
-use starfire_model::{Song, Tab, Track};
+use aquafire_studio_model::{Song, Tab, Track};
 
 const BAR_H: f32 = 44.0;
 const RAIL_W: f32 = 96.0;
@@ -290,8 +290,8 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View, st: &mut State) -> Vec<Action> {
         let cp = p.with_clip_rect(chart);
         let cell_w = ((chart.width() - RAIL_W) / BARS_PER_ROW as f32).min(84.0);
         let mut y = chart.top() + 22.0;
-        let whole = [starfire_model::Section { name: "Song".into(), start_bar: 1.0, end_bar: bars as f64 + 1.0, note: String::new() }];
-        let sections: &[starfire_model::Section] = if song.sections.is_empty() { &whole } else { &song.sections };
+        let whole = [aquafire_studio_model::Section { name: "Song".into(), start_bar: 1.0, end_bar: bars as f64 + 1.0, note: String::new() }];
+        let sections: &[aquafire_studio_model::Section] = if song.sections.is_empty() { &whole } else { &song.sections };
         let play_bar = now_bar.floor() as i64;
         for (i, s) in sections.iter().enumerate() {
             let c = lanes::section_color(t, &s.name, i);

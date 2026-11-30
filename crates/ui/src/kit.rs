@@ -8,9 +8,9 @@ use crate::theme::Theme;
 use crate::tone::{caps, db, dim, knob, toggle_chip};
 use crate::widgets;
 use eframe::egui::{self, Align2, Color32, CornerRadius, Margin, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
-use starfire_engine::Command;
+use aquafire_studio_engine::Command;
 use crate::stage;
-use starfire_model::{KIT_MICS, KIT_PARTS, KitMix, KitSetup, MicBody, MicKind, MicMix, MicModel, RoomSize, Track};
+use aquafire_studio_model::{KIT_MICS, KIT_PARTS, KitMix, KitSetup, MicBody, MicKind, MicMix, MicModel, RoomSize, Track};
 use std::time::Instant;
 
 pub struct View<'a> {
@@ -23,7 +23,7 @@ pub struct View<'a> {
     /// The kit is loaded: the drums can be played.
     pub ready: bool,
     /// The album's saved kit profiles.
-    pub profiles: &'a [starfire_model::KitProfile],
+    pub profiles: &'a [aquafire_studio_model::KitProfile],
     /// Kit A/B is on: the kit plays untouched.
     pub untouched: bool,
     /// The one change the kit plays without right now (held), if any.
@@ -36,8 +36,8 @@ pub struct View<'a> {
 /// What the COMPARE bar shows (BASELINE › Kit view › COMPARE).
 #[derive(Default, Clone)]
 pub struct Compare {
-    pub focus: Option<starfire_engine::KitFocus>,
-    pub report: Option<starfire_engine::focus::Report>,
+    pub focus: Option<aquafire_studio_engine::KitFocus>,
+    pub report: Option<aquafire_studio_engine::focus::Report>,
     /// Each mic's share of its drum's sound, dB, once measured.
     pub shares: Option<[f32; KIT_MICS]>,
     /// "ready", "making", or why the loop could not be made.
@@ -51,14 +51,14 @@ pub struct Compare {
 impl Compare {
     /// The mic's share when it is barely heard (under −20 dB of its drum's sound).
     pub fn faint(&self, mic: usize) -> Option<f32> {
-        self.shares.and_then(|s| s.get(mic).copied()).filter(|s| *s < starfire_engine::focus::FAINT_DB)
+        self.shares.and_then(|s| s.get(mic).copied()).filter(|s| *s < aquafire_studio_engine::focus::FAINT_DB)
     }
 
     /// What Focus is on, in words ("Snare"; "Whole kit" for the groove with every mic).
     pub fn name(&self) -> Option<String> {
         let f = self.focus.as_ref()?;
         Some(match (&f.mic, f.solo) {
-            (Some(m), true) => format!("{} mic", starfire_model::mic_title(m)),
+            (Some(m), true) => format!("{} mic", aquafire_studio_model::mic_title(m)),
             (_, false) if f.part == "Overheads" || f.part == "Room" => "Whole kit".to_string(),
             _ => f.part.clone(),
         })
@@ -72,7 +72,7 @@ pub fn focus_for(cmd: &Command) -> Option<(usize, Option<String>, bool)> {
         // The overheads move up and down together: heard together.
         Command::SetKitMic { mic, distance: Some(_), .. } if MicKind::of(mic) == MicKind::Overhead => Some((4, None, true)),
         Command::SetKitMic { mic, .. } => {
-            let p = starfire_plugins::drummix::mic_part(mic);
+            let p = aquafire_studio_plugins::drummix::mic_part(mic);
             Some((p, Some(mic.clone()), p >= 4))
         }
         Command::SetDrumMix { part, .. } | Command::SetDrumShape { part, .. } => KitMix::part_index(part).map(of),
@@ -88,7 +88,7 @@ pub fn focus_for(cmd: &Command) -> Option<(usize, Option<String>, bool)> {
         Command::ResetKitMix { part, change, .. } => match (change.as_deref(), part) {
             (Some(c), _) if c.starts_with("mic:") => {
                 let mic = c[4..].to_string();
-                let p = starfire_plugins::drummix::mic_part(&mic);
+                let p = aquafire_studio_plugins::drummix::mic_part(&mic);
                 Some((p, Some(mic), p >= 4))
             }
             (Some(c), _) if c.starts_with("part:") => KitMix::part_index(&c[5..]).map(of),
@@ -107,7 +107,7 @@ pub const BAR_H: f32 = 92.0;
 
 /// The COMPARE bar: Focus, Before / Now / Difference, and what the change did, measured.
 pub fn compare_bar(ui: &mut Ui, st: &mut State, v: &View) -> Vec<Action> {
-    use starfire_engine::focus::Listen;
+    use aquafire_studio_engine::focus::Listen;
     let t = v.t;
     let c = v.cmp;
     let mut out = Vec::new();
@@ -269,7 +269,7 @@ pub struct State {
     /// The Focus this view last started by itself: (part, only its own mics).
     pub auto: Option<(usize, bool)>,
     /// B or D is held: what Focus played before it was.
-    pub key_hold: Option<starfire_engine::focus::Listen>,
+    pub key_hold: Option<aquafire_studio_engine::focus::Listen>,
     /// B is held while the song plays: the live kit plays Before.
     pub key_before: bool,
     /// The change this view asked to hear the kit without, to let go of it again.
@@ -299,7 +299,7 @@ const PART_HELP: [&str; 6] = [
 /// A microphone's short name and where it sorts among the faders.
 fn mic_label(name: &str) -> (String, u8) {
     let n = name.to_lowercase();
-    let side = match starfire_plugins::kit::channel_pan(name) {
+    let side = match aquafire_studio_plugins::kit::channel_pan(name) {
         x if x < 0.0 => " L",
         x if x > 0.0 => " R",
         _ => "",
@@ -396,7 +396,7 @@ fn spot_of(piece: &str) -> Option<usize> {
 /// Where a microphone stands on the stage, in kit space (rooms are above 0: beyond the kit).
 fn mic_place(name: &str, order: u8, mix: &KitMix, m: &MicMix) -> (f32, f32) {
     let n = name.to_lowercase();
-    let pan = starfire_plugins::kit::channel_pan(name);
+    let pan = aquafire_studio_plugins::kit::channel_pan(name);
     let two = n.contains('2');
     match order {
         0 => (0.50, 0.36),
@@ -497,7 +497,7 @@ fn words(name: &str, mix: &KitMix, m: &MicMix) -> String {
             _ => String::new(),
         };
     }
-    starfire_plugins::drummix::place_words(name, m.distance, m.position)
+    aquafire_studio_plugins::drummix::place_words(name, m.distance, m.position)
 }
 
 fn header(ui: &mut Ui, st: &mut State, v: &View, mix: &KitMix, out: &mut Vec<Action>) {
@@ -561,7 +561,7 @@ fn header(ui: &mut Ui, st: &mut State, v: &View, mix: &KitMix, out: &mut Vec<Act
 fn profile_rows(ui: &mut Ui, st: &mut State, v: &View, mix: &KitMix, out: &mut Vec<Action>) {
     let t = v.t;
     let Some(m) = v.track.midi.as_ref() else { return };
-    let starfire_model::Instrument::DrumGizmo { kit: file } = &m.instrument;
+    let aquafire_studio_model::Instrument::DrumGizmo { kit: file } = &m.instrument;
     let names: Vec<String> = v.profiles.iter().map(|p| p.name.clone()).collect();
     let current = m.profile.as_deref();
     let saved = current.and_then(|c| v.profiles.iter().find(|p| p.name.eq_ignore_ascii_case(c)));
@@ -710,7 +710,7 @@ fn stage(ui: &mut Ui, st: &mut State, v: &View, mix: &KitMix, out: &mut Vec<Acti
     for (i, name) in v.mics.iter().enumerate().take(KIT_MICS) {
         // A direct channel is a finished sample, not a mic on a stand: a tag on its drum.
         if name.to_lowercase().contains("direct") {
-            let part = starfire_plugins::drummix::mic_part(name);
+            let part = aquafire_studio_plugins::drummix::mic_part(name);
             if let Some(sp) = spot_of(name).map(|k| &SPOTS[k]).or_else(|| SPOTS.iter().find(|sp| sp.part == part)) {
                 let on = st.mic == Some(i) && st.part == part;
                 let mut text = format!("{} sample", KIT_PARTS[part]);
@@ -727,14 +727,14 @@ fn stage(ui: &mut Ui, st: &mut State, v: &View, mix: &KitMix, out: &mut Vec<Acti
             continue;
         }
         let (label, order) = mic_label(name);
-        let part = starfire_plugins::drummix::mic_part(name);
+        let part = aquafire_studio_plugins::drummix::mic_part(name);
         let kind = match order {
             8 => MicKind::Overhead,
             9 => MicKind::Room,
             _ => MicKind::Close,
         };
         let m = mix.mics[i];
-        let pan0 = starfire_plugins::kit::channel_pan(name);
+        let pan0 = aquafire_studio_plugins::kit::channel_pan(name);
         // A close mic's drum: its own, or the nearest of its part.
         let own_at = {
             let (x, y) = mic_place(name, order, &KitMix::default(), &MicMix::default());
@@ -936,7 +936,7 @@ fn stage(ui: &mut Ui, st: &mut State, v: &View, mix: &KitMix, out: &mut Vec<Acti
 /// The picked mic: which it sounds like, where it stands, and the curve that makes.
 fn mic_panel(ui: &mut Ui, st: &mut State, v: &View, mix: &KitMix, out: &mut Vec<Action>) {
     let t = v.t;
-    let mut of_part: Vec<usize> = (0..v.mics.len().min(KIT_MICS)).filter(|i| starfire_plugins::drummix::mic_part(&v.mics[*i]) == st.part).collect();
+    let mut of_part: Vec<usize> = (0..v.mics.len().min(KIT_MICS)).filter(|i| aquafire_studio_plugins::drummix::mic_part(&v.mics[*i]) == st.part).collect();
     // A direct sample first; and the mic picked to begin with is the one that is heard most.
     of_part.sort_by_key(|i| !v.mics[*i].to_lowercase().contains("direct"));
     let loudest = v.cmp.shares.and_then(|s| of_part.iter().copied().max_by(|a, b| s[*a].total_cmp(&s[*b])));
@@ -948,7 +948,7 @@ fn mic_panel(ui: &mut Ui, st: &mut State, v: &View, mix: &KitMix, out: &mut Vec<
     panel(ui, t, |ui| {
         ui.horizontal(|ui| {
             widgets::card_fold(ui, t, "Picked microphone", true);
-            dim(ui, t, &format!("{} · which mic it sounds like, where it stands", starfire_model::mic_title(name)));
+            dim(ui, t, &format!("{} · which mic it sounds like, where it stands", aquafire_studio_model::mic_title(name)));
         });
         if widgets::folded(ui) {
             return;
@@ -956,7 +956,7 @@ fn mic_panel(ui: &mut Ui, st: &mut State, v: &View, mix: &KitMix, out: &mut Vec<
         ui.horizontal_wrapped(|ui| {
             for k in &of_part {
                 let changed = mix.mics[*k] != MicMix::default();
-                let mut label = starfire_model::mic_title(&v.mics[*k]);
+                let mut label = aquafire_studio_model::mic_title(&v.mics[*k]);
                 if v.cmp.faint(*k).is_some() {
                     label += " (barely heard)";
                 }
@@ -973,7 +973,7 @@ fn mic_panel(ui: &mut Ui, st: &mut State, v: &View, mix: &KitMix, out: &mut Vec<
         let (slot, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::hover());
         if let Some(share) = v.cmp.faint(i) {
             let drum = KIT_PARTS[st.part].to_lowercase();
-            let carried = loudest.filter(|k| *k != i).map(|k| format!(" {} carries it.", starfire_model::mic_title(&v.mics[k]))).unwrap_or_default();
+            let carried = loudest.filter(|k| *k != i).map(|k| format!(" {} carries it.", aquafire_studio_model::mic_title(&v.mics[k]))).unwrap_or_default();
             let text = if share <= -100.0 {
                 format!("Barely heard: this mic picks up nothing of the {drum} in this kit, so nothing done to it can be heard.{carried}")
             } else {
@@ -1046,7 +1046,7 @@ fn mic_panel(ui: &mut Ui, st: &mut State, v: &View, mix: &KitMix, out: &mut Vec<
             p.text(Pos2::new(rect.left() + 10.0, y_of(0.0) - 8.0), Align2::LEFT_CENTER, "kit's own", fonts::mono(9.0), t.dim);
             let hz: Vec<f32> = (0..96).map(|k| (lo + (hi - lo) * k as f32 / 95.0).exp()).collect();
             let distance = if kind == MicKind::Room { mix.bus.room_m / 12.0 } else { m.distance };
-            let curve = starfire_plugins::drummix::mic_response(name, mix.mic_values()[i][4] as usize, distance, m.position, &hz);
+            let curve = aquafire_studio_plugins::drummix::mic_response(name, mix.mic_values()[i][4] as usize, distance, m.position, &hz);
             let flat = curve.iter().all(|d| d.abs() < 0.05);
             if !flat {
                 let pts: Vec<Pos2> = hz.iter().zip(&curve).map(|(f, d)| Pos2::new(x_of(*f), y_of(*d))).collect();
@@ -1151,7 +1151,7 @@ fn mics(ui: &mut Ui, st: &mut State, v: &View, mix: &KitMix, out: &mut Vec<Actio
             return;
         }
         dim(ui, t, "The button under each name is the mic it sounds like · ø flips polarity · M mute · S solo · the bar under them is left to right");
-        let mut order: Vec<(u8, String, usize)> = v.mics.iter().enumerate().take(starfire_model::KIT_MICS).map(|(i, n)| { let (l, o) = mic_label(n); (o, l, i) }).collect();
+        let mut order: Vec<(u8, String, usize)> = v.mics.iter().enumerate().take(aquafire_studio_model::KIT_MICS).map(|(i, n)| { let (l, o) = mic_label(n); (o, l, i) }).collect();
         order.sort();
         if order.is_empty() {
             dim(ui, t, "This kit names no microphone channels.");
@@ -1167,7 +1167,7 @@ fn mics(ui: &mut Ui, st: &mut State, v: &View, mix: &KitMix, out: &mut Vec<Actio
             let i = *i;
             let name = &v.mics[i];
             let m: MicMix = mix.mics[i];
-            let part = starfire_plugins::drummix::mic_part(name);
+            let part = aquafire_studio_plugins::drummix::mic_part(name);
             let col = part_color(t, part);
             let picked = st.part == part;
             let r = Rect::from_min_size(Pos2::new(rect.left() + k as f32 * (w + gap), rect.top()), Vec2::new(w, SH));
@@ -1250,7 +1250,7 @@ fn mics(ui: &mut Ui, st: &mut State, v: &View, mix: &KitMix, out: &mut Vec<Actio
             }
 
             // Pan: a bar from left to right with a mark; the kit's own place is a faint tick.
-            let own = starfire_plugins::kit::channel_pan(name) * if starfire_plugins::drummix::mic_part(name) == 4 { mix.bus.width.clamp(0.0, 1.0) } else { 1.0 };
+            let own = aquafire_studio_plugins::kit::channel_pan(name) * if aquafire_studio_plugins::drummix::mic_part(name) == 4 { mix.bus.width.clamp(0.0, 1.0) } else { 1.0 };
             let pan = m.pan.unwrap_or(own);
             let bar = Rect::from_min_size(Pos2::new(r.left() + 6.0, r.top() + 296.0), Vec2::new(w - 12.0, 14.0));
             let pr = ui.interact(bar, ui.scope_id().with(("kit_pan", i)), Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::ResizeHorizontal);

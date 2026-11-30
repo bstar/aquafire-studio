@@ -274,8 +274,8 @@ mod tests {
 }
 
 /// A track's parametric EQ as filters, one per band that changes the sound.
-pub fn eq_coefs(eq: &starfire_model::Eq, sr: f32) -> Vec<Coefs> {
-    use starfire_model::BandKind as K;
+pub fn eq_coefs(eq: &aquafire_studio_model::Eq, sr: f32) -> Vec<Coefs> {
+    use aquafire_studio_model::BandKind as K;
     eq.active_bands()
         .map(|b| match b.kind {
             K::LowCut => Coefs::highpass(sr, b.hz, b.q),
@@ -298,7 +298,7 @@ pub fn eq_run(coefs: &[Coefs], io: &mut [f32]) {
 #[cfg(test)]
 mod eq_tests {
     use super::*;
-    use starfire_model::{BandKind, Eq, EqBand};
+    use aquafire_studio_model::{BandKind, Eq, EqBand};
 
     fn level_db(x: &[f32]) -> f32 {
         gain_to_db((x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt() * std::f32::consts::SQRT_2)

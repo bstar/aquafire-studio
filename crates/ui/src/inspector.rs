@@ -1,5 +1,5 @@
 //! The inspector column: the cards for the current mode (BASELINE.md › Inspector).
-//! M1 builds Arrange (Import, Sync to the click, STAR/FIRE noticed, Recent changes).
+//! M1 builds Arrange (Import, Sync to the click, Aquafire Studio noticed, Recent changes).
 
 use crate::fonts;
 use crate::lanes::track_color;
@@ -8,9 +8,9 @@ use crate::widgets::{
     self, badge, card, card_title, pill, pill_accent, pill_later, pill_small, well,
 };
 use eframe::egui::{self, Align2, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
-use starfire_engine::{Command, Who};
-use starfire_model::{Section, Song};
-use starfire_project::StemZip;
+use aquafire_studio_engine::{Command, Who};
+use aquafire_studio_model::{Section, Song};
+use aquafire_studio_project::StemZip;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -97,7 +97,7 @@ fn import_card(ui: &mut Ui, c: &Ctx, out: &mut Vec<Action>) {
                         .color(t.bright),
                 );
                 ui.label(
-                    RichText::new(if starfire_model::bpm_from_name(name).is_some() {
+                    RichText::new(if aquafire_studio_model::bpm_from_name(name).is_some() {
                         "      used · BPM read from the file name"
                     } else {
                         "      used · no BPM in the name, set the tempo by hand"
@@ -197,7 +197,7 @@ fn zip_list(ui: &mut Ui, c: &Ctx, out: &mut Vec<Action>) {
     ui.label(
         RichText::new(format!(
             "Stem zips · {}",
-            starfire_project::default_stems_dir().display()
+            aquafire_studio_project::default_stems_dir().display()
         ))
         .font(fonts::semi(12.0))
         .color(t.dim),
@@ -470,7 +470,7 @@ fn noticed_card(ui: &mut Ui, c: &Ctx, out: &mut Vec<Action>) {
         }
         if c.notes.is_empty() {
             ui.label(
-                RichText::new("Nothing yet. Import a song and STAR/FIRE will check its timing.")
+                RichText::new("Nothing yet. Import a song and Aquafire Studio will check its timing.")
                     .font(fonts::ui(13.0))
                     .color(t.dim),
             );
@@ -572,8 +572,8 @@ pub fn clip_card(
     all_tracks: bool,
 ) -> Vec<ClipAction> {
     use crate::ClipOp;
-    use starfire_engine::fmt_bar;
-    use starfire_model::clip_edit;
+    use aquafire_studio_engine::fmt_bar;
+    use aquafire_studio_model::clip_edit;
     let mut out = Vec::new();
     let Some(tr) = s.track(sel.track) else {
         out.push(ClipAction::Clear);
@@ -652,10 +652,10 @@ pub fn clip_card(
                 }
                 let fade = |direction| Command::Fade { track: track.clone(), direction, from: a.into(), to: b.into(), silent_until: None, silent_from: None };
                 if pill(ui, t, "Fade out").on_hover_text("Full level at the start of the selection, silent at its end; the rest of the section is clipped out").clicked() {
-                    out.push(ClipAction::Op(ClipOp::Exec(fade(starfire_engine::FadeDir::Out))));
+                    out.push(ClipAction::Op(ClipOp::Exec(fade(aquafire_studio_engine::FadeDir::Out))));
                 }
                 if pill(ui, t, "Fade in").on_hover_text("Clipped out from the section start, silent at the start of the selection, full level at its end").clicked() {
-                    out.push(ClipAction::Op(ClipOp::Exec(fade(starfire_engine::FadeDir::In))));
+                    out.push(ClipAction::Op(ClipOp::Exec(fade(aquafire_studio_engine::FadeDir::In))));
                 }
                 if pill(ui, t, "Split at edges").clicked() {
                     out.push(ClipAction::Op(ClipOp::Exec(Command::SplitClip { track: track.clone(), bar: a.into() })));
@@ -866,7 +866,7 @@ pub fn practice_card(ui: &mut Ui, t: &Theme, v: &PracticeView) -> Vec<Command> {
         let here = s.sections.iter().enumerate().find(|(_, x)| play_bar >= x.start_bar && play_bar < x.end_bar);
         ui.horizontal(|ui| {
             let looped = v.loop_bars.map(|(a, b)| {
-                let named = s.sections.iter().find(|x| starfire_model::same_line(x.start_bar, a) && starfire_model::same_line(x.end_bar, b));
+                let named = s.sections.iter().find(|x| aquafire_studio_model::same_line(x.start_bar, a) && aquafire_studio_model::same_line(x.end_bar, b));
                 let span = Section { name: String::new(), start_bar: a, end_bar: b, note: String::new() }.span(bpb);
                 match named {
                     Some(x) => format!("{} · {span}", x.name),
@@ -879,7 +879,7 @@ pub fn practice_card(ui: &mut Ui, t: &Theme, v: &PracticeView) -> Vec<Command> {
                     out.push(Command::ClearLoop);
                 }
                 if let Some((k, sec)) = here {
-                    let already = v.loop_bars.is_some_and(|(a, b)| starfire_model::same_line(a, sec.start_bar) && starfire_model::same_line(b, sec.end_bar));
+                    let already = v.loop_bars.is_some_and(|(a, b)| aquafire_studio_model::same_line(a, sec.start_bar) && aquafire_studio_model::same_line(b, sec.end_bar));
                     if !already {
                         let r = pill_small(ui, t, &format!("Loop {}", sec.name));
                         let dot = Rect::from_center_size(Pos2::new(r.rect.left() + 9.0, r.rect.center().y), Vec2::new(4.0, 12.0));
@@ -935,7 +935,7 @@ pub fn practice_card(ui: &mut Ui, t: &Theme, v: &PracticeView) -> Vec<Command> {
         });
         if let Some(tr) = p.part.and_then(|id| s.track(id)) {
             ui.horizontal(|ui| {
-                const LEVELS: [(&str, f32); 4] = [("Mute", starfire_model::PART_OFF_DB), ("−18 dB", -18.0), ("−12 dB", -12.0), ("−6 dB", -6.0)];
+                const LEVELS: [(&str, f32); 4] = [("Mute", aquafire_studio_model::PART_OFF_DB), ("−18 dB", -18.0), ("−12 dB", -12.0), ("−6 dB", -6.0)];
                 let sel = LEVELS.iter().position(|(_, db)| (db - p.part_db).abs() < 0.5).unwrap_or(usize::MAX);
                 if let Some(i) = widgets::segmented(ui, t, &LEVELS.map(|l| l.0), sel, 28.0, false) {
                     out.push(Command::SetPartLevel { db: LEVELS[i].1 });

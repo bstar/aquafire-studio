@@ -2,7 +2,7 @@
 //! folder the user chose. The settings, folder included, are remembered per album in
 //! `<album>/bounce.json`, so the app and the assistant bounce to the same place.
 //!
-//! FLAC and MP3 go through the `flac` and `lame` encoders (in the Nix dev shell): STAR/FIRE
+//! FLAC and MP3 go through the `flac` and `lame` encoders (in the Nix dev shell): Aquafire Studio
 //! writes a temporary WAV next to the result and hands it over.
 
 use crate::render::{self, RenderState};
@@ -294,7 +294,7 @@ pub fn resample(x: &[f32], from: u32, to: u32) -> Vec<f32> {
     let g = gcd(from, to).max(1);
     let (up, down) = ((to / g) as usize, (from / g) as usize);
     if up > 4096 {
-        return starfire_devices::conv::resample(x, from, to);
+        return aquafire_studio_devices::conv::resample(x, from, to);
     }
     const HALF: usize = 32;
     let cutoff = (to as f64 / from as f64).min(1.0) * 0.96;
@@ -400,7 +400,7 @@ fn write_pcm(path: &Path, ch: &[Vec<f32>], rate: u32, bits: u16, dither: bool) -
 mod tests {
     use super::*;
     use crate::render::{RenderClip, RenderTrack};
-    use starfire_project::Audio;
+    use aquafire_studio_project::Audio;
     use std::sync::Arc;
 
     fn job(stems: bool) -> Job {
@@ -413,7 +413,7 @@ mod tests {
     }
 
     fn dir(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("starfire-bounce-{name}-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("aquafire-studio-bounce-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         d
     }

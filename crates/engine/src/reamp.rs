@@ -5,9 +5,9 @@
 //! the take as `take-N.tone-<key>.wav`. Until that is ready the take plays as it did.
 
 use crate::tone::{reamp, reamp_key};
-use starfire_model::Song;
-use starfire_model::tone::{Rig, Tone};
-use starfire_project::{self as project, Audio};
+use aquafire_studio_model::Song;
+use aquafire_studio_model::tone::{Rig, Tone};
+use aquafire_studio_project::{self as project, Audio};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -89,7 +89,7 @@ impl Reamp {
 
     /// What `take`'s audio in memory sounds like: a key of [`reamp_key`], or `None` for a take
     /// recorded before tracks had tones that still plays as recorded.
-    pub fn key_of(&self, id: Id, take: &starfire_model::Take) -> Option<String> {
+    pub fn key_of(&self, id: Id, take: &aquafire_studio_model::Take) -> Option<String> {
         self.loaded.get(&id).cloned().or_else(|| take.tone_key.clone())
     }
 

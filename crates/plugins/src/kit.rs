@@ -1,4 +1,4 @@
-//! DrumGizmo drum kits on disk: `~/Music/STARFIRE/kits/<Kit>/<kit>.xml` plus its MIDI map.
+//! DrumGizmo drum kits on disk: `~/Music/Aquafire Studio/kits/<Kit>/<kit>.xml` plus its MIDI map.
 //!
 //! Only the kit folders' top level is read (the kit and MIDI map files are small XML files
 //! next to an `Instruments/` folder of samples), so listing kits never walks the samples.
@@ -52,7 +52,7 @@ impl Kit {
 
 /// Where kits live: `kits` in the library folder.
 pub fn kits_dir() -> PathBuf {
-    starfire_model::folders::library().join("kits")
+    aquafire_studio_model::folders::library().join("kits")
 }
 
 /// The first 4 KB of a file, as text.
@@ -263,7 +263,7 @@ mod tests {
 
     #[test]
     fn kit_sizes_get_their_own_maps_and_names() {
-        let d = std::env::temp_dir().join(format!("starfire-kit-test-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("aquafire-studio-kit-test-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         for v in ["full", "tiny"] {
             std::fs::write(d.join(format!("Kit_{v}.xml")), r#"<drumkit name="Kit"><channels><channel name="kick"/></channels></drumkit>"#).unwrap();

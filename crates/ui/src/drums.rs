@@ -7,10 +7,10 @@ use crate::theme::Theme;
 use crate::tone::{dim, knob, toggle_chip};
 use crate::widgets::{self, badge, card};
 use eframe::egui::{self, Color32, CornerRadius, Pos2, RichText, Sense, Ui, Vec2};
-use starfire_engine::Command;
-use starfire_engine::instrument::Status;
-use starfire_model::Track;
-use starfire_plugins::Kit;
+use aquafire_studio_engine::Command;
+use aquafire_studio_engine::instrument::Status;
+use aquafire_studio_model::Track;
+use aquafire_studio_plugins::Kit;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -34,7 +34,7 @@ pub struct View<'a> {
     pub pads: Vec<Pad>,
     pub window_open: bool,
     pub midi_files: &'a [PathBuf],
-    /// MIDI devices playing into STAR/FIRE.
+    /// MIDI devices playing into Aquafire Studio.
     pub midi_ports: &'a [String],
     pub armed: bool,
     pub recording: bool,
@@ -125,7 +125,7 @@ pub fn card_ui(ui: &mut Ui, v: &View, st: &mut State) -> Vec<Action> {
             _ => {}
         }
         if v.kits.is_empty() {
-            dim(ui, t, &format!("No kits in {}.", starfire_plugins::kits_dir().display()));
+            dim(ui, t, &format!("No kits in {}.", aquafire_studio_plugins::kits_dir().display()));
         } else {
             ui.horizontal_wrapped(|ui| {
                 for k in v.kits {
@@ -241,7 +241,7 @@ pub fn card_ui(ui: &mut Ui, v: &View, st: &mut State) -> Vec<Action> {
             Action::Run(c)
         };
         ui.horizontal_wrapped(|ui| {
-            for (id, pname, about) in starfire_model::FEEL_PRESETS {
+            for (id, pname, about) in aquafire_studio_model::FEEL_PRESETS {
                 let on = feel.preset_name() == Some(pname);
                 if widgets::fl_button(ui, t, pname, Some(on), if on { crate::fl::Face::On } else { crate::fl::Face::Up }, 26.0).on_hover_text(about).clicked() && !on {
                     out.push(set(&|c| {
@@ -294,7 +294,7 @@ pub fn card_ui(ui: &mut Ui, v: &View, st: &mut State) -> Vec<Action> {
         dim(ui, t, "Wander: the whole kit drifting around the beat over a few bars. Loose: each hit's own scatter. Dynamics: accents on the beat, softer off-beats and doubles.");
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Swing on").font(fonts::ui(12.0)).color(t.dim));
-            for (so, label) in [(starfire_model::SwingOn::Eighth, "1/8"), (starfire_model::SwingOn::Sixteenth, "1/16")] {
+            for (so, label) in [(aquafire_studio_model::SwingOn::Eighth, "1/8"), (aquafire_studio_model::SwingOn::Sixteenth, "1/16")] {
                 let on = feel.swing_on == so;
                 if widgets::fl_button(ui, t, label, Some(on), if on { crate::fl::Face::On } else { crate::fl::Face::Up }, 26.0).clicked() && !on {
                     out.push(set(&|c| {
@@ -316,7 +316,7 @@ pub fn card_ui(ui: &mut Ui, v: &View, st: &mut State) -> Vec<Action> {
         ui.label(RichText::new("LEAN · each drum ahead of or behind the beat").font(fonts::ui(11.0)).color(t.dim));
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
-            for (i, drum) in starfire_model::FEEL_DRUMS.iter().enumerate() {
+            for (i, drum) in aquafire_studio_model::FEEL_DRUMS.iter().enumerate() {
                 let l = feel.lean_ms[i];
                 let text = if l.abs() < 0.05 { "on the beat".to_string() } else if l > 0.0 { format!("{l:.1} ms behind") } else { format!("{:.1} ms ahead", -l) };
                 if let Some(nv) = knob(ui, t, drum, l, -30.0, 30.0, 0.0, &text, v.color) {
@@ -379,8 +379,8 @@ pub fn card_ui(ui: &mut Ui, v: &View, st: &mut State) -> Vec<Action> {
 }
 
 /// The kit's reverb: a chip per kind, then Amount, Decay (Gated: Gate), Pre-delay and Tone.
-pub(crate) fn reverb_ui(ui: &mut Ui, t: &Theme, color: Color32, track: &str, r: &starfire_model::DrumReverb, out: &mut Vec<Command>) {
-    use starfire_model::ReverbKind;
+pub(crate) fn reverb_ui(ui: &mut Ui, t: &Theme, color: Color32, track: &str, r: &aquafire_studio_model::DrumReverb, out: &mut Vec<Command>) {
+    use aquafire_studio_model::ReverbKind;
     let cmd = |kind: Option<String>, amount, decay_s, predelay_ms, tone| Command::SetDrumReverb { track: track.to_string(), kind, amount, decay_s, predelay_ms, tone };
     ui.horizontal_wrapped(|ui| {
         for k in ReverbKind::ALL {

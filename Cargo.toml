@@ -12,16 +12,16 @@ publish = false
 
 [workspace.dependencies]
 # Internal crates.
-starfire-model = { path = "crates/model" }
-starfire-analysis = { path = "crates/analysis" }
-starfire-project = { path = "crates/project" }
-starfire-engine = { path = "crates/engine" }
-starfire-audio = { path = "crates/audio" }
-starfire-devices = { path = "crates/devices" }
-starfire-control = { path = "crates/control" }
-starfire-ai = { path = "crates/ai" }
-starfire-ui = { path = "crates/ui" }
-starfire-plugins = { path = "crates/plugins" }
+aquafire-studio-model = { path = "crates/model" }
+aquafire-studio-analysis = { path = "crates/analysis" }
+aquafire-studio-project = { path = "crates/project" }
+aquafire-studio-engine = { path = "crates/engine" }
+aquafire-studio-audio = { path = "crates/audio" }
+aquafire-studio-devices = { path = "crates/devices" }
+aquafire-studio-control = { path = "crates/control" }
+aquafire-studio-ai = { path = "crates/ai" }
+aquafire-studio-ui = { path = "crates/ui" }
+aquafire-studio-plugins = { path = "crates/plugins" }
 
 # Plugin hosting reused from SoundCraft (MIT OR Apache-2.0), pinned to a reviewed commit.
 soundcraft-dsp = { git = "https://github.com/storytold/soundcraft", rev = "85623f28f99a9a788123f0f6b48829f95f07962f" }

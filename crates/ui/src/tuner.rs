@@ -5,7 +5,7 @@ use crate::fonts;
 use crate::theme::{self, Theme};
 use crate::widgets;
 use eframe::egui::{self, Align2, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
-use starfire_devices::tuner::Reading;
+use aquafire_studio_devices::tuner::Reading;
 
 pub const W: f32 = 520.0;
 /// Within this many cents is in tune.

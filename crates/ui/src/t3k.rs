@@ -6,7 +6,7 @@ use crate::theme::Theme;
 use crate::tone::{caps, dim, empty_note, toggle_chip};
 use crate::widgets;
 use eframe::egui::{self, Align2, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2};
-use starfire_project::tone3000::{self as api, Kind, Page, Search, Sort, Tone};
+use aquafire_studio_project::tone3000::{self as api, Kind, Page, Search, Sort, Tone};
 use std::collections::HashMap;
 
 /// What the tab remembers between frames.
@@ -63,7 +63,7 @@ pub fn body(ui: &mut Ui, t: &Theme, st: &mut State, v: &View) -> Vec<Action> {
     if !v.signed_in {
         widgets::well(ui, t, |ui| {
             if let Some((code, url)) = v.signing {
-                ui.label(RichText::new("Approve STAR/FIRE in the browser tab that just opened.").font(fonts::semi(14.0)).color(t.bright));
+                ui.label(RichText::new("Approve Aquafire Studio in the browser tab that just opened.").font(fonts::semi(14.0)).color(t.bright));
                 ui.horizontal(|ui| {
                     caps(ui, "CODE", t.dim);
                     ui.label(RichText::new(code).font(fonts::mono(16.0)).color(t.accent));

@@ -30,7 +30,7 @@ use conv::Convolver;
 use dsp::{Biquad, Coefs, DcBlock, Ramp, db_to_gain};
 use fx::{Delay, DelayParams, Reverb, ReverbParams, SpreadParams, Spreader};
 use pedals::{CompParams, Compressor, Phaser, PhaserParams};
-use starfire_model::tone::{CaptureLevel, NORMALIZE_TARGET_DB, Rig, Tone};
+use aquafire_studio_model::tone::{CaptureLevel, NORMALIZE_TARGET_DB, Rig, Tone};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -42,7 +42,7 @@ pub const MAX_BLOCK: usize = 2048;
 pub enum Error {
     #[error("{0}: {1}")]
     Nam(String, String),
-    #[error("{file} was captured at {rate} Hz; STAR/FIRE runs at {want} Hz and cannot resample captures yet")]
+    #[error("{file} was captured at {rate} Hz; Aquafire Studio runs at {want} Hz and cannot resample captures yet")]
     Rate { file: String, rate: f64, want: f32 },
     #[error(transparent)]
     Ir(#[from] conv::IrError),
@@ -222,7 +222,7 @@ pub fn level_db(rig: &Rig, mode: CaptureLevel, c: Option<&CaptureInfo>) -> f32 {
 
 impl ToneParams {
     pub fn build(tone: &Tone, rig: &Rig, gear: Loaded, bpm: f64, sr: f32) -> ToneParams {
-        let slot = |s: &starfire_model::tone::Capture, info: Option<&CaptureInfo>| SlotParams {
+        let slot = |s: &aquafire_studio_model::tone::Capture, info: Option<&CaptureInfo>| SlotParams {
             on: s.on,
             in_gain: db_to_gain(s.input_db + calibration_db(rig, info)),
             out_gain: db_to_gain(s.output_db + level_db(rig, s.level, info)),
@@ -629,7 +629,7 @@ impl ToneProcessor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use starfire_model::tone::Rig;
+    use aquafire_studio_model::tone::Rig;
 
     const SR: f32 = 48_000.0;
 
@@ -663,7 +663,7 @@ mod tests {
     fn compressor_turns_a_loud_note_down_and_reports_it() {
         let (host, mut proc) = tone_chain(SR);
         let mut t = quiet_tone();
-        t.compressor = starfire_model::tone::Compressor { on: true, threshold_db: -30.0, ratio: 10.0, level_db: 0.0, ..Default::default() };
+        t.compressor = aquafire_studio_model::tone::Compressor { on: true, threshold_db: -30.0, ratio: 10.0, level_db: 0.0, ..Default::default() };
         host.set_params(ToneParams::build(&t, &on(), Loaded::default(), 120.0, SR));
         let (l, _) = run(&mut proc, &sine(24_000, 0.5));
         // −6 dBFS in, 24 dB over the threshold at 10:1: about −21.6 dB of reduction.
@@ -810,7 +810,7 @@ mod tests {
 
     #[test]
     fn captures_load_with_their_metadata_and_run() {
-        let dir = std::env::temp_dir().join(format!("starfire-nam-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("aquafire-studio-nam-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = tiny_capture(&dir);
         let (cap, info) = match load_capture(&path, SR) {
@@ -834,7 +834,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Opens every capture in the album library: `cargo test -p starfire-devices -- --ignored album_captures`.
+    /// Opens every capture in the album library: `cargo test -p aquafire-studio-devices -- --ignored album_captures`.
     #[test]
     #[ignore]
     fn album_captures_open() {
@@ -845,7 +845,7 @@ mod tests {
             }
         }
         let mut files = Vec::new();
-        walk(&starfire_model::folders::library().join("amps"), &mut files);
+        walk(&aquafire_studio_model::folders::library().join("amps"), &mut files);
         let mut bad = 0;
         for f in &files {
             match probe_capture(f) {
@@ -861,7 +861,7 @@ mod tests {
     #[test]
     #[ignore]
     fn album_captures_run() {
-        let root = starfire_model::folders::library().join("amps");
+        let root = aquafire_studio_model::folders::library().join("amps");
         for d in std::fs::read_dir(&root).unwrap().flatten() {
             let Some(f) = std::fs::read_dir(d.path()).unwrap().flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "nam")) else { continue };
             let (mut c, _) = load_capture(&f, 48000.0).unwrap();

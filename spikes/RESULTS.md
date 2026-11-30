@@ -43,7 +43,7 @@ Measured on 2026-11-21 with a loopback cable from the Scarlett headphone output 
 - **Why HiFi drifts:** it splits the Scarlett into separate input and output nodes on different clocks. PipeWire adaptively resamples one to match the other, so the latency varies by several milliseconds. That's unusable for sample-accurate recording.
 - **Pro Audio** gives one duplex device with a single clock: the latency is fixed and lower.
 - **Decisions:**
-  - STAR/FIRE runs the Scarlett in the **`pro-audio`** profile. When it starts, it switches the card with `pactl set-card-profile alsa_card.usb-Focusrite_Scarlett_2i2_USB-00 pro-audio`. On exit it restores the profile the card had before (the user's desktop default is `HiFi`).
+  - Aquafire Studio runs the Scarlett in the **`pro-audio`** profile. When it starts, it switches the card with `pactl set-card-profile alsa_card.usb-Focusrite_Scarlett_2i2_USB-00 pro-audio`. On exit it restores the profile the card had before (the user's desktop default is `HiFi`).
   - Recording latency compensation uses the **measured** round trip (165 frames at 64), not the sum of reported values. Audio setup gets a one-time "measure latency" step with a loopback cable, stored per device and period size.
   - Port names under Pro Audio are `…Pro:capture_AUX0/AUX1` and `…Pro:playback_AUX0/AUX1`. AUX0 is Input 1 and headphones/line left.
   - The first period after the client connects is 1024 frames. PipeWire then switches to the requested quantum, which causes at most one xrun at startup.
@@ -67,5 +67,5 @@ Measured on one core, 48 kHz, 64-frame blocks, using the MIT example models from
 - **Drawing:** the whole song in lanes, animated playhead and zoom, drawn as one mesh with a quad per pixel row per lane. Over 1434 frames: average 6.95 ms (144 fps, locked to vsync), p99 7.58 ms, maximum 14.2 ms.
 - **Monitors:** Hyprland reports scale 1 on both monitors. The target is the LG SDQHD (confirmed 2026-11-21), and the design was redrawn at 1707×1920 logical:
   - DP-4 is 3840×2160 at 144 Hz, landscape.
-  - HDMI-A-1 (LG SDQHD, the STAR/FIRE screen) is 2560×2880.
-- So STAR/FIRE applies its own UI scale (`zoom_factor`) and doesn't rely on the compositor's scale.
+  - HDMI-A-1 (LG SDQHD, the Aquafire Studio screen) is 2560×2880.
+- So Aquafire Studio applies its own UI scale (`zoom_factor`) and doesn't rely on the compositor's scale.

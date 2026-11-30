@@ -13,11 +13,11 @@
 use crate::instrument::Raw;
 use crate::render::{PartGain, Pick, RenderClip, RenderState, mix_tracks};
 use crate::tone::{DEVICE_RATE, ToneRig};
-use starfire_devices::ToneProcessor;
-use starfire_model::tone::{Rig, Tone};
-use starfire_plugins::drumgizmo::{MAX_BLOCK, MIX_GAIN};
-use starfire_plugins::drummix::{Control, DrumMix};
-use starfire_project::Audio;
+use aquafire_studio_devices::ToneProcessor;
+use aquafire_studio_model::tone::{Rig, Tone};
+use aquafire_studio_plugins::drumgizmo::{MAX_BLOCK, MIX_GAIN};
+use aquafire_studio_plugins::drummix::{Control, DrumMix};
+use aquafire_studio_project::Audio;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
@@ -328,7 +328,7 @@ fn build(album: &Path, rig: Rig, tone: &Tone, bpm: f64, takes: &[(u32, PathBuf)]
     }
     let mut di = HashMap::new();
     for (id, file) in takes {
-        let a = starfire_project::read_wav(file).map_err(|e| format!("{}: {e}", file.display()))?;
+        let a = aquafire_studio_project::read_wav(file).map_err(|e| format!("{}: {e}", file.display()))?;
         if a.sample_rate != DEVICE_RATE || a.channels.is_empty() {
             return Err(format!("{}: the clean guitar is at {} Hz, the tone runs at {DEVICE_RATE}", file.display(), a.sample_rate));
         }
@@ -347,7 +347,7 @@ mod tests {
         let n = 4096usize;
         let hit: Vec<f32> = (0..n).map(|i| if i % 1024 < 200 { 0.5 * (i as f32 * 0.2).sin() } else { 0.0 }).collect();
         let raw = Arc::new(Raw { channels: vec!["Kick".into(), "Snare top".into()], mics: vec![hit.clone(), hit.iter().map(|x| -x * 0.5).collect()] });
-        let mut mix = starfire_plugins::drummix::Settings::default();
+        let mut mix = aquafire_studio_plugins::drummix::Settings::default();
         mix.parts[0][0] = -6.0;
         // What an offline render of this mix gives, in the same blocks.
         let (mut want_l, mut want_r) = (vec![0.0f32; n], vec![0.0f32; n]);

@@ -3,7 +3,7 @@
 //! Each turn is the musician's message followed by what the assistant did, in order: its text
 //! (streamed as it's written) and every tool call with its result, so you can see exactly which
 //! commands ran and what each one changed. Conversations are saved per song in
-//! `~/.local/state/starfire/chats/` and resume where they left off.
+//! `~/.local/state/aquafire-studio/chats/` and resume where they left off.
 
 use crate::fonts;
 use crate::theme::Theme;
@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 /// The chat input's id (so a hotkey can focus it).
 pub fn input_id() -> egui::Id {
-    egui::Id::unique("starfire_chat_input")
+    egui::Id::unique("aquafire_studio_chat_input")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -84,7 +84,7 @@ impl Turn {
         let mut out = format!("You: {}\n\n", self.request);
         for it in &self.items {
             match it {
-                Item::Text(s) => out.push_str(&format!("STAR/FIRE: {}\n", s.trim())),
+                Item::Text(s) => out.push_str(&format!("Aquafire Studio: {}\n", s.trim())),
                 Item::Tool { name, input, result, is_error, .. } => {
                     out.push_str(&format!("  [{name}] {}\n", if name == "run_commands" { input["commands"].to_string() } else { input.to_string() }));
                     for l in tool_lines(name, result.as_deref(), *is_error) {
@@ -121,7 +121,7 @@ const KEEP_TURNS: usize = 200;
 
 fn chats_dir() -> PathBuf {
     let base = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).unwrap_or_else(|| std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(".local/state"));
-    base.join("starfire").join("chats")
+    base.join("aquafire-studio").join("chats")
 }
 
 fn chat_path(song_dir: Option<&Path>) -> PathBuf {
@@ -256,7 +256,7 @@ pub enum Action {
     Copy(String),
     /// Open (true) or close the conversation over the cards.
     Open(bool),
-    /// Run the assistant on another model (an id from `starfire_ai::MODELS`).
+    /// Run the assistant on another model (an id from `aquafire_studio_ai::MODELS`).
     Model(String),
 }
 
@@ -308,7 +308,7 @@ pub fn panel(ui: &mut Ui, rect: egui::Rect, v: &View, input: &mut String, open: 
             Some(now) => {
                 let r = widgets::fl_button(ui, t, &format!("{} ▾", v.backend), None, crate::fl::Face::Up, 16.0).on_hover_text("The model the assistant runs on. A change applies from the next message.");
                 egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClick).show(|ui| {
-                    for (id, name, what) in starfire_ai::MODELS {
+                    for (id, name, what) in aquafire_studio_ai::MODELS {
                         if widgets::menu_item(ui, t, *id == now, *name).on_hover_text(*what).clicked() && *id != now {
                             acts.push(Action::Model(id.to_string()));
                         }
@@ -344,7 +344,7 @@ pub fn panel(ui: &mut Ui, rect: egui::Rect, v: &View, input: &mut String, open: 
             ui.add_space(10.0);
             ui.spacing_mut().item_spacing.y = 8.0;
             if v.chat.turns.is_empty() {
-                ui.add(egui::Label::new(RichText::new("Ask for anything you'd do with the buttons: name or split sections, cut or fade parts, loop the solo, set levels. STAR/FIRE shows every step it takes, and you can undo it all.").font(fonts::ui(13.0)).color(t.dim)).wrap().selectable(true));
+                ui.add(egui::Label::new(RichText::new("Ask for anything you'd do with the buttons: name or split sections, cut or fade parts, loop the solo, set levels. Aquafire Studio shows every step it takes, and you can undo it all.").font(fonts::ui(13.0)).color(t.dim)).wrap().selectable(true));
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     for s in v.suggestions {

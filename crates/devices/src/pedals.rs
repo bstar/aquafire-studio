@@ -16,7 +16,7 @@ pub struct CompParams {
 }
 
 impl CompParams {
-    pub fn from(c: &starfire_model::tone::Compressor, sr: f32) -> CompParams {
+    pub fn from(c: &aquafire_studio_model::tone::Compressor, sr: f32) -> CompParams {
         CompParams {
             on: c.on,
             threshold_db: c.threshold_db.clamp(-60.0, 0.0),
@@ -73,7 +73,7 @@ pub struct PhaserParams {
 }
 
 impl PhaserParams {
-    pub fn from(p: &starfire_model::tone::Phaser, sr: f32) -> PhaserParams {
+    pub fn from(p: &aquafire_studio_model::tone::Phaser, sr: f32) -> PhaserParams {
         PhaserParams {
             on: p.on,
             step: p.rate_hz.clamp(0.01, 10.0) / sr,

@@ -7,7 +7,7 @@ use crate::theme::Theme;
 use crate::tone::{caps, dim, toggle_chip};
 use crate::widgets::{self, badge, card};
 use eframe::egui::{self, CornerRadius, Rect, RichText, Sense, Ui, Vec2};
-use starfire_engine::bounce::{Container, Format, Options, Range, Report};
+use aquafire_studio_engine::bounce::{Container, Format, Options, Range, Report};
 use std::path::{Path, PathBuf};
 
 pub struct View<'a> {
@@ -91,7 +91,7 @@ pub fn card_ui(ui: &mut Ui, v: &View) -> Vec<Action> {
         // What.
         caps(ui, "WHAT", t.dim);
         let loop_name = match v.loop_bars {
-            Some((a, b)) => format!("Loop · bars {}–{}", starfire_engine::fmt_bar((a * 100.0).round() / 100.0), starfire_engine::fmt_bar((b * 100.0).round() / 100.0)),
+            Some((a, b)) => format!("Loop · bars {}–{}", aquafire_studio_engine::fmt_bar((a * 100.0).round() / 100.0), aquafire_studio_engine::fmt_bar((b * 100.0).round() / 100.0)),
             None => "Loop".to_string(),
         };
         let sel = usize::from(o.range == Range::Loop);

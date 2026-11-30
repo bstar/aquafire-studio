@@ -1,4 +1,4 @@
-//! M0 spike: can SoundCraft's CLAP and VST3 host crates load the plugins Starfire relies on,
+//! M0 spike: can SoundCraft's CLAP and VST3 host crates load the plugins Aquafire Studio relies on,
 //! process audio in small realtime-sized blocks, and open their editors on this desktop?
 //!
 //! Usage: `spike-plugin-host [--list] [--editor] [NAME-FILTER...]`

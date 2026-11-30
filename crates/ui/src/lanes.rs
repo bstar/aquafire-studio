@@ -9,7 +9,7 @@ use crate::widgets;
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, Mesh, Pos2, Rect, Sense, Stroke, Ui, Vec2,
 };
-use starfire_model::{Clip, Role, Section, Snap, Song, Source, Track, clip_edit, fmt_position, same_line};
+use aquafire_studio_model::{Clip, Role, Section, Snap, Song, Source, Track, clip_edit, fmt_position, same_line};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -41,7 +41,7 @@ pub enum Action {
     /// The snap setting was changed in the header.
     SetSnap(Snap),
     /// Any other edit, from a right-click menu.
-    Run(starfire_engine::Command),
+    Run(aquafire_studio_engine::Command),
     Mute(String, bool),
     Solo(String, bool),
     /// A track's level was changed in its header (dB).
@@ -307,9 +307,9 @@ const PAN: fn(f32) -> Knob = |pan| Knob {
     per_px: (0.025, 0.005),
     step: (0.05, 0.01),
     quantum: 0.01,
-    label: |v| format!("◂ {} ▸", starfire_model::pan_label(v)),
-    typed: starfire_model::pan_label,
-    parse: starfire_model::parse_pan,
+    label: |v| format!("◂ {} ▸", aquafire_studio_model::pan_label(v)),
+    typed: aquafire_studio_model::pan_label,
+    parse: aquafire_studio_model::parse_pan,
     hint: "Left/right: click to type it (C, L30, R15), drag ← → (Shift for fine), or scroll",
 };
 
@@ -384,7 +384,7 @@ fn head_face(p: &egui::Painter, t: &Theme, col: Rect, picked: bool, color: Color
 }
 
 /// Max-abs peaks of all channels, `PEAKS_PER_SEC` per second.
-pub fn peaks(audio: &starfire_project::Audio) -> Vec<f32> {
+pub fn peaks(audio: &aquafire_studio_project::Audio) -> Vec<f32> {
     let per = (audio.sample_rate as usize / PEAKS_PER_SEC).max(1);
     let n = audio.frames();
     (0..n.div_ceil(per))
@@ -510,7 +510,7 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
                     ui.set_min_width(190.0);
                     ui.spacing_mut().item_spacing.y = 2.0;
                     if widgets::menu_item(ui, t, v.loop_bars.is_none(), "Off · no loop").clicked() && v.loop_bars.is_some() {
-                        actions.push(Action::Run(starfire_engine::Command::ClearLoop));
+                        actions.push(Action::Run(aquafire_studio_engine::Command::ClearLoop));
                     }
                     for sec in &s.sections {
                         let on = v.loop_bars.is_some_and(|(a, z)| same_line(sec.start_bar, a) && same_line(sec.end_bar, z));
@@ -674,7 +674,7 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
         }
         painter.text(chev.center(), Align2::CENTER_CENTER, if g.folded { "▸" } else { "▾" }, fonts::semi(12.0), t.ink);
         if cr.clicked() {
-            actions.push(Action::Run(starfire_engine::Command::SetGroup { group: g.name.clone(), name: None, db: None, pan: None, mute: None, solo: None, folded: Some(!g.folded) }));
+            actions.push(Action::Run(aquafire_studio_engine::Command::SetGroup { group: g.name.clone(), name: None, db: None, pan: None, mute: None, solo: None, folded: Some(!g.folded) }));
         }
         // Controls at the right when the strip is wide enough; a folded group has them in its column.
         let wide = !g.folded && band.width() >= 190.0;
@@ -702,23 +702,23 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
                 ui.spacing_mut().interact_size.y = 16.0;
                 ui.horizontal(|ui| {
                     if widgets::square(ui, t, "M", g.mute, t.accent).on_hover_text("Mute the group").clicked() {
-                        actions.push(Action::Run(starfire_engine::Command::SetGroup { group: g.name.clone(), name: None, db: None, pan: None, mute: Some(!g.mute), solo: None, folded: None }));
+                        actions.push(Action::Run(aquafire_studio_engine::Command::SetGroup { group: g.name.clone(), name: None, db: None, pan: None, mute: Some(!g.mute), solo: None, folded: None }));
                     }
                     if widgets::square(ui, t, "S", g.solo, t.ok).on_hover_text("Solo the group: all its tracks play").clicked() {
-                        actions.push(Action::Run(starfire_engine::Command::SetGroup { group: g.name.clone(), name: None, db: None, pan: None, mute: None, solo: Some(!g.solo), folded: None }));
+                        actions.push(Action::Run(aquafire_studio_engine::Command::SetGroup { group: g.name.clone(), name: None, db: None, pan: None, mute: None, solo: Some(!g.solo), folded: None }));
                     }
                 });
             });
             x += 47.0;
             if let Some(db) = header_slider(ui, painter, t, Rect::from_min_size(Pos2::new(x, band.center().y - 7.0), Vec2::new(52.0, 14.0)), lanes_area, (g.id, g.mute), t.ink, t.ink, &GROUP_LEVEL(g.gain_db), None) {
-                actions.push(Action::Run(starfire_engine::Command::SetGroup { group: g.name.clone(), name: None, db: Some(db), pan: None, mute: None, solo: None, folded: None }));
+                actions.push(Action::Run(aquafire_studio_engine::Command::SetGroup { group: g.name.clone(), name: None, db: Some(db), pan: None, mute: None, solo: None, folded: None }));
             }
             if ctl_w >= 150.0 {
                 x += 52.0;
                 painter.with_clip_rect(clip).text(Pos2::new(x + 5.0, band.center().y), Align2::CENTER_CENTER, "·", fonts::mono(11.0), t.ink);
                 x += 10.0;
                 if let Some(pan) = header_slider(ui, painter, t, Rect::from_min_size(Pos2::new(x, band.center().y - 7.0), Vec2::new(band.right() - x - 6.0, 14.0)), lanes_area, (g.id, g.mute), t.ink, t.ink, &GROUP_PAN(g.pan), None) {
-                    actions.push(Action::Run(starfire_engine::Command::SetGroup { group: g.name.clone(), name: None, db: None, pan: Some(pan), mute: None, solo: None, folded: None }));
+                    actions.push(Action::Run(aquafire_studio_engine::Command::SetGroup { group: g.name.clone(), name: None, db: None, pan: Some(pan), mute: None, solo: None, folded: None }));
                 }
             }
         }
@@ -742,19 +742,19 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
                 ui.spacing_mut().interact_size.y = 16.0;
                 ui.horizontal(|ui| {
                     if widgets::square(ui, t, "M", g.mute, t.accent).on_hover_text("Mute the group").clicked() {
-                        actions.push(Action::Run(starfire_engine::Command::SetGroup { group: g.name.clone(), name: None, db: None, pan: None, mute: Some(!g.mute), solo: None, folded: None }));
+                        actions.push(Action::Run(aquafire_studio_engine::Command::SetGroup { group: g.name.clone(), name: None, db: None, pan: None, mute: Some(!g.mute), solo: None, folded: None }));
                     }
                     if widgets::square(ui, t, "S", g.solo, t.ok).on_hover_text("Solo the group: all its tracks play").clicked() {
-                        actions.push(Action::Run(starfire_engine::Command::SetGroup { group: g.name.clone(), name: None, db: None, pan: None, mute: None, solo: Some(!g.solo), folded: None }));
+                        actions.push(Action::Run(aquafire_studio_engine::Command::SetGroup { group: g.name.clone(), name: None, db: None, pan: None, mute: None, solo: Some(!g.solo), folded: None }));
                     }
                 });
             });
             let w = (col_w - 16.0).clamp(40.0, 90.0);
             if let Some(db) = header_slider(ui, painter, t, Rect::from_center_size(Pos2::new(col.center().x, col.top() + 63.5), Vec2::new(w, 23.0)), lanes_area, (g.id, g.mute), color, t.dim, &GROUP_LEVEL(g.gain_db), None) {
-                actions.push(Action::Run(starfire_engine::Command::SetGroup { group: g.name.clone(), name: None, db: Some(db), pan: None, mute: None, solo: None, folded: None }));
+                actions.push(Action::Run(aquafire_studio_engine::Command::SetGroup { group: g.name.clone(), name: None, db: Some(db), pan: None, mute: None, solo: None, folded: None }));
             }
             if let Some(pan) = header_slider(ui, painter, t, Rect::from_center_size(Pos2::new(col.center().x, col.top() + 93.5), Vec2::new(w, 23.0)), lanes_area, (g.id, g.mute), color, t.dim, &GROUP_PAN(g.pan), None) {
-                actions.push(Action::Run(starfire_engine::Command::SetGroup { group: g.name.clone(), name: None, db: None, pan: Some(pan), mute: None, solo: None, folded: None }));
+                actions.push(Action::Run(aquafire_studio_engine::Command::SetGroup { group: g.name.clone(), name: None, db: None, pan: Some(pan), mute: None, solo: None, folded: None }));
             }
         }
     }
@@ -813,7 +813,7 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
         fg.rect_filled(r, CornerRadius::same(3), if target.is_some() { t.accent } else { t.dim });
         fg.galley(r.min + Vec2::new(8.0, 4.0), galley, t.ink);
         if dropped.is_some() {
-            use starfire_engine::Command;
+            use aquafire_studio_engine::Command;
             match target {
                 Some(Drop::Group(g)) => actions.push(Action::Run(Command::GroupTracks { tracks: vec![tr.name.clone()], group: s.group(g).map(|g| g.name.clone()).unwrap_or_default() })),
                 Some(Drop::With(j)) => {
@@ -878,7 +878,7 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
         fg.rect_filled(r, CornerRadius::same(3), if stays { t.dim } else { t.accent });
         fg.galley(r.min + Vec2::new(8.0, 4.0), galley, t.ink);
         if slid.is_some() && !stays {
-            actions.push(Action::Run(starfire_engine::Command::MoveTrack { track: tr.name.clone(), before: before.map(|j| s.tracks[j].name.clone()) }));
+            actions.push(Action::Run(aquafire_studio_engine::Command::MoveTrack { track: tr.name.clone(), before: before.map(|j| s.tracks[j].name.clone()) }));
         }
     }
 
@@ -1149,7 +1149,7 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
                     .get(a..z)
                     .map(|s| s.iter().fold(0.0f32, |m, v| m.max(*v)))
                     .unwrap_or(0.0);
-                let g = fade_gain(c, k + (t1 - t0) / 2.0) * starfire_engine::db_to_gain(c.gain_db);
+                let g = fade_gain(c, k + (t1 - t0) / 2.0) * aquafire_studio_engine::db_to_gain(c.gain_db);
                 let half = ((pk * g).sqrt() * w * 0.43).max(0.4);
                 let y = body.top() + row as f32;
                 // Inside the clip, under its name strip.
@@ -1235,7 +1235,7 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
             groups.sort_unstable();
             groups.dedup();
             for g in groups {
-                let mut ks: Vec<&starfire_model::Take> = tr.group(g).collect();
+                let mut ks: Vec<&aquafire_studio_model::Take> = tr.group(g).collect();
                 if ks.len() < 2 {
                     continue;
                 }
@@ -1535,8 +1535,8 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
                 if let Some(sec) = s.sections.get(idx) {
                     // Shift: no snap, like everywhere else in the lanes.
                     let sn = if free { Snap::Off } else { v.snap };
-                    let min_len = starfire_engine::section_min_len(sn, bpb);
-                    let (lo, hi, _) = starfire_model::section_edge_range(&s.sections, idx, start, s.first_line(), bars as f64 + 1.0, min_len);
+                    let min_len = aquafire_studio_engine::section_min_len(sn, bpb);
+                    let (lo, hi, _) = aquafire_studio_model::section_edge_range(&s.sections, idx, start, s.first_line(), bars as f64 + 1.0, min_len);
                     let bar = sn.apply(s.s_to_bar(to_s(pos.y)), bpb).clamp(lo, hi);
                     // The grid it snaps to, around the border, so it's clear where it can land.
                     if let Some(step) = sn.step(bpb) {
@@ -1570,12 +1570,12 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
                     if resp.drag_stopped() {
                         let now = if start { sec.start_bar } else { sec.end_bar };
                         if !same_line(bar, now) {
-                            actions.push(Action::Run(starfire_engine::Command::MoveSectionEdge {
+                            actions.push(Action::Run(aquafire_studio_engine::Command::MoveSectionEdge {
                                 name: sec.name.clone(),
                                 edge: if start {
-                                    starfire_engine::SectionEdge::Start
+                                    aquafire_studio_engine::SectionEdge::Start
                                 } else {
-                                    starfire_engine::SectionEdge::End
+                                    aquafire_studio_engine::SectionEdge::End
                                 },
                                 to_bar: bar.into(),
                                 // Already snapped (or deliberately free with Shift).
@@ -1723,7 +1723,7 @@ fn context_menu(
     actions: &mut Vec<Action>,
 ) {
     use egui::RichText;
-    use starfire_engine::{Command, SectionGap};
+    use aquafire_studio_engine::{Command, SectionGap};
     let menu_id = ui.make_persistent_id("lanes_menu");
     let name_id = ui.make_persistent_id("lanes_menu_name");
     if resp.secondary_clicked()
@@ -1845,7 +1845,7 @@ fn context_menu(
                     return;
                 }
                 ui.separator();
-                let n = starfire_engine::fmt_bar(sec.bars());
+                let n = aquafire_studio_engine::fmt_bar(sec.bars());
                 let unit = if n == "1" { "bar" } else { "bars" };
                 ui.label(RichText::new(format!("Delete {name} ({span})")).strong());
                 ui.label("What should happen to its bars?");
@@ -1904,7 +1904,7 @@ pub fn drum_column(key: u8) -> f32 {
 }
 
 fn fmt_bpm(bpm: f64) -> String {
-    starfire_engine::fmt_bar((bpm * 10.0).round() / 10.0)
+    aquafire_studio_engine::fmt_bar((bpm * 10.0).round() / 10.0)
 }
 
 fn tag(p: &egui::Painter, min: Pos2, size: Vec2, text: &str, fill: Color32, fg: Color32) {

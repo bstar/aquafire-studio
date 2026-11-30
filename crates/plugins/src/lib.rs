@@ -1,7 +1,7 @@
-//! Plugin instruments STAR/FIRE plays from MIDI notes.
+//! Plugin instruments Aquafire Studio plays from MIDI notes.
 //!
 //! For now that is DrumGizmo, an open-source sampled drum kit player (LV2), with its kits
-//! in `~/Music/STARFIRE/kits` (see [`kit`]). An [`Instrument`] is made off the audio thread
+//! in `~/Music/Aquafire Studio/kits` (see [`kit`]). An [`Instrument`] is made off the audio thread
 //! (loading a kit takes a while) and then only run.
 
 pub mod drumgizmo;

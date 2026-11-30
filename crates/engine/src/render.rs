@@ -4,7 +4,7 @@
 //! block (an `ArcSwap` guard), mixes the stems with their gains, adds the click, and advances the
 //! transport, wrapping at the loop end.
 
-use starfire_project::Audio;
+use aquafire_studio_project::Audio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -56,7 +56,7 @@ pub struct RenderMidi {
     /// The musician's level and EQ per drum.
     pub mix: crate::instrument::Mix,
     /// The track's EQ, for an offline render (played back, the part's render carries it).
-    pub eq: starfire_model::Eq,
+    pub eq: aquafire_studio_model::Eq,
 }
 
 impl RenderMidi {
@@ -71,7 +71,7 @@ impl RenderMidi {
 /// Plays the MIDI tracks for one block and adds them into `left`/`right` (before the master).
 /// `positions` is the song frame of each output sample ([`crate::record::NONE`] where the song
 /// isn't playing); `input` is MIDI from the keyboard, at offsets in the block.
-fn play_midi(state: &RenderState, transport: &Transport, left: &mut [f32], right: &mut [f32], positions: Option<&[u64]>, input: &[starfire_plugins::Event]) {
+fn play_midi(state: &RenderState, transport: &Transport, left: &mut [f32], right: &mut [f32], positions: Option<&[u64]>, input: &[aquafire_studio_plugins::Event]) {
     let n = left.len();
     let clock = transport.clock.load(Ordering::Relaxed);
     for m in &state.midi {
@@ -104,7 +104,7 @@ fn play_midi(state: &RenderState, transport: &Transport, left: &mut [f32], right
                             player.mark(key, clock + i as u64 + f - p0);
                         }
                     } else if live.events.len() < crate::instrument::MAX_EVENTS {
-                        live.events.push(starfire_plugins::Event::drum((i as u64 + f - p0) as u32, key, vel));
+                        live.events.push(aquafire_studio_plugins::Event::drum((i as u64 + f - p0) as u32, key, vel));
                     }
                 }
                 i = j;
@@ -119,7 +119,7 @@ fn play_midi(state: &RenderState, transport: &Transport, left: &mut [f32], right
         }
         while let Ok(d) = live.pads.pop() {
             if live.events.len() < crate::instrument::MAX_EVENTS {
-                live.events.push(starfire_plugins::Event { at: 0, data: d });
+                live.events.push(aquafire_studio_plugins::Event { at: 0, data: d });
             }
         }
         live.events.sort_unstable_by_key(|e| e.at);
@@ -149,7 +149,7 @@ fn render_midi_offline(state: &RenderState, start: u64, end: u64, block: usize) 
         if m.gain == 0.0 {
             continue;
         }
-        let mut inst = match starfire_plugins::open_kit(&m.kit, state.sample_rate, block, true) {
+        let mut inst = match aquafire_studio_plugins::open_kit(&m.kit, state.sample_rate, block, true) {
             Ok(i) => i,
             Err(e) => {
                 log::warn!("bounce: {}: {e}", m.kit.display());
@@ -168,15 +168,15 @@ fn render_midi_offline(state: &RenderState, start: u64, end: u64, block: usize) 
             events.clear();
             for k in m.notes_in(p0, p0 + c as u64) {
                 let (f, key, vel) = m.notes[k];
-                events.push(starfire_plugins::Event::drum((f - p0) as u32, key, vel));
+                events.push(aquafire_studio_plugins::Event::drum((f - p0) as u32, key, vel));
             }
             inst.run(&events, &mut l[i..i + c], &mut r[i..i + c]);
             i += c;
         }
         if m.eq.active() {
-            let coefs = starfire_devices::dsp::eq_coefs(&m.eq, state.sample_rate as f32);
-            starfire_devices::dsp::eq_run(&coefs, &mut l);
-            starfire_devices::dsp::eq_run(&coefs, &mut r);
+            let coefs = aquafire_studio_devices::dsp::eq_coefs(&m.eq, state.sample_rate as f32);
+            aquafire_studio_devices::dsp::eq_run(&coefs, &mut l);
+            aquafire_studio_devices::dsp::eq_run(&coefs, &mut r);
         }
         let (gl, gr) = (m.gain * m.pan[0], m.gain * m.pan[1]);
         l.iter_mut().for_each(|v| *v *= gl);
@@ -401,12 +401,12 @@ pub struct ClickParams {
     pub gain: f32,
     /// Stretches with their own tempo: (first frame, end frame, frames per beat). Their first
     /// beat is on their first frame. An empty slot has no length.
-    pub sections: [(f64, f64, f64); starfire_model::MAX_TEMPO_SECTIONS],
+    pub sections: [(f64, f64, f64); aquafire_studio_model::MAX_TEMPO_SECTIONS],
 }
 
 impl ClickParams {
     pub fn new(bar1_frame: f64, beat_frames: f64, beats_per_bar: u32, gain: f32) -> Self {
-        ClickParams { bar1_frame, beat_frames, beats_per_bar, gain, sections: [(0.0, 0.0, 0.0); starfire_model::MAX_TEMPO_SECTIONS] }
+        ClickParams { bar1_frame, beat_frames, beats_per_bar, gain, sections: [(0.0, 0.0, 0.0); aquafire_studio_model::MAX_TEMPO_SECTIONS] }
     }
     /// The grid a count-in into `frame` clicks on: where its beats count from and how long
     /// they are. A stretch with its own tempo that starts within a beat counts as begun.
@@ -833,7 +833,7 @@ pub fn render_block_at(state: &RenderState, transport: &Transport, left: &mut [f
 
 /// [`render_block_at`] with MIDI from the keyboard (`input`, offsets in this block), which
 /// plays the MIDI track that takes input.
-pub fn render_block_full(state: &RenderState, transport: &Transport, left: &mut [f32], right: &mut [f32], mut positions: Option<&mut [u64]>, input: &[starfire_plugins::Event]) {
+pub fn render_block_full(state: &RenderState, transport: &Transport, left: &mut [f32], right: &mut [f32], mut positions: Option<&mut [u64]>, input: &[aquafire_studio_plugins::Event]) {
     transport.block.store(left.len() as u32, Ordering::Relaxed);
     if render_song(state, transport, left, right, positions.as_deref_mut()) {
         transport.clock.fetch_add(left.len() as u64, Ordering::Relaxed);

@@ -6,7 +6,7 @@
 //! than wait. Hits from the screen's pads come in through `pads`, a lock-free queue.
 //! An instrument is never dropped on the audio thread: [`Player::retire`] takes it out first.
 
-use starfire_plugins::{Event, Instrument};
+use aquafire_studio_plugins::{Event, Instrument};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
@@ -31,7 +31,7 @@ pub struct Live {
 
 pub struct Player {
     /// The plugin's own window, if open. First, so it closes before the instrument drops.
-    window: Mutex<Option<starfire_plugins::PluginWindow>>,
+    window: Mutex<Option<aquafire_studio_plugins::PluginWindow>>,
     pub kit: PathBuf,
     /// The block length it was loaded for. DrumGizmo stalls (reallocating) when run with
     /// another, so the audio thread skips it then, and the engine loads a new one.
@@ -43,14 +43,14 @@ pub struct Player {
     /// Song frames of the last hits the audio thread played, by note, for lighting the pads.
     lit: [std::sync::atomic::AtomicU64; 128],
     /// The musician's level and EQ per drum, and the loaded kit's control that plays them.
-    mix: Mutex<(Mix, Option<Arc<starfire_plugins::drummix::Control>>)>,
+    mix: Mutex<(Mix, Option<Arc<aquafire_studio_plugins::drummix::Control>>)>,
 }
 
 /// The musician's level and EQ per drum and the kit's reverb.
-pub type Mix = starfire_plugins::drummix::Settings;
+pub type Mix = aquafire_studio_plugins::drummix::Settings;
 
 /// The kit mix settings a song's drum track asks for.
-pub fn mix_of(m: &starfire_model::KitMix) -> Mix {
+pub fn mix_of(m: &aquafire_studio_model::KitMix) -> Mix {
     Mix { parts: m.values(), reverb: m.reverb.values(), shape: m.shape.map(|s| s.values()), mics: m.mic_values(), bus: m.bus.values() }
 }
 
@@ -77,13 +77,13 @@ impl Player {
         });
         let me = p.clone();
         let kit = kit.to_path_buf();
-        let spawned = std::thread::Builder::new().name("kit-loader".into()).spawn(move || match starfire_plugins::open_kit(&kit, sample_rate, block, false) {
+        let spawned = std::thread::Builder::new().name("kit-loader".into()).spawn(move || match aquafire_studio_plugins::open_kit(&kit, sample_rate, block, false) {
             Ok(inst) => {
                 if let (Ok(mut m), Some(c)) = (me.mix.lock(), inst.mix_control()) {
                     c.set_all(m.0);
                     m.1 = Some(c);
                 }
-                let live = Live { inst, events: Vec::with_capacity(MAX_EVENTS), l: vec![0.0; starfire_plugins::drumgizmo::MAX_BLOCK], r: vec![0.0; starfire_plugins::drumgizmo::MAX_BLOCK], pads: rx };
+                let live = Live { inst, events: Vec::with_capacity(MAX_EVENTS), l: vec![0.0; aquafire_studio_plugins::drumgizmo::MAX_BLOCK], r: vec![0.0; aquafire_studio_plugins::drumgizmo::MAX_BLOCK], pads: rx };
                 *me.slot.lock().unwrap() = Some(live);
                 me.status.store(Status::Ready as u8, Ordering::Release);
             }
@@ -148,7 +148,7 @@ impl Player {
         // Holding the slot for a moment silences one audio block at most.
         let target = self.slot.lock().map_err(|_| "kit lock")?.as_ref().and_then(|l| l.inst.ui());
         let target = target.ok_or(if self.status() == Status::Ready { "this instrument has no window" } else { "the kit is still loading" })?;
-        *w = Some(starfire_plugins::PluginWindow::open(target)?);
+        *w = Some(aquafire_studio_plugins::PluginWindow::open(target)?);
         Ok(())
     }
 
@@ -180,12 +180,12 @@ impl Player {
 /// the part has changed, the live instrument plays the part as before.
 pub struct Frozen {
     pub key: u64,
-    pub audio: Option<Arc<starfire_project::Audio>>,
+    pub audio: Option<Arc<aquafire_studio_project::Audio>>,
     /// The notes and kit it is for ([`raw_key`]): the part's raw mics, whatever the mix.
     pub raw_key: u64,
     /// The same part with the mix before this one, kept while this one is made: it plays
     /// where the live mix cannot (slowed down).
-    pub stale: Option<Arc<starfire_project::Audio>>,
+    pub stale: Option<Arc<aquafire_studio_project::Audio>>,
     /// Not started: a knob is still moving.
     pub idle: bool,
     cancel: Arc<std::sync::atomic::AtomicBool>,
@@ -194,7 +194,7 @@ pub struct Frozen {
 }
 
 /// A finished render: the track, the key it was made for, and the audio (or why not).
-pub type Rendered = (u32, u64, Result<starfire_project::Audio, String>);
+pub type Rendered = (u32, u64, Result<aquafire_studio_project::Audio, String>);
 
 /// What a render depends on.
 pub fn freeze_key(kit: &Path, sample_rate: u32, length: u64, notes: &[(u64, u8, u8)], mix: &Mix) -> u64 {
@@ -276,10 +276,10 @@ struct RawJob {
 
 static RAW_JOBS: Mutex<Vec<(u32, Arc<RawJob>)>> = Mutex::new(Vec::new());
 
-/// Where renders are kept between runs (`~/.cache/starfire/drums`).
+/// Where renders are kept between runs (`~/.cache/aquafire-studio/drums`).
 fn cache_dir() -> PathBuf {
     let base = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).unwrap_or_else(|| std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(".cache"));
-    base.join("starfire/drums")
+    base.join("aquafire-studio/drums")
 }
 
 /// What the raw mics depend on: the kit (and when it was last written), the rate, the length
@@ -403,16 +403,16 @@ pub(crate) fn warm_raw(track: u32, kit: &Path, sample_rate: u32, length: u64, no
 /// track's fader). The raw mics are started if they are not there yet, and the error says how
 /// far they are: ask again.
 pub(crate) fn mix_now(track: u32, kit: &Path, sample_rate: u32, length: u64, notes: &Arc<Vec<(u64, u8, u8)>>, mix: &Mix) -> Result<(Vec<f32>, Vec<f32>), String> {
-    use starfire_plugins::drumgizmo::{MAX_BLOCK, MIX_GAIN};
+    use aquafire_studio_plugins::drumgizmo::{MAX_BLOCK, MIX_GAIN};
     let job = raw_job(track, kit, sample_rate, length, notes)?;
     let raw = match job.out.lock().ok().and_then(|o| o.clone()) {
         Some(r) => r?,
         None => return Err(format!("the kit's part is still being rendered ({}%); ask again in a few seconds", job.progress.load(Ordering::Relaxed) / 10)),
     };
     let n = length as usize;
-    let control = starfire_plugins::drummix::Control::new();
+    let control = aquafire_studio_plugins::drummix::Control::new();
     control.set_all(*mix);
-    let mut m = starfire_plugins::drummix::DrumMix::new(&raw.channels, sample_rate as f32, control);
+    let mut m = aquafire_studio_plugins::drummix::DrumMix::new(&raw.channels, sample_rate as f32, control);
     let (mut l, mut r) = (vec![0.0f32; n], vec![0.0f32; n]);
     let mut buf = vec![vec![0.0f32; MAX_BLOCK]; raw.mics.len()];
     let mut i = 0usize;
@@ -468,8 +468,8 @@ fn render_raw(kit_file: &Path, sample_rate: u32, length: u64, notes: &[(u64, u8,
     }
     const BLOCK: usize = 8192;
     let folder = kit_file.parent().ok_or("a kit file needs its folder")?;
-    let kit = starfire_plugins::kit::kits_in(folder).into_iter().find(|k| k.file == kit_file).map(Ok).unwrap_or_else(|| starfire_plugins::read_kit(kit_file, None))?;
-    let mut dg = starfire_plugins::DrumGizmo::load(&kit, sample_rate, BLOCK, true, std::time::Duration::from_secs(600))?;
+    let kit = aquafire_studio_plugins::kit::kits_in(folder).into_iter().find(|k| k.file == kit_file).map(Ok).unwrap_or_else(|| aquafire_studio_plugins::read_kit(kit_file, None))?;
+    let mut dg = aquafire_studio_plugins::DrumGizmo::load(&kit, sample_rate, BLOCK, true, std::time::Duration::from_secs(600))?;
     dg.keep_raw();
     let (mut l, mut r) = (vec![0.0f32; BLOCK], vec![0.0f32; BLOCK]);
     let mut events = Vec::with_capacity(MAX_EVENTS);
@@ -501,21 +501,21 @@ fn render_raw(kit_file: &Path, sample_rate: u32, length: u64, notes: &[(u64, u8,
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render(track: u32, key: u64, kit: &Path, sample_rate: u32, length: u64, notes: &Arc<Vec<(u64, u8, u8)>>, mix: &Mix, stop: &std::sync::atomic::AtomicBool, progress: &std::sync::atomic::AtomicU32) -> Result<starfire_project::Audio, String> {
-    use starfire_plugins::drumgizmo::{MAX_BLOCK, MIX_GAIN};
+fn render(track: u32, key: u64, kit: &Path, sample_rate: u32, length: u64, notes: &Arc<Vec<(u64, u8, u8)>>, mix: &Mix, stop: &std::sync::atomic::AtomicBool, progress: &std::sync::atomic::AtomicU32) -> Result<aquafire_studio_project::Audio, String> {
+    use aquafire_studio_plugins::drumgizmo::{MAX_BLOCK, MIX_GAIN};
     let n = length as usize;
     // This very render, made before (a restart, or a setting put back).
     let file = cache_dir().join(format!("mix_{key:016x}.f32"));
     if let Some((_, mut c)) = read_cache(&file, n).filter(|(_, c)| c.len() == 2) {
         let r = c.pop().unwrap_or_default();
-        return Ok(starfire_project::Audio { sample_rate, channels: vec![c.pop().unwrap_or_default(), r] });
+        return Ok(aquafire_studio_project::Audio { sample_rate, channels: vec![c.pop().unwrap_or_default(), r] });
     }
     let raw = raw_for(track, kit, sample_rate, length, notes, stop, progress)?;
     // With the raw mics already there, the mix is the whole of the wait.
     let (from, span) = if progress.load(Ordering::Relaxed) == 0 { (0u32, 1000u64) } else { (900, 100) };
-    let control = starfire_plugins::drummix::Control::new();
+    let control = aquafire_studio_plugins::drummix::Control::new();
     control.set_all(*mix);
-    let mut m = starfire_plugins::drummix::DrumMix::new(&raw.channels, sample_rate as f32, control);
+    let mut m = aquafire_studio_plugins::drummix::DrumMix::new(&raw.channels, sample_rate as f32, control);
     let (mut l, mut r) = (vec![0.0f32; n], vec![0.0f32; n]);
     let mut buf = vec![vec![0.0f32; MAX_BLOCK]; raw.mics.len()];
     let mut i = 0usize;
@@ -538,7 +538,7 @@ fn render(track: u32, key: u64, kit: &Path, sample_rate: u32, length: u64, notes
         Ok(()) => prune("mix_", 6),
         Err(e) => log::warn!("drum render: could not keep {}: {e}", file.display()),
     }
-    Ok(starfire_project::Audio { sample_rate, channels: chans.into() })
+    Ok(aquafire_studio_project::Audio { sample_rate, channels: chans.into() })
 }
 
 #[cfg(test)]
@@ -547,7 +547,7 @@ mod key_tests {
 
     #[test]
     fn a_kept_render_reads_back_as_written_and_only_at_its_length() {
-        let dir = std::env::temp_dir().join(format!("starfire-drum-cache-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("aquafire-studio-drum-cache-{}", std::process::id()));
         let file = dir.join("raw_test.f32");
         let chans = vec![vec![0.25f32, -1.0, 3.5], vec![0.0, 1e-9, -0.5]];
         write_cache(&file, &["Kick".into(), "Snare top".into()], &chans).unwrap();

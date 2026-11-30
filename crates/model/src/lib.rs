@@ -1,6 +1,6 @@
-//! The STAR/FIRE song document.
+//! The Aquafire Studio song document.
 //!
-//! A [`Song`] is plain data: what is saved in `song.starfire.json`, what the engine renders, what
+//! A [`Song`] is plain data: what is saved in `song.aquafire-studio.json`, what the engine renders, what
 //! the UI draws and what the assistant reads. Decoded audio is not part of it (the engine keeps
 //! that next to it); tracks refer to their files by a path relative to the song folder.
 //!
@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// File name of the song document inside a song folder.
-pub const SONG_FILE: &str = "song.starfire.json";
+pub const SONG_FILE: &str = "song.aquafire-studio.json";
 /// Folder (inside the song folder) that holds the song's audio.
 pub const AUDIO_DIR: &str = "audio";
 
@@ -89,7 +89,7 @@ impl Role {
 pub enum Source {
     /// An imported stem (a reference part until it is replaced).
     Stem,
-    /// Recorded in STAR/FIRE.
+    /// Recorded in Aquafire Studio.
     Recorded,
 }
 
@@ -100,7 +100,7 @@ pub struct Track {
     pub role: Role,
     pub source: Source,
     /// Audio file relative to the song folder (`audio/Drums.wav`). Empty for a track made in
-    /// STAR/FIRE: its audio is all takes.
+    /// Aquafire Studio: its audio is all takes.
     #[serde(default)]
     pub file: PathBuf,
     pub gain_db: f32,
@@ -1107,7 +1107,7 @@ pub struct Song {
     pub imported_from: Option<PathBuf>,
     #[serde(default)]
     pub click: Click,
-    /// Observations from the last analysis (the "STAR/FIRE noticed" card).
+    /// Observations from the last analysis (the "Aquafire Studio noticed" card).
     #[serde(default)]
     pub notes: Vec<String>,
     /// Master level in dB. Imported stems sum to a mastered mix that peaks above 0 dBFS
@@ -1870,7 +1870,7 @@ mod tests {
 
     #[test]
     fn save_and_load() {
-        let dir = std::env::temp_dir().join(format!("starfire-model-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("aquafire-studio-model-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let s = song();
         s.save(&dir).unwrap();

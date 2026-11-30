@@ -1,8 +1,8 @@
 //! Drives Focus the way the app and the CLI do, on a song folder (use a scratch copy: it
 //! edits the kit mix): waits for the kit's focus loop, focuses the snare, swaps its mic and
 //! prints the report; then does the same to a mic that carries nothing.
-//! `cargo run --release -p starfire-engine --example kit_focus_flow -- ALBUM_DIR SONG_DIR`
-use starfire_engine::{Command, Engine, Who};
+//! `cargo run --release -p aquafire-studio-engine --example kit_focus_flow -- ALBUM_DIR SONG_DIR`
+use aquafire_studio_engine::{Command, Engine, Who};
 use std::time::{Duration, Instant};
 
 fn run(e: &mut Engine, json: &str) {

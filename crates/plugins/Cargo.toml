@@ -1,6 +1,6 @@
 [package]
-name = "starfire-plugins"
-description = "STAR/FIRE plugin instruments: DrumGizmo (LV2, through livi) and its drum kits"
+name = "aquafire-studio-plugins"
+description = "Aquafire Studio plugin instruments: DrumGizmo (LV2, through livi) and its drum kits"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,4 +11,4 @@ publish.workspace = true
 livi = "0.9"
 libloading = "0.8"
 log.workspace = true
-starfire-model.workspace = true
+aquafire-studio-model.workspace = true

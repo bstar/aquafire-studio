@@ -1,13 +1,13 @@
 //! The app's own commands (`app_command`) and what it shows (`app_state`), run on the UI thread
 //! through the same methods the buttons call. The table of commands, their help and the CLI
-//! parsing live in [`starfire_control::ui`]; this is where each one is done.
+//! parsing live in [`aquafire_studio_control::ui`]; this is where each one is done.
 
 use crate::{App, ClipOp, MODES, bounce, chat, lanes, t3k, tone};
-use starfire_project::tone3000::{Kind, Sort};
+use aquafire_studio_project::tone3000::{Kind, Sort};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use starfire_control::ui::COMMANDS;
-use starfire_engine::{Command, Pos};
+use aquafire_studio_control::ui::COMMANDS;
+use aquafire_studio_engine::{Command, Pos};
 use std::time::Instant;
 
 /// A tab's name for the CLI: its label in lower case, but the Selected Track tab stays "tone".
@@ -38,7 +38,7 @@ pub(crate) enum UiCmd {
     AddTrackForm { open: bool },
     SongWidth { px: f32 },
     CardsHeight { px: Option<f32> },
-    Snap { to: starfire_model::Snap },
+    Snap { to: aquafire_studio_model::Snap },
     Play,
     Stop,
     Record,
@@ -112,8 +112,8 @@ fn name_of<T: PartialEq>(table: &[(&'static str, T)], v: &T) -> &'static str {
 /// Parses `{"cmd":…}`, checking first that the command exists and takes the fields given, so
 /// a typo is named rather than ignored.
 pub(crate) fn parse(args: &Value) -> Result<UiCmd, String> {
-    let name = args.get("cmd").and_then(Value::as_str).ok_or("an app command needs \"cmd\" (`starfire-cli ctl help` lists them)")?;
-    let spec = COMMANDS.iter().find(|c| c.name == name).ok_or_else(|| format!("no app command called {name:?}; `starfire-cli ctl help` lists them, and song edits go through run_commands"))?;
+    let name = args.get("cmd").and_then(Value::as_str).ok_or("an app command needs \"cmd\" (`aquafire-studio-cli ctl help` lists them)")?;
+    let spec = COMMANDS.iter().find(|c| c.name == name).ok_or_else(|| format!("no app command called {name:?}; `aquafire-studio-cli ctl help` lists them, and song edits go through run_commands"))?;
     if let Some(obj) = args.as_object() {
         for k in obj.keys().filter(|k| *k != "cmd") {
             if !spec.args.iter().any(|a| a.trim_end_matches('?') == k) {
@@ -154,11 +154,11 @@ impl App {
 
     fn bar_of(&self, p: &Pos) -> Result<f64, String> {
         let song = self.snap.song.as_deref().ok_or("no song is open")?;
-        Ok(song.s_to_bar(starfire_engine::resolve_pos(song, p)?))
+        Ok(song.s_to_bar(aquafire_studio_engine::resolve_pos(song, p)?))
     }
 
     /// The drum player of `track` (default: the selected track).
-    fn drum_player(&self, track: Option<&Value>) -> Result<std::sync::Arc<starfire_engine::instrument::Player>, String> {
+    fn drum_player(&self, track: Option<&Value>) -> Result<std::sync::Arc<aquafire_studio_engine::instrument::Player>, String> {
         let id = match track {
             Some(v) => self.track_named(v)?,
             None => self.selected_track.ok_or("no track is selected; name one with track=")?,
@@ -192,7 +192,7 @@ impl App {
                 }
                 v[k] = x.clone();
             }
-            let o: starfire_engine::bounce::Options = serde_json::from_value(v.clone()).map_err(|e| format!("bounce settings: {e}"))?;
+            let o: aquafire_studio_engine::bounce::Options = serde_json::from_value(v.clone()).map_err(|e| format!("bounce settings: {e}"))?;
             self.bounce_action(bounce::Action::Set(o));
             return Ok(json!({ "bounce": v }));
         }
@@ -335,7 +335,7 @@ impl App {
                 if open != self.show_import {
                     self.show_import = open;
                     if open {
-                        self.zips = starfire_project::find_stem_zips(&starfire_project::default_stems_dir());
+                        self.zips = aquafire_studio_project::find_stem_zips(&aquafire_studio_project::default_stems_dir());
                     }
                 }
             }
@@ -408,7 +408,7 @@ impl App {
             }
             UiCmd::Repeat { on } => self.set_repeat(on.unwrap_or(!self.transport.repeat())),
             UiCmd::Volume { db } => {
-                let off = starfire_engine::render::VOLUME_OFF_DB;
+                let off = aquafire_studio_engine::render::VOLUME_OFF_DB;
                 if !(off..=12.0).contains(&db) {
                     return Err(format!("volume is in dB, {off} (off) to +12"));
                 }
@@ -465,7 +465,7 @@ impl App {
                 let name = d.name.clone();
                 self.audio.set_input(&name)?;
                 if let Ok(mut e) = self.engine.lock()
-                    && let Err(err) = e.tone.set_input(&starfire_audio::exact(&name))
+                    && let Err(err) = e.tone.set_input(&aquafire_studio_audio::exact(&name))
                 {
                     log::warn!("saving the guitar input: {err}");
                 }
@@ -556,8 +556,8 @@ impl App {
         let song = self.snap.song.as_deref();
         // The selected drum track, for the Kit view's profile and kit.
         // Read fresh: the Drums card only looks for them while a drum track is picked.
-        let kits = starfire_plugins::find_kits(&starfire_plugins::kits_dir());
-        let profiles = starfire_model::KitProfile::list(&self.snap.tone.album);
+        let kits = aquafire_studio_plugins::find_kits(&aquafire_studio_plugins::kits_dir());
+        let profiles = aquafire_studio_model::KitProfile::list(&self.snap.tone.album);
         let kit_track = song.and_then(|s| self.selected_track.and_then(|id| s.track(id))).and_then(|t| t.midi.as_ref().map(|m| (t, m)));
         let tname = |id: Option<u32>| id.and_then(|id| song.and_then(|s| s.track(id))).map(|t| t.name.clone());
         let rendering_tracks: Vec<Value> = self.rendering.iter().filter(|r| r.2.is_none()).map(|r| json!({ "track": tname(Some(r.0)), "progress": r.1 })).collect();
@@ -609,7 +609,7 @@ impl App {
                     "paint": self.roll.paint,
                     "used_only": self.roll.only_used,
                     "selected": self.roll.sel.iter().map(|(t_s, key)| json!({ "bar": bar(*t_s), "key": key })).collect::<Vec<_>>(),
-                    "drums": crate::roll::columns(kits.iter().find(|k| t.midi.as_ref().is_some_and(|m| { let starfire_model::Instrument::DrumGizmo { kit } = &m.instrument; &k.file == kit })), t.notes(), self.roll.only_used).iter().map(|c| json!({ "name": c.name, "key": c.key, "keys": c.keys, "hits": t.notes().iter().filter(|n| c.keys.contains(&n.key)).count() })).collect::<Vec<_>>(),
+                    "drums": crate::roll::columns(kits.iter().find(|k| t.midi.as_ref().is_some_and(|m| { let aquafire_studio_model::Instrument::DrumGizmo { kit } = &m.instrument; &k.file == kit })), t.notes(), self.roll.only_used).iter().map(|c| json!({ "name": c.name, "key": c.key, "keys": c.keys, "hits": t.notes().iter().filter(|n| c.keys.contains(&n.key)).count() })).collect::<Vec<_>>(),
                 })),
                 "import_list": self.show_import,
                 "songs": json!({
@@ -677,7 +677,7 @@ impl App {
                 "busy": self.chat_busy(),
                 "queued": self.chat_queue.iter().collect::<Vec<_>>(),
                 "model": self.ai.model,
-                "models": starfire_ai::MODELS.iter().map(|m| m.0).collect::<Vec<_>>(),
+                "models": aquafire_studio_ai::MODELS.iter().map(|m| m.0).collect::<Vec<_>>(),
                 "open": self.chat_open,
                 "turns": chat_turns,
                 "last_request": last.map(|t| t.request.clone()),
@@ -698,15 +698,15 @@ impl App {
                 "results": self.t3k.page.as_ref().map(|p| p.tones.iter().map(|t| json!({ "id": t.id, "title": t.title, "creator": t.creator })).collect::<Vec<_>>()),
             },
             "drums": {
-                "patterns": starfire_model::Pattern::list(&self.snap.tone.album).iter().map(|p| json!({ "name": p.name, "bars": p.bars, "beats_per_bar": p.beats_per_bar, "hits": p.notes.len() })).collect::<Vec<_>>(),
-                "feels": starfire_model::FEEL_PRESETS.iter().map(|(id, name, about)| json!({ "id": id, "name": name, "about": about })).collect::<Vec<_>>(),
+                "patterns": aquafire_studio_model::Pattern::list(&self.snap.tone.album).iter().map(|p| json!({ "name": p.name, "bars": p.bars, "beats_per_bar": p.beats_per_bar, "hits": p.notes.len() })).collect::<Vec<_>>(),
+                "feels": aquafire_studio_model::FEEL_PRESETS.iter().map(|(id, name, about)| json!({ "id": id, "name": name, "about": about })).collect::<Vec<_>>(),
                 "kits": kits.iter().map(|k| json!({ "name": k.name, "file": k.file.display().to_string() })).collect::<Vec<_>>(),
                 "kit_profiles": profiles.iter().map(|p| p.name.clone()).collect::<Vec<_>>(),
-                "kit_setups": starfire_model::KitSetup::ALL.iter().map(|k| json!({ "id": k.id(), "name": k.name(), "about": k.about() })).collect::<Vec<_>>(),
-                "room_sizes": starfire_model::RoomSize::ALL.iter().map(|r| r.id()).collect::<Vec<_>>(),
-                "mic_models": starfire_model::MicModel::ALL.iter().map(|m| json!({ "id": m.id(), "name": m.name(), "about": m.about() })).collect::<Vec<_>>(),
+                "kit_setups": aquafire_studio_model::KitSetup::ALL.iter().map(|k| json!({ "id": k.id(), "name": k.name(), "about": k.about() })).collect::<Vec<_>>(),
+                "room_sizes": aquafire_studio_model::RoomSize::ALL.iter().map(|r| r.id()).collect::<Vec<_>>(),
+                "mic_models": aquafire_studio_model::MicModel::ALL.iter().map(|m| json!({ "id": m.id(), "name": m.name(), "about": m.about() })).collect::<Vec<_>>(),
                 "track": kit_track.map(|(t, m)| {
-                    let starfire_model::Instrument::DrumGizmo { kit } = &m.instrument;
+                    let aquafire_studio_model::Instrument::DrumGizmo { kit } = &m.instrument;
                     let saved = m.profile.as_deref().and_then(|n| profiles.iter().find(|p| p.name.eq_ignore_ascii_case(n)));
                     json!({
                         "name": t.name,
@@ -721,7 +721,7 @@ impl App {
                             "mic": name, "level": x.level, "mute": x.mute, "solo": x.solo, "flip": x.flip, "pan": x.pan,
                             "model": x.model.map_or("kit", |x| x.id()),
                             "distance": x.distance, "position": x.position,
-                            "place": x.place_text(starfire_model::MicKind::of(name)),
+                            "place": x.place_text(aquafire_studio_model::MicKind::of(name)),
                         })).collect::<Vec<_>>()),
                         "bus": { "drive": m.mix.bus.drive, "smash": m.mix.bus.smash, "room_m": m.mix.bus.room_m, "width": m.mix.bus.width, "room_size": m.mix.bus.room_size.id() },
                         "changes": kits.iter().find(|k| &k.file == kit).map(|k| m.mix.changes(&k.channels)),

@@ -5,7 +5,7 @@
 //! every theme. Only drawing lives here; the Kit view does the clicks and drags.
 
 use crate::tone::disc;
-use starfire_model::MicBody;
+use aquafire_studio_model::MicBody;
 use eframe::egui::{self, Color32, CornerRadius, Painter, Pos2, Rect, Shape, Stroke, TextureHandle, Vec2, epaint::Mesh, epaint::Vertex};
 use std::f32::consts::TAU;
 

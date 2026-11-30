@@ -3,8 +3,8 @@
 //! `RAW=dir` instead keeps the kit's raw mics in `dir` (rendered once) and runs the mix alone over
 //! them for each kit mix in `SETS=a.json,b.json` (`OUT_DIR/a.wav`…): the same hits every time,
 //! so two results differ only by their settings.
-//! `cargo run --release -p starfire-engine --example drum_mix -- KIT.xml PART.mid OUT_DIR [BPM] [BAR1_S] [FROM_S] [SECONDS]`
-use starfire_plugins::{Event, Instrument};
+//! `cargo run --release -p aquafire-studio-engine --example drum_mix -- KIT.xml PART.mid OUT_DIR [BPM] [BAR1_S] [FROM_S] [SECONDS]`
+use aquafire_studio_plugins::{Event, Instrument};
 use std::time::Duration;
 
 fn main() {
@@ -15,8 +15,8 @@ fn main() {
     let bar1: f64 = a.get(5).and_then(|s| s.parse().ok()).unwrap_or(0.0);
     let from: f64 = a.get(6).and_then(|s| s.parse().ok()).unwrap_or(0.0);
     let secs: f64 = a.get(7).and_then(|s| s.parse().ok()).unwrap_or(30.0);
-    let kit = starfire_plugins::find_kits(kit_file.parent().unwrap().parent().unwrap()).into_iter().find(|k| k.file == kit_file).expect("kit");
-    let notes = starfire_engine::midi::read_notes(std::path::Path::new(&a[2])).unwrap();
+    let kit = aquafire_studio_plugins::find_kits(kit_file.parent().unwrap().parent().unwrap()).into_iter().find(|k| k.file == kit_file).expect("kit");
+    let notes = aquafire_studio_engine::midi::read_notes(std::path::Path::new(&a[2])).unwrap();
     let sr = 48_000u32;
     let f0 = (from * sr as f64) as u64;
     let n = (secs * sr as f64) as usize;
@@ -24,10 +24,10 @@ fn main() {
     if let Ok(dir) = std::env::var("RAW") {
         return raw(std::path::Path::new(&dir), &kit, &frames, n, sr, out);
     }
-    let mut dg = starfire_plugins::drumgizmo::DrumGizmo::load(&kit, sr, 8192, true, Duration::from_secs(300)).unwrap();
+    let mut dg = aquafire_studio_plugins::drumgizmo::DrumGizmo::load(&kit, sr, 8192, true, Duration::from_secs(300)).unwrap();
     let control = dg.mix_control().unwrap();
     let mut runs: Vec<(String, bool, Option<usize>)> = vec![("mixed".into(), true, None), ("flat".into(), false, None)];
-    for (i, k) in starfire_plugins::drummix::KINDS.iter().enumerate() {
+    for (i, k) in aquafire_studio_plugins::drummix::KINDS.iter().enumerate() {
         runs.push((format!("verb_{}", k.to_lowercase()), true, Some(i)));
     }
     runs.push(("dry2".into(), true, None));
@@ -36,11 +36,11 @@ fn main() {
         runs.retain(|r| r.0 == only);
     }
     for (name, on, verb) in runs {
-        let mut set = starfire_plugins::drummix::Settings::default();
+        let mut set = aquafire_studio_plugins::drummix::Settings::default();
         // `MIX=file.json` (a song's kit mix, as in the song file) is used for every pass.
         if let Ok(f) = std::env::var("MIX") {
-            let m: starfire_model::KitMix = serde_json::from_str(&std::fs::read_to_string(f).unwrap()).unwrap();
-            set = starfire_engine::instrument::mix_of(&m);
+            let m: aquafire_studio_model::KitMix = serde_json::from_str(&std::fs::read_to_string(f).unwrap()).unwrap();
+            set = aquafire_studio_engine::instrument::mix_of(&m);
         }
         if let Some(kind) = verb {
             let (decay, pre) = [(0.8, 5.0), (1.6, 15.0), (2.8, 25.0), (1.3, 10.0), (0.3, 0.0)][kind];
@@ -74,11 +74,11 @@ fn main() {
     }
 }
 
-fn raw(dir: &std::path::Path, kit: &starfire_plugins::Kit, frames: &[(u64, u8, u8)], n: usize, sr: u32, out: &std::path::Path) {
+fn raw(dir: &std::path::Path, kit: &aquafire_studio_plugins::Kit, frames: &[(u64, u8, u8)], n: usize, sr: u32, out: &std::path::Path) {
     let (wav, names) = (dir.join("raw.wav"), dir.join("channels.txt"));
     if !wav.exists() {
         std::fs::create_dir_all(dir).unwrap();
-        let mut dg = starfire_plugins::drumgizmo::DrumGizmo::load(kit, sr, 8192, true, Duration::from_secs(300)).unwrap();
+        let mut dg = aquafire_studio_plugins::drumgizmo::DrumGizmo::load(kit, sr, 8192, true, Duration::from_secs(300)).unwrap();
         dg.keep_raw();
         let (mut l, mut r) = (vec![0.0f32; 8192], vec![0.0f32; 8192]);
         let (mut i, mut k) = (0, 0);
@@ -112,15 +112,15 @@ fn raw(dir: &std::path::Path, kit: &starfire_plugins::Kit, frames: &[(u64, u8, u
     for f in std::env::var("SETS").unwrap_or_default().split(',').filter(|f| !f.is_empty()) {
         let f = std::path::Path::new(f);
         // "setup:big_room" is that whole-kit setup; "setup:own" the kit as recorded.
-        let m: starfire_model::KitMix = match f.to_str().and_then(|x| x.strip_prefix("setup:")) {
-            Some(id) => starfire_model::KitSetup::find(id).map(|k| k.mix(&channels, &Default::default())).unwrap_or_default(),
+        let m: aquafire_studio_model::KitMix = match f.to_str().and_then(|x| x.strip_prefix("setup:")) {
+            Some(id) => aquafire_studio_model::KitSetup::find(id).map(|k| k.mix(&channels, &Default::default())).unwrap_or_default(),
             None => serde_json::from_str(&std::fs::read_to_string(f).unwrap()).unwrap(),
         };
         let f = std::path::PathBuf::from(f.to_string_lossy().replace("setup:", "setup_"));
         let f = f.as_path();
-        let control = starfire_plugins::drummix::Control::new();
-        control.set_all(starfire_engine::instrument::mix_of(&m));
-        let mut mix = starfire_plugins::drummix::DrumMix::new(&channels, sr as f32, control);
+        let control = aquafire_studio_plugins::drummix::Control::new();
+        control.set_all(aquafire_studio_engine::instrument::mix_of(&m));
+        let mut mix = aquafire_studio_plugins::drummix::DrumMix::new(&channels, sr as f32, control);
         let (mut l, mut r) = (vec![0.0f32; n], vec![0.0f32; n]);
         let mut bufs: Vec<Vec<f32>> = vec![vec![0.0; 8192]; channels.len()];
         let mut i = 0;

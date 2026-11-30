@@ -1,18 +1,18 @@
 //! Measures what the Kit view's controls do to a song's drums, over the focus phrases: each
 //! mic's share of its drum, then every mic model, distance and aim, the room and each part's
 //! EQ against the song's own mix, as Focus reports them.
-//! `cargo run --release -p starfire-engine --example kit_focus -- SONG_DIR [RAW_DIR]`
+//! `cargo run --release -p aquafire-studio-engine --example kit_focus -- SONG_DIR [RAW_DIR]`
 //! (`RAW_DIR` keeps the kit's raw render between runs.)
-use starfire_engine::focus::{self, Clip};
-use starfire_engine::instrument::mix_of;
+use aquafire_studio_engine::focus::{self, Clip};
+use aquafire_studio_engine::instrument::mix_of;
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
-    let song = starfire_model::Song::load(std::path::Path::new(&a[1])).expect("song");
+    let song = aquafire_studio_model::Song::load(std::path::Path::new(&a[1])).expect("song");
     let t = song.tracks.iter().find(|t| t.is_midi()).expect("a drum track");
     let midi = t.midi.as_ref().unwrap();
-    let starfire_model::Instrument::DrumGizmo { kit: file } = &midi.instrument;
-    let kit = starfire_plugins::kit::kits_in(file.parent().unwrap()).into_iter().find(|k| k.file == *file).expect("kit");
+    let aquafire_studio_model::Instrument::DrumGizmo { kit: file } = &midi.instrument;
+    let kit = aquafire_studio_plugins::kit::kits_in(file.parent().unwrap()).into_iter().find(|k| k.file == *file).expect("kit");
     let sr = song.sample_rate;
     let ph = focus::phrases(&kit, &|n| midi.notes.iter().filter(|x| x.key == n).count(), sr);
     let t0 = std::time::Instant::now();
@@ -51,10 +51,10 @@ fn main() {
     let shares = focus::shares(&clip, &base);
     println!("shares measured in {:.2} s", t1.elapsed().as_secs_f64());
     for (i, c) in channels.iter().enumerate() {
-        println!("  {c:<14} {:<10} {:>7.1} dB{}", starfire_model::KIT_PARTS[clip.part_of(i)], shares[i], if shares[i] < focus::FAINT_DB { "  barely heard" } else { "" });
+        println!("  {c:<14} {:<10} {:>7.1} dB{}", aquafire_studio_model::KIT_PARTS[clip.part_of(i)], shares[i], if shares[i] < focus::FAINT_DB { "  barely heard" } else { "" });
     }
     let solo = std::env::var("SOLO").is_ok();
-    let only = |mut m: starfire_engine::instrument::Mix, part: usize| {
+    let only = |mut m: aquafire_studio_engine::instrument::Mix, part: usize| {
         if solo {
             for (i, mic) in m.mics.iter_mut().enumerate() {
                 if clip.part_of(i) != part {
@@ -66,8 +66,8 @@ fn main() {
     };
     // `MIC=1`: each mic by itself, as Focus plays it with Only this mic on.
     let alone = std::env::var("MIC").is_ok();
-    let show = |what: &str, part: usize, mic: Option<usize>, k: &starfire_model::KitMix| {
-        let pick = |m: starfire_engine::instrument::Mix| match mic.filter(|_| alone) {
+    let show = |what: &str, part: usize, mic: Option<usize>, k: &aquafire_studio_model::KitMix| {
+        let pick = |m: aquafire_studio_engine::instrument::Mix| match mic.filter(|_| alone) {
             Some(i) => focus::only_mic(i, &m),
             None => only(m, part),
         };
@@ -77,7 +77,7 @@ fn main() {
     println!("\nmics{}:", if solo { " (only the part's own mics)" } else { "" });
     for (i, c) in channels.iter().enumerate() {
         let part = clip.part_of(i);
-        for (n, model) in starfire_model::MicModel::ALL.iter().enumerate() {
+        for (n, model) in aquafire_studio_model::MicModel::ALL.iter().enumerate() {
             let mut k = own;
             k.mics[i].model = Some(*model);
             show(&format!("{c} model {n}"), part, Some(i), &k);
@@ -92,7 +92,7 @@ fn main() {
         }
     }
     println!("\nparts:");
-    for (p, name) in starfire_model::KIT_PARTS.iter().enumerate() {
+    for (p, name) in aquafire_studio_model::KIT_PARTS.iter().enumerate() {
         for (what, f) in [("level +6", 0usize), ("low +9", 1), ("mid +9", 2), ("high +9", 3)] {
             let k = own;
             let mut v = k.parts[p].values();

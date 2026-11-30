@@ -1,11 +1,11 @@
-//! The assistant as a conversation that uses STAR/FIRE's tools.
+//! The assistant as a conversation that uses Aquafire Studio's tools.
 //!
-//! Each turn runs the `claude` CLI headless with STAR/FIRE's MCP server attached and nothing
+//! Each turn runs the `claude` CLI headless with Aquafire Studio's MCP server attached and nothing
 //! else (no built-in tools, no other MCP servers), streaming what happens:
 //!
 //! ```text
 //! claude -p --output-format stream-json --verbose --include-partial-messages \
-//!        --mcp-config mcp.json --strict-mcp-config --allowedTools mcp__starfire \
+//!        --mcp-config mcp.json --strict-mcp-config --allowedTools mcp__aquafire-studio \
 //!        --tools "" --system-prompt … (--session-id ID | --resume ID) "<request>"
 //! ```
 //!
@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 pub enum Event {
     /// More of the assistant's reply text (append to the text being shown).
     Text(String),
-    /// The assistant called a tool (name without the `mcp__starfire__` prefix).
+    /// The assistant called a tool (name without the `mcp__aquafire_studio__` prefix).
     ToolCall { id: String, name: String, input: Value },
     /// A tool's answer.
     ToolResult { id: String, text: String, is_error: bool },
@@ -45,7 +45,7 @@ pub struct Finished {
     pub turns: Option<u64>,
 }
 
-/// How to start STAR/FIRE's MCP server.
+/// How to start Aquafire Studio's MCP server.
 #[derive(Debug, Clone)]
 pub struct McpServer {
     pub command: PathBuf,
@@ -88,9 +88,9 @@ pub fn new_uuid() -> String {
 /// What has been worked out about making these records: recipes and house rules.
 pub const PLAYBOOK: &str = include_str!("playbook.md");
 
-const CHAT: &str = r#"You are the assistant inside STAR/FIRE, a small Linux DAW one musician uses to record albums. Songs start as generated stems (drums, bass, guitar, keys, synth, vocals) that the musician replaces part by part. They talk to you in a chat panel next to the song.
+const CHAT: &str = r#"You are the assistant inside Aquafire Studio, a small Linux DAW one musician uses to record albums. Songs start as generated stems (drums, bass, guitar, keys, synth, vocals) that the musician replaces part by part. They talk to you in a chat panel next to the song.
 
-You work on the song only through STAR/FIRE's tools:
+You work on the song only through Aquafire Studio's tools:
 - song_state: what the song is right now. Call it at the start of every turn before you change or answer anything about the song (pass "levels": false when you don't need the waveform or the per-phrase activity). Never rely on an earlier turn's state: the musician edits between messages.
 - run_commands: run commands, in order, exactly as if the musician pressed the buttons. Put everything one request needs in one call. Every change can be undone.
 - resolve_positions: check where a position lands (bar.beat, seconds, section) before you cut or fade, when you are not sure.
@@ -109,25 +109,25 @@ If you only need to answer a question, read the state and answer; don't run comm
 
 {PLAYBOOK}
 
-STAR/FIRE is updated often and gains commands between turns. The command list below is the current one: it overrides anything said earlier in this conversation. Before you tell the musician something can't be done, check this list; if an earlier reply of yours said a thing was impossible and the list now has a command for it, say so and do it. Never offer a workaround outside STAR/FIRE when a command here does the job.
+Aquafire Studio is updated often and gains commands between turns. The command list below is the current one: it overrides anything said earlier in this conversation. Before you tell the musician something can't be done, check this list; if an earlier reply of yours said a thing was impossible and the list now has a command for it, say so and do it. Never offer a workaround outside Aquafire Studio when a command here does the job.
 
 {REFERENCE}"#;
 
 /// The chat system prompt.
 pub fn system() -> String {
-    CHAT.replace("{PLAYBOOK}", PLAYBOOK.trim()).replace("{REFERENCE}", starfire_control::REFERENCE)
+    CHAT.replace("{PLAYBOOK}", PLAYBOOK.trim()).replace("{REFERENCE}", aquafire_studio_control::REFERENCE)
 }
 
 /// Where the CLI runs: a fixed folder, so sessions can be resumed and no project's CLAUDE.md or
 /// settings leak in.
 pub fn work_dir() -> PathBuf {
     let base = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).unwrap_or_else(|| std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(".local/state"));
-    base.join("starfire").join("assistant")
+    base.join("aquafire-studio").join("assistant")
 }
 
 /// The command names the reference lists.
 pub fn command_names() -> std::collections::BTreeSet<String> {
-    let r = starfire_control::REFERENCE;
+    let r = aquafire_studio_control::REFERENCE;
     r.match_indices("{\"cmd\":\"").filter_map(|(i, m)| r[i + m.len()..].split('"').next().map(str::to_string)).collect()
 }
 
@@ -148,9 +148,9 @@ fn with_update_note(dir: &Path, session: &Session, request: &str) -> String {
             if new.is_empty() {
                 return request.to_string();
             }
-            format!("STAR/FIRE was updated since your last turn. New commands: {}. Check the command list in your instructions; anything you said earlier was impossible may be possible now.", new.join(", "))
+            format!("Aquafire Studio was updated since your last turn. New commands: {}. Check the command list in your instructions; anything you said earlier was impossible may be possible now.", new.join(", "))
         }
-        None => "STAR/FIRE was updated since this conversation started. Check the command list in your instructions before saying anything can't be done: earlier replies may be out of date.".to_string(),
+        None => "Aquafire Studio was updated since this conversation started. Check the command list in your instructions before saying anything can't be done: earlier replies may be out of date.".to_string(),
     };
     format!("[{note}]\n\n{request}")
 }
@@ -158,7 +158,7 @@ fn with_update_note(dir: &Path, session: &Session, request: &str) -> String {
 fn write_mcp_config(dir: &Path, mcp: &McpServer) -> Result<PathBuf, Error> {
     let path = dir.join(format!("mcp-{}.json", std::process::id()));
     let cfg = serde_json::json!({
-        "mcpServers": { "starfire": { "type": "stdio", "command": mcp.command, "args": mcp.args } }
+        "mcpServers": { "aquafire-studio": { "type": "stdio", "command": mcp.command, "args": mcp.args } }
     });
     std::fs::write(&path, serde_json::to_string_pretty(&cfg).unwrap_or_default()).map_err(|e| Error::Spawn("claude", e))?;
     Ok(path)
@@ -183,7 +183,7 @@ fn run(settings: &Settings, session: &Session, request: &str, mcp: &McpServer, c
     std::fs::create_dir_all(&dir).map_err(|e| Error::Spawn("claude", e))?;
     let cfg = write_mcp_config(&dir, mcp)?;
     let mut cmd = Proc::new("claude");
-    cmd.args(["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--strict-mcp-config", "--allowedTools", "mcp__starfire", "--tools", ""]);
+    cmd.args(["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--strict-mcp-config", "--allowedTools", "mcp__aquafire-studio", "--tools", ""]);
     cmd.arg("--mcp-config").arg(&cfg);
     cmd.arg("--system-prompt").arg(system());
     if session.resume {
@@ -195,7 +195,7 @@ fn run(settings: &Settings, session: &Session, request: &str, mcp: &McpServer, c
         cmd.args(["--model", m]);
     }
     cmd.current_dir(&dir);
-    // Only STAR/FIRE's tools: no claude.ai connectors either.
+    // Only Aquafire Studio's tools: no claude.ai connectors either.
     cmd.env("ENABLE_CLAUDEAI_MCP_SERVERS", "false");
     let request = with_update_note(&dir, session, request);
     cmd.arg("--").arg(&request);
@@ -238,8 +238,8 @@ fn run(settings: &Settings, session: &Session, request: &str, mcp: &McpServer, c
                         }
                         for s in v.get("mcp_servers").and_then(Value::as_array).into_iter().flatten() {
                             let status = s.get("status").and_then(Value::as_str).unwrap_or("");
-                            if s.get("name").and_then(Value::as_str) == Some("starfire") && status != "connected" {
-                                on(Event::Notice(format!("STAR/FIRE's tools did not start ({status}); the assistant can't see or change the song.")));
+                            if s.get("name").and_then(Value::as_str) == Some("aquafire-studio") && status != "connected" {
+                                on(Event::Notice(format!("Aquafire Studio's tools did not start ({status}); the assistant can't see or change the song.")));
                             }
                         }
                     }
@@ -260,7 +260,7 @@ fn run(settings: &Settings, session: &Session, request: &str, mcp: &McpServer, c
                                 Some("text") if !streamed_text => on(Event::Text(b["text"].as_str().unwrap_or("").to_string())),
                                 Some("tool_use") => {
                                     let name = b["name"].as_str().unwrap_or("");
-                                    on(Event::ToolCall { id: b["id"].as_str().unwrap_or("").to_string(), name: name.strip_prefix("mcp__starfire__").unwrap_or(name).to_string(), input: b["input"].clone() });
+                                    on(Event::ToolCall { id: b["id"].as_str().unwrap_or("").to_string(), name: name.strip_prefix("mcp__aquafire_studio__").unwrap_or(name).to_string(), input: b["input"].clone() });
                                 }
                                 _ => {}
                             }
@@ -319,7 +319,7 @@ mod tests {
     fn a_resumed_chat_hears_about_new_commands() {
         let names = command_names();
         assert!(names.contains("merge_tracks") && names.contains("bounce") && names.contains("set_gain"));
-        let dir = std::env::temp_dir().join(format!("starfire-note-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("aquafire-studio-note-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut s = Session::new();
         // First turn: no note, and the commands are recorded.
@@ -333,7 +333,7 @@ mod tests {
         assert!(r.contains("New commands: merge_tracks.") && r.ends_with("merge them"), "{r}");
         // A session from before the commands were recorded gets the general note.
         let old = Session { id: new_uuid(), resume: true };
-        assert!(with_update_note(&dir, &old, "x").starts_with("[STAR/FIRE was updated since this conversation started"));
+        assert!(with_update_note(&dir, &old, "x").starts_with("[Aquafire Studio was updated since this conversation started"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

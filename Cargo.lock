@@ -130,6 +130,167 @@ dependencies = [
 ]
 
 [[package]]
+name = "aquafire-studio"
+version = "0.1.0"
+dependencies = [
+ "aquafire-studio-audio",
+ "aquafire-studio-control",
+ "aquafire-studio-model",
+ "aquafire-studio-ui",
+ "ctrlc",
+ "env_logger",
+ "log",
+]
+
+[[package]]
+name = "aquafire-studio-ai"
+version = "0.1.0"
+dependencies = [
+ "aquafire-studio-control",
+ "aquafire-studio-engine",
+ "log",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "aquafire-studio-analysis"
+version = "0.1.0"
+dependencies = [
+ "aquafire-studio-model",
+ "hound",
+ "rustfft",
+]
+
+[[package]]
+name = "aquafire-studio-audio"
+version = "0.1.0"
+dependencies = [
+ "aquafire-studio-devices",
+ "aquafire-studio-engine",
+ "aquafire-studio-plugins",
+ "arc-swap",
+ "jack",
+ "log",
+ "rtrb",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "aquafire-studio-cli"
+version = "0.1.0"
+dependencies = [
+ "aquafire-studio-ai",
+ "aquafire-studio-audio",
+ "aquafire-studio-control",
+ "aquafire-studio-engine",
+ "aquafire-studio-model",
+ "aquafire-studio-project",
+ "env_logger",
+ "serde_json",
+]
+
+[[package]]
+name = "aquafire-studio-control"
+version = "0.1.0"
+dependencies = [
+ "aquafire-studio-engine",
+ "aquafire-studio-model",
+ "log",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "aquafire-studio-devices"
+version = "0.1.0"
+dependencies = [
+ "aquafire-studio-model",
+ "arc-swap",
+ "hound",
+ "log",
+ "nam-rs",
+ "rtrb",
+ "rustfft",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "aquafire-studio-engine"
+version = "0.1.0"
+dependencies = [
+ "aquafire-studio-analysis",
+ "aquafire-studio-devices",
+ "aquafire-studio-model",
+ "aquafire-studio-plugins",
+ "aquafire-studio-project",
+ "arc-swap",
+ "hound",
+ "libc",
+ "log",
+ "midly",
+ "rtrb",
+ "rustfft",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "aquafire-studio-model"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "aquafire-studio-plugins"
+version = "0.1.0"
+dependencies = [
+ "aquafire-studio-model",
+ "libloading 0.8.9",
+ "livi",
+ "log",
+]
+
+[[package]]
+name = "aquafire-studio-project"
+version = "0.1.0"
+dependencies = [
+ "aquafire-studio-model",
+ "hound",
+ "log",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "zip",
+]
+
+[[package]]
+name = "aquafire-studio-ui"
+version = "0.1.0"
+dependencies = [
+ "aquafire-studio-ai",
+ "aquafire-studio-audio",
+ "aquafire-studio-control",
+ "aquafire-studio-devices",
+ "aquafire-studio-engine",
+ "aquafire-studio-model",
+ "aquafire-studio-plugins",
+ "aquafire-studio-project",
+ "eframe",
+ "jiff",
+ "log",
+ "png",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "arbitrary"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2761,8 +2922,8 @@ dependencies = [
 name = "spike-drumgizmo"
 version = "0.1.0"
 dependencies = [
+ "aquafire-studio-plugins",
  "hound",
- "starfire-plugins",
 ]
 
 [[package]]
@@ -2805,166 +2966,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d9571ea910ebd84c86af4b3ed27f9dbdc6ad06f17c5f96146b2b671e2976744f"
 dependencies = [
  "bitflags 2.13.2",
-]
-
-[[package]]
-name = "starfire"
-version = "0.1.0"
-dependencies = [
- "ctrlc",
- "env_logger",
- "log",
- "starfire-audio",
- "starfire-control",
- "starfire-ui",
-]
-
-[[package]]
-name = "starfire-ai"
-version = "0.1.0"
-dependencies = [
- "log",
- "serde",
- "serde_json",
- "starfire-control",
- "starfire-engine",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "starfire-analysis"
-version = "0.1.0"
-dependencies = [
- "hound",
- "rustfft",
- "starfire-model",
-]
-
-[[package]]
-name = "starfire-audio"
-version = "0.1.0"
-dependencies = [
- "arc-swap",
- "jack",
- "log",
- "rtrb",
- "starfire-devices",
- "starfire-engine",
- "starfire-plugins",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "starfire-cli"
-version = "0.1.0"
-dependencies = [
- "env_logger",
- "serde_json",
- "starfire-ai",
- "starfire-audio",
- "starfire-control",
- "starfire-engine",
- "starfire-model",
- "starfire-project",
-]
-
-[[package]]
-name = "starfire-control"
-version = "0.1.0"
-dependencies = [
- "log",
- "serde",
- "serde_json",
- "starfire-engine",
- "starfire-model",
-]
-
-[[package]]
-name = "starfire-devices"
-version = "0.1.0"
-dependencies = [
- "arc-swap",
- "hound",
- "log",
- "nam-rs",
- "rtrb",
- "rustfft",
- "serde_json",
- "starfire-model",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "starfire-engine"
-version = "0.1.0"
-dependencies = [
- "arc-swap",
- "hound",
- "libc",
- "log",
- "midly",
- "rtrb",
- "rustfft",
- "serde",
- "serde_json",
- "starfire-analysis",
- "starfire-devices",
- "starfire-model",
- "starfire-plugins",
- "starfire-project",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "starfire-model"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "starfire-plugins"
-version = "0.1.0"
-dependencies = [
- "libloading 0.8.9",
- "livi",
- "log",
- "starfire-model",
-]
-
-[[package]]
-name = "starfire-project"
-version = "0.1.0"
-dependencies = [
- "hound",
- "log",
- "serde",
- "serde_json",
- "starfire-model",
- "thiserror 2.0.21",
- "zip",
-]
-
-[[package]]
-name = "starfire-ui"
-version = "0.1.0"
-dependencies = [
- "eframe",
- "jiff",
- "log",
- "png",
- "serde",
- "serde_json",
- "starfire-ai",
- "starfire-audio",
- "starfire-control",
- "starfire-devices",
- "starfire-engine",
- "starfire-model",
- "starfire-plugins",
- "starfire-project",
 ]
 
 [[package]]

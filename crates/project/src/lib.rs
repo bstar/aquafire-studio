@@ -1,10 +1,10 @@
 //! Albums, songs and stem import.
 //!
-//! On disk an album is a folder (`~/Music/STARFIRE/`) holding one folder per song:
+//! On disk an album is a folder (`~/Music/Aquafire Studio/`) holding one folder per song:
 //!
 //! ```text
-//! ~/Music/STARFIRE/First Song/
-//!     song.starfire.json
+//! ~/Music/Aquafire Studio/First Song/
+//!     song.aquafire-studio.json
 //!     audio/Drums.wav  audio/Bass.wav  …
 //! ```
 //!
@@ -15,7 +15,7 @@ pub mod albums;
 pub mod stars;
 pub mod tone3000;
 
-use starfire_model::{Click, Role, Song, Source, SyncMode, Track, AUDIO_DIR, bpm_from_name};
+use aquafire_studio_model::{Click, Role, Song, Source, SyncMode, Track, AUDIO_DIR, bpm_from_name};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufReader, BufWriter};
@@ -33,21 +33,21 @@ pub enum Error {
     #[error("{0}: the zip holds no .wav stems")]
     NoStems(PathBuf),
     #[error("{0}")]
-    Model(#[from] starfire_model::Error),
+    Model(#[from] aquafire_studio_model::Error),
 }
 
 fn io(path: &Path) -> impl FnOnce(std::io::Error) -> Error + '_ {
     move |source| Error::Io { path: path.to_path_buf(), source }
 }
 
-/// The library folder (see [`starfire_model::folders`]).
+/// The library folder (see [`aquafire_studio_model::folders`]).
 pub fn default_album_dir() -> PathBuf {
-    starfire_model::folders::library()
+    aquafire_studio_model::folders::library()
 }
 
 /// The folder the stem zips live in.
 pub fn default_stems_dir() -> PathBuf {
-    starfire_model::folders::stems()
+    aquafire_studio_model::folders::stems()
 }
 
 /// One stem zip found on disk.
@@ -254,7 +254,7 @@ pub fn import_zip(zip_path: &Path, album_dir: &Path) -> Result<(PathBuf, Song), 
 }
 
 /// Decodes every track of a song, in track order.
-/// A track made in STAR/FIRE has no file (its audio is all takes) and is left out.
+/// A track made in Aquafire Studio has no file (its audio is all takes) and is left out.
 pub fn load_tracks(song_dir: &Path, song: &Song) -> Result<Vec<(u32, Arc<Audio>)>, Error> {
     song.tracks.iter().filter(|t| !t.file.as_os_str().is_empty()).map(|t| Ok((t.id, Arc::new(read_wav(&song_dir.join(&t.file))?)))).collect()
 }
@@ -274,10 +274,10 @@ pub fn load_takes(song_dir: &Path, song: &Song) -> Vec<((u32, u32), Arc<Audio>)>
     out
 }
 
-/// Every song folder in an album (folders that hold a `song.starfire.json`), by name.
+/// Every song folder in an album (folders that hold a `song.aquafire-studio.json`), by name.
 pub fn album_songs(album_dir: &Path) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = std::fs::read_dir(album_dir)
-        .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.join(starfire_model::SONG_FILE).is_file()).collect())
+        .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.join(aquafire_studio_model::SONG_FILE).is_file()).collect())
         .unwrap_or_default();
     v.sort();
     v
@@ -298,7 +298,7 @@ mod tests {
 
     #[test]
     fn import_a_small_zip() {
-        let dir = std::env::temp_dir().join(format!("starfire-project-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("aquafire-studio-project-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         // Two one-second stems in a zip named like the real ones.

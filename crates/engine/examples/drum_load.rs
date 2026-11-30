@@ -1,6 +1,6 @@
 //! Times DrumGizmo block by block on a real part, paced like the audio thread.
-//! `cargo run --release -p starfire-engine --example drum_load -- KIT.xml PART.mid [BLOCK] [BPM] [BAR1_S]`
-use starfire_plugins::{Event, Instrument};
+//! `cargo run --release -p aquafire-studio-engine --example drum_load -- KIT.xml PART.mid [BLOCK] [BPM] [BAR1_S]`
+use aquafire_studio_plugins::{Event, Instrument};
 use std::time::{Duration, Instant};
 
 fn main() {
@@ -9,11 +9,11 @@ fn main() {
     let block: usize = a.get(3).and_then(|s| s.parse().ok()).unwrap_or(128);
     let bpm: f64 = a.get(4).and_then(|s| s.parse().ok()).unwrap_or(121.0);
     let bar1: f64 = a.get(5).and_then(|s| s.parse().ok()).unwrap_or(0.0);
-    let kit = starfire_plugins::find_kits(kit_file.parent().unwrap().parent().unwrap()).into_iter().find(|k| k.file == kit_file).expect("kit");
-    let notes = starfire_engine::midi::read_notes(std::path::Path::new(&a[2])).unwrap();
+    let kit = aquafire_studio_plugins::find_kits(kit_file.parent().unwrap().parent().unwrap()).into_iter().find(|k| k.file == kit_file).expect("kit");
+    let notes = aquafire_studio_engine::midi::read_notes(std::path::Path::new(&a[2])).unwrap();
     let sr = 48_000.0;
     let frames: Vec<(u64, u8, u8)> = notes.iter().map(|n| (((bar1 + n.beat * 60.0 / bpm) * sr) as u64, n.key, n.vel)).collect();
-    let mut dg = starfire_plugins::drumgizmo::DrumGizmo::load(&kit, sr as u32, block, false, Duration::from_secs(120)).unwrap();
+    let mut dg = aquafire_studio_plugins::drumgizmo::DrumGizmo::load(&kit, sr as u32, block, false, Duration::from_secs(120)).unwrap();
     let (mut l, mut r) = (vec![0.0; block], vec![0.0; block]);
     let end = frames.last().unwrap().0 + 4 * sr as u64;
     let budget = block as f64 / sr;

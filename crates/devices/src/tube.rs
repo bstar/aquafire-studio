@@ -7,7 +7,7 @@
 //! harmonics do not fold back as fizz.
 
 use crate::dsp::{Biquad, Coefs, DcBlock, db_to_gain, dc_coef, one_pole};
-use starfire_model::tone::TubeKind;
+use aquafire_studio_model::tone::TubeKind;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TubeParams {
@@ -91,7 +91,7 @@ fn held(shape: Shape, a: f32, offset: f32) -> f32 {
 }
 
 impl TubeParams {
-    pub fn from(t: &starfire_model::tone::Tube, sr: f32) -> TubeParams {
+    pub fn from(t: &aquafire_studio_model::tone::Tube, sr: f32) -> TubeParams {
         let drive_db = t.drive_db.clamp(0.0, 24.0);
         let k = voice(t.kind);
         let offset = k.lean + t.bias.clamp(0.0, 1.0) * k.tilt;
@@ -224,7 +224,7 @@ impl Tube {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use starfire_model::tone::Tube as Model;
+    use aquafire_studio_model::tone::Tube as Model;
 
     const SR: f32 = 48_000.0;
 

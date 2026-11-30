@@ -1,0 +1,22 @@
+[package]
+name = "aquafire-studio-cli"
+description = "Aquafire Studio from the terminal: list stem zips, import and analyse songs, run engine commands"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "aquafire-studio-cli"
+path = "src/main.rs"
+
+[dependencies]
+aquafire-studio-model.workspace = true
+aquafire-studio-project.workspace = true
+aquafire-studio-engine.workspace = true
+aquafire-studio-ai.workspace = true
+aquafire-studio-control.workspace = true
+aquafire-studio-audio.workspace = true
+serde_json.workspace = true
+env_logger.workspace = true

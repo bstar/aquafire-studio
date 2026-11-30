@@ -440,7 +440,7 @@ impl Default for Rig {
 impl Rig {
     pub fn path() -> PathBuf {
         let base = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(".config"));
-        base.join("starfire").join("rig.json")
+        base.join("aquafire-studio").join("rig.json")
     }
 
     pub fn load() -> Rig {
@@ -462,7 +462,7 @@ mod tests {
 
     #[test]
     fn tone_round_trips_and_lists() {
-        let dir = std::env::temp_dir().join(format!("starfire-tone-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("aquafire-studio-tone-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let t = Tone { name: "Mark IIC+ lead / rhythm?".into(), output_db: -3.0, ..Default::default() };
         let p = t.save(&dir).unwrap();

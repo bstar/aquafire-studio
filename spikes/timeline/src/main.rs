@@ -158,11 +158,11 @@ fn main() -> eframe::Result {
     let secs = args.iter().position(|a| a == "--seconds").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(8);
     let (stems, seconds) = load(&dir);
     let opts = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_title("STAR/FIRE timeline spike").with_inner_size([1440.0, 2560.0]),
+        viewport: egui::ViewportBuilder::default().with_title("Aquafire Studio timeline spike").with_inner_size([1440.0, 2560.0]),
         ..Default::default()
     };
     eframe::run_native(
-        "starfire-timeline-spike",
+        "aquafire-studio-timeline-spike",
         opts,
         Box::new(move |cc| {
             cc.egui_ctx.set_zoom_factor(1.0);

@@ -1,5 +1,5 @@
 //! Prints the notes found in a drum recording: `drums FILE.wav BPM BAR1_S [first-last,...]`.
-use starfire_analysis::drums;
+use aquafire_studio_analysis::drums;
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();

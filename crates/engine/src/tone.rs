@@ -5,8 +5,8 @@
 //! are not undo steps (A/B and saved tones are how you go back).
 
 use serde::Serialize;
-use starfire_devices::{self as dev, CaptureInfo, Loaded, Swap, ToneHost, ToneParams, ToneProcessor};
-use starfire_model::tone::{self as mt, AMPS_DIR, CABS_DIR, Rig, Tone};
+use aquafire_studio_devices::{self as dev, CaptureInfo, Loaded, Swap, ToneHost, ToneParams, ToneProcessor};
+use aquafire_studio_model::tone::{self as mt, AMPS_DIR, CABS_DIR, Rig, Tone};
 use std::path::{Path, PathBuf};
 
 /// Bump to render every take again (the chain's sound changed).
@@ -592,7 +592,7 @@ mod tests {
     use serde_json::json;
 
     fn rig() -> (ToneRig, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("starfire-tonerig-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let dir = std::env::temp_dir().join(format!("aquafire-studio-tonerig-{}-{:?}", std::process::id(), std::thread::current().id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         (ToneRig::new(dir.clone(), false), dir)
@@ -600,7 +600,7 @@ mod tests {
 
     #[test]
     fn a_clean_guitar_is_played_through_a_tone_off_the_audio_thread() {
-        let album = std::env::temp_dir().join("starfire-no-album");
+        let album = std::env::temp_dir().join("aquafire-studio-no-album");
         let di: Vec<f32> = (0..48_000).map(|i| 0.2 * (i as f32 * 0.03).sin()).collect();
         let mut tone = Tone::default();
         tone.amp.on = false;

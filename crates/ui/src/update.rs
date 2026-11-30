@@ -1,6 +1,6 @@
 //! Restarting into a new build by itself.
 //!
-//! The release binary is rebuilt in place (`cargo build --release`). STAR/FIRE notices the file
+//! The release binary is rebuilt in place (`cargo build --release`). Aquafire Studio notices the file
 //! change, waits until the build has finished writing and nothing is going on (not playing, no job
 //! or assistant turn running, no hand on the mouse or keyboard for a few seconds), writes what it
 //! needs to carry over (playhead, loop, mode, undo history, the chat box) to a resume file, and
@@ -10,7 +10,7 @@
 //! the Hyprland workspace it was on.
 
 use serde::{Deserialize, Serialize};
-use starfire_engine::SavedChange;
+use aquafire_studio_engine::SavedChange;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -50,18 +50,18 @@ fn resume_path() -> PathBuf {
     std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(".local/state"))
-        .join("starfire")
+        .join("aquafire-studio")
         .join("resume.json")
 }
 
 /// The resume file left by the restart that started this process, if any (read once, then removed).
 pub fn take_resume() -> Option<Resume> {
-    std::env::var_os("STARFIRE_RESUMED")?;
+    std::env::var_os("AQUAFIRE_STUDIO_RESUMED")?;
     let p = resume_path();
     let r = std::fs::read_to_string(&p).ok().and_then(|s| serde_json::from_str(&s).ok());
     let _ = std::fs::remove_file(&p);
     // SAFETY: called on the UI thread at start-up, before anything else reads it.
-    unsafe { std::env::remove_var("STARFIRE_RESUMED") };
+    unsafe { std::env::remove_var("AQUAFIRE_STUDIO_RESUMED") };
     r
 }
 
@@ -119,7 +119,7 @@ impl Watcher {
             return format!("could not write {}: {e}", p.display());
         }
         log::info!("new build at {}; restarting into it", self.exe.display());
-        let err = std::process::Command::new(&self.exe).args(std::env::args_os().skip(1)).env("STARFIRE_RESUMED", "1").exec();
+        let err = std::process::Command::new(&self.exe).args(std::env::args_os().skip(1)).env("AQUAFIRE_STUDIO_RESUMED", "1").exec();
         let _ = std::fs::remove_file(&p);
         format!("could not start the new build: {err}")
     }
