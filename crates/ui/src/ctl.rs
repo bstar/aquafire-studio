@@ -27,9 +27,11 @@ pub(crate) enum UiCmd {
     Clip { op: String },
     KitView { open: bool },
     Fold { card: String, open: Option<bool> },
+    #[serde(alias = "note_editor")]
     DrumEditor { open: Option<bool>, track: Option<Value>, grid: Option<String>, zoom: Option<f32>, follow: Option<bool>, paint: Option<bool>, used_only: Option<bool>, bar: Option<f64> },
     TabView { open: Option<bool>, track: Option<Value>, zoom: Option<f32>, follow: Option<bool>, bar: Option<f64> },
     Tuner { open: bool },
+    VolumeLine { open: bool },
     ToneBlock { block: String },
     ToneTab { tab: String },
     ToneLibrary { tab: Option<String>, search: Option<String>, starred_only: Option<bool>, cab_slot: Option<String> },
@@ -73,10 +75,13 @@ pub(crate) enum UiCmd {
     T3kDownload { id: u64, all: Option<bool> },
     DrumHit { note: u8, velocity: Option<u8>, track: Option<Value> },
     DrumWindow { open: bool, track: Option<Value> },
+    KeyPlay { note: u8, velocity: Option<u8>, ms: Option<u64>, track: Option<Value> },
+    KeysSounds { synth: Option<String>, find: Option<String>, track: Option<Value> },
+    KeysControls { synth: Option<String>, track: Option<Value> },
     Undo,
 }
 
-const BLOCK_NAMES: [(&str, tone::Block); 13] = [
+const BLOCK_NAMES: [(&str, tone::Block); 12] = [
     ("io", tone::Block::Io),
     ("gate", tone::Block::Gate),
     ("comp", tone::Block::Comp),
@@ -85,7 +90,6 @@ const BLOCK_NAMES: [(&str, tone::Block); 13] = [
     ("pedal", tone::Block::Pedal),
     ("amp", tone::Block::Amp),
     ("eq", tone::Block::Eq),
-    ("tube", tone::Block::Tube),
     ("cab", tone::Block::Cab),
     ("spread", tone::Block::Spread),
     ("echo", tone::Block::Echo),
@@ -169,6 +173,21 @@ impl App {
             .and_then(|e| e.player(id).cloned())
             .or_else(|| self.drums.player.clone().filter(|_| self.drums.player_for == Some(id)))
             .ok_or_else(|| "that track has no drum kit loaded".to_string())
+    }
+
+    /// The synth named, or the one `track` (default: the selected track) plays.
+    fn keys_synth(&self, synth: Option<&str>, track: Option<&Value>) -> Result<aquafire_studio_model::KeysSynth, String> {
+        if let Some(n) = synth {
+            return aquafire_studio_model::KeysSynth::find(n).ok_or_else(|| format!("synth is organ, obxf, surge, odin or vitrum, not {n}"));
+        }
+        let id = match track {
+            Some(v) => self.track_named(v)?,
+            None => self.selected_track.ok_or("give synth=, or track=, or select a keyboard track")?,
+        };
+        match self.snap.song.as_deref().and_then(|s| s.track(id)).and_then(|t| t.midi.as_ref()).map(|m| &m.instrument) {
+            Some(aquafire_studio_model::Instrument::Keys { synth, .. }) => Ok(*synth),
+            _ => Err("that is not a keyboard track: give synth=organ, obxf, surge, odin or vitrum".into()),
+        }
     }
 
     /// Runs one app command. A command that fails the way a button would (the red message in
@@ -258,7 +277,7 @@ impl App {
                         None => self.roll.open.or(self.selected_track),
                     };
                     let song = self.snap.song.as_deref().ok_or("no song is open")?;
-                    let id = id.filter(|id| song.track(*id).is_some_and(|t| t.is_midi())).ok_or("the drum editor edits a drum track: give track=, or select_track a drum track first")?;
+                    let id = id.filter(|id| song.track(*id).is_some_and(|t| t.is_midi())).ok_or("the note editor edits a drum or keyboard track: give track=, or select_track one first")?;
                     if open == Some(true) || track.is_some() || self.roll.open.is_some() {
                         self.tab.show(None);
                         self.roll.show(Some(id));
@@ -315,6 +334,7 @@ impl App {
                 }
             }
             UiCmd::Tuner { open } => self.tuner_show(open),
+            UiCmd::VolumeLine { open } => self.rides_edit = open,
             UiCmd::ToneBlock { block } => self.tone_ui.pick(pick("block", &BLOCK_NAMES, &block)?),
             UiCmd::ToneTab { tab } => self.tone_ui.page = pick("tone tab", &TONE_TABS, &tab)?,
             UiCmd::ToneLibrary { tab, search, starred_only, cab_slot } => {
@@ -543,6 +563,25 @@ impl App {
                     p.close_window();
                 }
             }
+            UiCmd::KeyPlay { note, velocity, ms, track } => {
+                let p = self.drum_player(track.as_ref())?;
+                if p.keys.is_none() {
+                    return Err("that is a drum track: use drum_hit".into());
+                }
+                p.tap(note.min(127), velocity.unwrap_or(100).min(127), ms.unwrap_or(600));
+            }
+            UiCmd::KeysSounds { synth, find, track } => {
+                let k = self.keys_synth(synth.as_deref(), track.as_ref())?;
+                let q = find.unwrap_or_default().trim().to_lowercase();
+                let all = aquafire_studio_plugins::keys::sounds(k);
+                let hits: Vec<&aquafire_studio_plugins::keys::Sound> = all.iter().filter(|s| q.is_empty() || s.id.to_lowercase().contains(&q)).collect();
+                // A long list is cut: narrow it with find.
+                return Ok(json!({ "synth": k.id(), "sounds_in_all": all.len(), "matching": hits.len(), "sounds": hits.iter().take(200).map(|s| json!(s.id)).collect::<Vec<_>>() }));
+            }
+            UiCmd::KeysControls { synth, track } => {
+                let k = self.keys_synth(synth.as_deref(), track.as_ref())?;
+                return Ok(json!({ "synth": k.id(), "controls": aquafire_studio_plugins::keys::knobs(k).iter().map(|c| json!({ "id": c.id, "name": c.name, "group": c.group, "max": c.max, "positions": c.positions, "default": c.default })).collect::<Vec<_>>() }));
+            }
             UiCmd::Undo => self.undo(),
         }
         if let Some(c) = ctx {
@@ -558,7 +597,7 @@ impl App {
         // Read fresh: the Drums card only looks for them while a drum track is picked.
         let kits = aquafire_studio_plugins::find_kits(&aquafire_studio_plugins::kits_dir());
         let profiles = aquafire_studio_model::KitProfile::list(&self.snap.tone.album);
-        let kit_track = song.and_then(|s| self.selected_track.and_then(|id| s.track(id))).and_then(|t| t.midi.as_ref().map(|m| (t, m)));
+        let kit_track = song.and_then(|s| self.selected_track.and_then(|id| s.track(id))).and_then(|t| t.midi.as_ref().filter(|m| m.instrument.kit().is_some()).map(|m| (t, m)));
         let tname = |id: Option<u32>| id.and_then(|id| song.and_then(|s| s.track(id))).map(|t| t.name.clone());
         let rendering_tracks: Vec<Value> = self.rendering.iter().filter(|r| r.2.is_none()).map(|r| json!({ "track": tname(Some(r.0)), "progress": r.1 })).collect();
         let bar = |s_: f64| song.map(|s| (s.s_to_bar(s_) * 1000.0).round() / 1000.0);
@@ -585,6 +624,7 @@ impl App {
                 "selection": self.selection.map(|s| json!({ "track": tname(Some(s.track)), "from_bar": bar(s.a_s), "to_bar": bar(s.b_s), "range": s.is_range() })),
                 "range_all_tracks": self.range_all_tracks,
                 "kit_view": self.kit_view_shows(),
+                "volume_line": self.rides_edit,
                 "card_folds": self.saved.folds,
                 "tuner": json!({
                     "open": self.tuner_open,
@@ -602,6 +642,8 @@ impl App {
                 })),
                 "drum_editor": self.roll_track().and_then(|id| song.and_then(|s| s.track(id))).map(|t| json!({
                     "track": t.name,
+                    "kind": if t.is_keys() { "keys" } else { "drums" },
+                    "new_note_beats": if t.is_keys() { Some(if self.roll.len_beats > 0.0 { self.roll.len_beats } else { self.roll.step.beats() }) } else { None },
                     "grid": self.roll.step.label(),
                     "zoom_px_per_beat": self.roll.zoom,
                     "top_bar": song.filter(|_| self.roll.top_beat.is_finite()).map(|s| ((1.0 + self.roll.top_beat / s.beats_per_bar as f64) * 100.0).round() / 100.0),
@@ -609,7 +651,7 @@ impl App {
                     "paint": self.roll.paint,
                     "used_only": self.roll.only_used,
                     "selected": self.roll.sel.iter().map(|(t_s, key)| json!({ "bar": bar(*t_s), "key": key })).collect::<Vec<_>>(),
-                    "drums": crate::roll::columns(kits.iter().find(|k| t.midi.as_ref().is_some_and(|m| { let aquafire_studio_model::Instrument::DrumGizmo { kit } = &m.instrument; &k.file == kit })), t.notes(), self.roll.only_used).iter().map(|c| json!({ "name": c.name, "key": c.key, "keys": c.keys, "hits": t.notes().iter().filter(|n| c.keys.contains(&n.key)).count() })).collect::<Vec<_>>(),
+                    "drums": if t.is_keys() { Vec::new() } else { crate::roll::columns(kits.iter().find(|k| t.midi.as_ref().is_some_and(|m| m.instrument.kit() == Some(&k.file))), t.notes(), self.roll.only_used).iter().map(|c| json!({ "name": c.name, "key": c.key, "keys": c.keys, "hits": t.notes().iter().filter(|n| c.keys.contains(&n.key)).count() })).collect::<Vec<_>>() },
                 })),
                 "import_list": self.show_import,
                 "songs": json!({
@@ -643,6 +685,7 @@ impl App {
                 "bar_beat": song.map(|s| { let (b, bt) = s.bar_beat(play_s); format!("{}.{bt}", b.max(0)) }),
                 "loop_bars": self.snap.loop_bars,
                 "click": song.map(|s| s.click.enabled),
+                "click_db": song.map(|s| s.click.gain_db),
                 "armed": tname(self.snap.armed),
                 "tone_track": tname(self.snap.tone_track.map(|t| t.0)),
                 "tone_track_has_own": self.snap.tone_track.is_some_and(|t| t.1),
@@ -697,6 +740,26 @@ impl App {
                 "error": self.t3k.error,
                 "results": self.t3k.page.as_ref().map(|p| p.tones.iter().map(|t| json!({ "id": t.id, "title": t.title, "creator": t.creator })).collect::<Vec<_>>()),
             },
+            "keys": {
+                "presets": aquafire_studio_model::KeysPreset::list(&self.snap.tone.album).iter().map(|p| json!({ "name": p.name, "synth": p.synth.id(), "sound": p.sound, "controls_set": p.set.len() })).collect::<Vec<_>>(),
+                "synths": aquafire_studio_model::KeysSynth::ALL.iter().map(|k| json!({ "id": k.id(), "name": k.label(), "sounds": aquafire_studio_plugins::keys::sounds(*k).len(), "controls": aquafire_studio_plugins::keys::knobs(*k).len() })).collect::<Vec<_>>(),
+                "tracks": song.map(|s| s.tracks.iter().filter_map(|t| match t.midi.as_ref().map(|m| &m.instrument) {
+                    Some(aquafire_studio_model::Instrument::Keys { synth, sound, set }) => {
+                        let p = self.engine.try_lock().ok().and_then(|e| e.player(t.id).cloned());
+                        let knobs = aquafire_studio_plugins::keys::knobs(*synth);
+                        let values = aquafire_studio_plugins::keys::values(*synth, sound, set).unwrap_or_default();
+                        // The organ's controls are few: all of them. A synth's: the ones moved.
+                        let shown = knobs.iter().zip(&values).filter(|(k, _)| *synth == aquafire_studio_model::KeysSynth::Organ || set.contains_key(&k.id));
+                        Some(json!({
+                            "name": t.name, "synth": synth.id(), "sound": sound, "set": set, "notes": t.notes().len(),
+                            "status": p.as_ref().map(|p| format!("{:?}", p.status()).to_lowercase()),
+                            "error": p.as_ref().map(|p| p.error()).filter(|e| !e.is_empty()),
+                            "controls": shown.map(|(k, v)| (k.id.clone(), json!(k.positions.get(v.round() as usize).map_or(json!(v), |p| json!(p))))).collect::<serde_json::Map<String, Value>>(),
+                        }))
+                    }
+                    _ => None,
+                }).collect::<Vec<_>>()),
+            },
             "drums": {
                 "patterns": aquafire_studio_model::Pattern::list(&self.snap.tone.album).iter().map(|p| json!({ "name": p.name, "bars": p.bars, "beats_per_bar": p.beats_per_bar, "hits": p.notes.len() })).collect::<Vec<_>>(),
                 "feels": aquafire_studio_model::FEEL_PRESETS.iter().map(|(id, name, about)| json!({ "id": id, "name": name, "about": about })).collect::<Vec<_>>(),
@@ -706,7 +769,8 @@ impl App {
                 "room_sizes": aquafire_studio_model::RoomSize::ALL.iter().map(|r| r.id()).collect::<Vec<_>>(),
                 "mic_models": aquafire_studio_model::MicModel::ALL.iter().map(|m| json!({ "id": m.id(), "name": m.name(), "about": m.about() })).collect::<Vec<_>>(),
                 "track": kit_track.map(|(t, m)| {
-                    let aquafire_studio_model::Instrument::DrumGizmo { kit } = &m.instrument;
+                    let kit = m.instrument.kit().cloned().unwrap_or_default();
+                    let kit = &kit;
                     let saved = m.profile.as_deref().and_then(|n| profiles.iter().find(|p| p.name.eq_ignore_ascii_case(n)));
                     json!({
                         "name": t.name,

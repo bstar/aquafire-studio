@@ -11,6 +11,8 @@ pub struct FileNote {
     pub beat: f64,
     pub key: u8,
     pub vel: u8,
+    /// Beats until its note-off (0 when the file has none).
+    pub len: f64,
 }
 
 /// Every note-on in a standard MIDI file, on any track or channel, in time order.
@@ -28,12 +30,24 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<FileNote>, String> {
     let mut notes = Vec::new();
     for track in &smf.tracks {
         let mut tick = 0u64;
+        // The note still down on each (channel, key), by index.
+        let mut down: std::collections::HashMap<(u8, u8), usize> = std::collections::HashMap::new();
         for ev in track {
             tick += ev.delta.as_int() as u64;
-            if let midly::TrackEventKind::Midi { message: midly::MidiMessage::NoteOn { key, vel }, .. } = ev.kind
-                && vel.as_int() > 0
-            {
-                notes.push(FileNote { beat: tick as f64 / tpb.max(1.0), key: key.as_int(), vel: vel.as_int() });
+            let midly::TrackEventKind::Midi { channel, message } = ev.kind else { continue };
+            let (key, vel) = match message {
+                midly::MidiMessage::NoteOn { key, vel } => (key.as_int(), vel.as_int()),
+                midly::MidiMessage::NoteOff { key, .. } => (key.as_int(), 0),
+                _ => continue,
+            };
+            let beat = tick as f64 / tpb.max(1.0);
+            if let Some(i) = down.remove(&(channel.as_int(), key)) {
+                let n: &mut FileNote = &mut notes[i];
+                n.len = beat - n.beat;
+            }
+            if vel > 0 {
+                down.insert((channel.as_int(), key), notes.len());
+                notes.push(FileNote { beat, key, vel, len: 0.0 });
             }
         }
     }

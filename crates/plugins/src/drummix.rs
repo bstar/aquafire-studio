@@ -1244,6 +1244,31 @@ impl Verb {
     }
 }
 
+/// The same reverb for a track's send: mono in, stereo out, all wet, every kind as loud.
+pub struct SendReverb {
+    verb: Verb,
+    gain: f32,
+}
+
+/// A send at 0 dB puts the reverb about 6 dB under the track.
+const SEND_GAIN: f32 = 0.63;
+
+impl SendReverb {
+    /// `kind` as in [`KINDS`]; `gain` is the send and the reverb's own level together.
+    pub fn new(sr: f32, kind: usize, decay_s: f32, pre_ms: f32, tone: f32, gain: f32) -> SendReverb {
+        let kind = kind.min(KIND.len() - 1);
+        let mut verb = Verb::new(sr);
+        verb.set(kind, decay_s, pre_ms, tone);
+        SendReverb { verb, gain: gain * SEND_GAIN * KIND[kind].level }
+    }
+
+    #[inline]
+    pub fn run(&mut self, x: f32) -> (f32, f32) {
+        let (a, b) = self.verb.run(x);
+        (a * self.gain, b * self.gain)
+    }
+}
+
 #[inline]
 fn sat(x: f32) -> f32 {
     const D: f32 = 1.0;

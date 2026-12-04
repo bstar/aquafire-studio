@@ -200,16 +200,17 @@ impl jack::ProcessHandler for Process {
         let r = self.out_r.as_mut_slice(ps);
         let recording = self.capture.is_some() && self.guitar.is_some() && self.transport.recording() && l.len() <= self.positions.len();
         let n_out = l.len();
-        // Keyboard MIDI: note-ons, as drum hits.
+        // Keyboard MIDI: note-ons, as drum hits; a key coming up as velocity 0 (keyboard tracks
+        // hold their notes, drums take no notice).
         self.midi_events.clear();
         if let Some(port) = &self.midi_in {
             for m in port.iter(ps) {
                 if let [st, key, vel, ..] = *m.bytes
-                    && st & 0xf0 == 0x90
-                    && vel > 0
+                    && (st & 0xf0 == 0x90 || st & 0xf0 == 0x80)
                     && self.midi_events.len() < self.midi_events.capacity()
                 {
-                    self.midi_events.push(aquafire_studio_plugins::Event { at: (m.time as usize).min(n_out.saturating_sub(1)) as u32, data: [0x99, key & 0x7f, vel & 0x7f] });
+                    let vel = if st & 0xf0 == 0x80 { 0 } else { vel & 0x7f };
+                    self.midi_events.push(aquafire_studio_plugins::Event { at: (m.time as usize).min(n_out.saturating_sub(1)) as u32, data: [0x99, key & 0x7f, vel] });
                 }
             }
         }
@@ -219,12 +220,13 @@ impl jack::ProcessHandler for Process {
         // (one round trip back: the block's input wait plus the output's way to the ears).
         if self.transport.recording() && want_positions && let Some(tx) = self.midi_rec.as_mut() {
             let lat = Latency::for_buffer(n_out as u32).round_trip_frames as u64;
-            for e in &self.midi_events {
-                let p = self.positions[e.at as usize];
-                if p < aquafire_studio_engine::record::LEAD {
-                    let _ = tx.push((p.saturating_sub(lat), e.data[1], e.data[2]));
-                }
-            }
+            // A note played just before the pass starts is kept (see MidiPlacer).
+            self.midi_placer.block(&self.positions[..n_out], self.midi_events.iter().map(|e| (e.at as usize, e.data[1], e.data[2])), lat, |f, key, vel| {
+                let _ = tx.push((f, key, vel));
+            });
+        }
+        if !self.transport.recording() {
+            self.midi_placer.idle();
         }
         if !recording && let Some(c) = self.capture.as_mut() {
             c.idle();
@@ -285,6 +287,7 @@ struct Process {
     midi_in: Option<jack::Port<jack::MidiIn>>,
     midi_events: Vec<aquafire_studio_plugins::Event>,
     midi_rec: Option<rtrb::Producer<(u64, u8, u8)>>,
+    midi_placer: aquafire_studio_engine::record::MidiPlacer,
     render: Arc<ArcSwap<RenderState>>,
     transport: Arc<Transport>,
     shared: Arc<Shared>,
@@ -301,6 +304,8 @@ pub struct Audio {
     guitar_port: Option<String>,
     /// The MIDI devices connected to the MIDI input.
     midi_ports: Vec<String>,
+    /// The MIDI devices that were there at the last look, connected or not.
+    midi_seen: Vec<String>,
     /// The playback ports the outputs were last connected to (left, right).
     out_ports: Vec<String>,
 }
@@ -328,13 +333,13 @@ impl Audio {
         let shared = Arc::new(Shared { xruns: AtomicUsize::new(0), buffer: AtomicU32::new(0), max_ns: AtomicU64::new(0), late: AtomicUsize::new(0), cycles: AtomicU64::new(0), rate: AtomicU32::new(48_000) });
         match Self::try_start(render, transport, frames, shared.clone(), guitar, midi) {
             Ok((client, device, rate, guitar_port, midi_ports)) => {
-                let mut a = Audio { client: Some(client), shared, device, sample_rate: rate, error: None, guitar_port, midi_ports, out_ports: Vec::new() };
+                let mut a = Audio { client: Some(client), shared, device, sample_rate: rate, error: None, guitar_port, midi_seen: midi_ports.clone(), midi_ports, out_ports: Vec::new() };
                 a.out_ports = a.connected_outputs();
                 a
             }
             Err(e) => {
                 log::error!("audio: {e}");
-                Audio { client: None, shared, device: String::new(), sample_rate: 0, error: Some(e.to_string()), guitar_port: None, midi_ports: Vec::new(), out_ports: Vec::new() }
+                Audio { client: None, shared, device: String::new(), sample_rate: 0, error: Some(e.to_string()), guitar_port: None, midi_seen: Vec::new(), midi_ports: Vec::new(), out_ports: Vec::new() }
             }
         }
     }
@@ -373,6 +378,7 @@ impl Audio {
             midi_in,
             midi_events: Vec::with_capacity(256),
             midi_rec: midi.map(|m| m.record),
+            midi_placer: aquafire_studio_engine::record::MidiPlacer::new(rate as u32),
             render,
             transport,
             shared: shared.clone(),
@@ -554,8 +560,36 @@ impl Audio {
                 healed.push("playback");
             }
         }
+        // A MIDI keyboard plugged in (or switched on) after the start plays in too. Only a
+        // port that has just appeared is connected, so one disconnected by hand stays so.
+        let midi_in = format!("{me}:midi_in");
+        let now: Vec<String> = c
+            .ports(None, Some("8 bit raw midi"), jack::PortFlags::IS_OUTPUT | jack::PortFlags::IS_PHYSICAL)
+            .into_iter()
+            .filter(|p| {
+                let l = p.to_lowercase();
+                !l.contains("through") && !l.contains("aquafire-studio")
+            })
+            .collect();
+        let mut new_midi = false;
+        for src in now.iter().filter(|p| !self.midi_seen.contains(p)) {
+            if c.connect_ports_by_name(src, &midi_in).is_ok() {
+                new_midi = true;
+            }
+        }
+        let linked = c.port_by_name(&midi_in).and_then(|p| p.get_connections().ok()).unwrap_or_default();
+        let midi_ports: Vec<String> = now.iter().filter(|p| linked.contains(p)).cloned().collect();
+        if new_midi {
+            healed.push("MIDI keyboard");
+        }
+        self.midi_seen = now;
+        self.midi_ports = midi_ports;
         if healed.is_empty() {
             return None;
+        }
+        if healed == ["MIDI keyboard"] {
+            log::info!("a MIDI keyboard was connected: {}", self.midi_ports.join(", "));
+            return Some("MIDI keyboard".into());
         }
         let what = healed.join(" and ");
         log::info!("reconnected the {what} (the interface came back)");

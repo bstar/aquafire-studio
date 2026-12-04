@@ -32,7 +32,6 @@ pub enum Block {
     #[default]
     Amp,
     Eq,
-    Tube,
     Cab,
     Echo,
     Room,
@@ -40,11 +39,11 @@ pub enum Block {
 }
 
 /// The chain's blocks in signal order (hotkeys 1–9, then 0).
-/// Spread and Tube are last so the number keys of the others stay as they were; they have no key.
-pub const BLOCKS: [Block; 12] = [Block::Gate, Block::Comp, Block::Boost, Block::Phaser, Block::Pedal, Block::Amp, Block::Eq, Block::Cab, Block::Echo, Block::Room, Block::Spread, Block::Tube];
+/// Spread is last so the number keys of the others stay as they were; it has no key.
+pub const BLOCKS: [Block; 11] = [Block::Gate, Block::Comp, Block::Boost, Block::Phaser, Block::Pedal, Block::Amp, Block::Eq, Block::Cab, Block::Echo, Block::Room, Block::Spread];
 
 /// The same blocks in the order the guitar passes through them.
-pub const SIGNAL_ORDER: [Block; 12] = [Block::Gate, Block::Comp, Block::Boost, Block::Phaser, Block::Pedal, Block::Amp, Block::Eq, Block::Tube, Block::Cab, Block::Spread, Block::Echo, Block::Room];
+pub const SIGNAL_ORDER: [Block; 11] = [Block::Gate, Block::Comp, Block::Boost, Block::Phaser, Block::Pedal, Block::Amp, Block::Eq, Block::Cab, Block::Spread, Block::Echo, Block::Room];
 
 impl Block {
     /// The tone setting that switches this block on and off.
@@ -57,7 +56,6 @@ impl Block {
             Block::Pedal => "pedal.on",
             Block::Amp => "amp.on",
             Block::Eq => "eq.on",
-            Block::Tube => "tube.on",
             Block::Cab => "cab.on",
             Block::Echo => "delay.on",
             Block::Room => "reverb.on",
@@ -76,7 +74,6 @@ impl Block {
             Block::Pedal => tone.pedal.on && tone.pedal.model.is_some(),
             Block::Amp => tone.amp.on && tone.amp.model.is_some(),
             Block::Eq => tone.eq.on,
-            Block::Tube => tone.tube.on,
             Block::Cab => tone.cab.on && (tone.cab.ir.is_some() || tone.cab.ir_b.is_some()),
             Block::Echo => tone.delay.on,
             Block::Room => tone.reverb.on,
@@ -104,7 +101,7 @@ impl Page {
     pub fn blocks(self) -> &'static [Block] {
         match self {
             Page::Front => &[Block::Gate, Block::Comp, Block::Boost, Block::Phaser, Block::Pedal],
-            Page::Amp => &[Block::Amp, Block::Eq, Block::Tube],
+            Page::Amp => &[Block::Amp, Block::Eq],
             Page::Cab => &[Block::Cab],
             Page::Effects => &[Block::Spread, Block::Echo, Block::Room],
             Page::Chain | Page::Library => &[],
@@ -195,11 +192,6 @@ pub struct View<'a> {
 /// The phaser's colour: between the pedal's magenta and the compressor's blue.
 fn phaser_col(t: &Theme) -> Color32 {
     mix(t.mag, t.blue, 0.5)
-}
-
-/// The tube stage's colour: a warm glow between the amp's and the cab's.
-fn tube_col(t: &Theme) -> Color32 {
-    mix(t.orange, t.accent, 0.5)
 }
 
 fn set(path: &str, v: serde_json::Value) -> Action {
@@ -485,10 +477,6 @@ fn describe(b: Block, v: &View) -> (String, String, Color32, bool) {
             let (n, s, e) = cap(v.amp, &tn.amp, "Amp");
             (n, s, t.accent, e)
         }
-        Block::Tube => {
-            let tb = &tn.tube;
-            ("Tube".into(), format!("{} · drive {} · sag {:.0}", tb.kind.label(), db(tb.drive_db), tb.sag * 100.0), tube_col(t), false)
-        }
         Block::Eq => {
             let e = &tn.eq;
             let mut parts = Vec::new();
@@ -539,7 +527,7 @@ fn chain(ui: &mut Ui, st: &mut State, v: &View, out: &mut Vec<Action>) {
         const GAP: f32 = 20.0;
         let stages: [Stage; 4] = [
             ("FRONT", "before the amp", t.dim, &[(Block::Gate, 196.0), (Block::Comp, 214.0), (Block::Boost, 196.0), (Block::Phaser, 226.0), (Block::Pedal, 230.0)]),
-            ("AMP", "capture + EQ + tube", t.accent, &[(Block::Amp, 430.0), (Block::Eq, 270.0), (Block::Tube, 250.0)]),
+            ("AMP", "capture + EQ", t.accent, &[(Block::Amp, 430.0), (Block::Eq, 270.0)]),
             ("CAB", "speaker IRs", t.orange, &[(Block::Cab, 430.0)]),
             ("EFFECTS", "after the cab", t.dim, &[(Block::Spread, 250.0), (Block::Echo, 250.0), (Block::Room, 250.0)]),
         ];
@@ -766,7 +754,6 @@ fn editor(ui: &mut Ui, st: &mut State, v: &View, out: &mut Vec<Action>, b: Block
             Block::Pedal => "PEDAL · NAM CAPTURE",
             Block::Amp => "AMP",
             Block::Eq => "EQ · AFTER THE AMP",
-            Block::Tube => "TUBE · POWER STAGE",
             Block::Cab => "CAB · SPEAKER IRS",
             Block::Echo => "ECHO · IN TIME WITH THE SONG",
             Block::Room => "ROOM",
@@ -844,21 +831,6 @@ fn editor(ui: &mut Ui, st: &mut State, v: &View, out: &mut Vec<Action>, b: Block
             }
             Block::Pedal | Block::Amp if crate::hw::on() => amp_unit(ui, b, v, out),
             Block::Pedal | Block::Amp => capture_editor(ui, b, col, v, out),
-            Block::Tube => {
-                let tb = &tn.tube;
-                if let Some(kind) = crate::tubes::show(ui, t, tb, v.levels[2]) {
-                    out.push(set("tube.kind", json!(kind.id())));
-                }
-                ui.add_space(8.0);
-                dim(ui, t, "A tube power stage between the EQ and the cab. Each tube has its own voice. Drive thickens (the level is made up); Bias goes from smooth to gritty; Sag lets hard picking give and recover; Body is the low thump of a speaker on a tube amp.");
-                knob_row(ui, t, col, &[
-                    ("Drive", tb.drive_db, 0.0, 24.0, 6.0, db(tb.drive_db), "tube.drive_db"),
-                    ("Bias", tb.bias, 0.0, 1.0, 0.3, pct(tb.bias), "tube.bias"),
-                    ("Sag", tb.sag, 0.0, 1.0, 0.4, pct(tb.sag), "tube.sag"),
-                    ("Body", tb.body_db, 0.0, 12.0, 2.0, db(tb.body_db), "tube.body_db"),
-                    ("Mix", tb.mix, 0.0, 1.0, 1.0, pct(tb.mix), "tube.mix"),
-                ], out);
-            }
             Block::Eq => {
                 let e = &tn.eq;
                 knob_row(ui, t, col, &[

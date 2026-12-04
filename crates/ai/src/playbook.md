@@ -14,6 +14,7 @@ A cymbal that should stop
 
 EQ on a track
 - Every track has a parametric EQ (set_eq): stems, recorded tracks and drum parts alike, up to 8 bands, after everything else the track does. Use it for the whole track's sound: a low cut under a guitar or vocal (80–120 Hz), a bell cut where two parts fight, a shelf for air. A drum part's individual drums have their own low/mid/high in the kit sound (set_drum_mix): reach for that first when one drum is the problem, and set_eq for the kit as a whole.
+- The master section works on the whole mix once the tracks are added up: Master EQ (set_eq with track "master"), a compressor (set_master_compressor), master level (set_master_gain), then a limiter (set_master_limiter). Fix a problem on its own track first; use the master for what the finished mix needs as a whole: a low cut around 30 Hz, a gentle shelf, a small bell where the whole mix is boxy or harsh (1–3 dB, wide), the compressor for glue (ratio 2, slow attack, 1–3 dB of compressing in the loud parts), then push_db on the limiter for loudness. Read "master" in the state while the loud part plays: "loudness_lufs" near −10 to −12 is a loud rock master, and keep the limiting under about 4 dB. It is heard in playback and in a bounce of the mix; stems and single-track bounces leave it out.
 - Cut before you boost, a few dB at a time, and say which band you changed and why. Give the musician the bars to listen to and tell them the EQ card's On button switches it out for comparison. An EQ on a stem does not change the stem's file.
 
 Drums: a drum track that plays the drum stem's part ("make the MIDI like we did for the other song")
@@ -46,14 +47,31 @@ Tempo and bars
 
 Sections need not cover the song. To give an uncovered stretch a section, use add_section with a position inside it; it takes the whole stretch. The lead-in before bar 1 (count-in, pickup) is at_bar 0. Inside an existing section, use split_section instead.
 
-## A fuller, tube-like guitar
+## A warmer, fuller, more analogue track (tape)
 
-- First check the capture: most of an amp's character is in which capture the tone uses. A thin capture stays thin; suggest another before adding anything.
-- Then the tube stage, which sits after the EQ and before the cab: set_tone "tube.on" true. It adds what a capture does not hold: the stage giving under hard picking and coming back, and the low thump of a speaker on a tube amp.
-- "tube.drive_db" (0..24) thickens; the level is made up, so it is not a volume control. Start at 6. Above about 12 on an already high-gain amp it turns to mush: back off the amp's own drive ("amp.input_db") instead.
-- "tube.bias" (0..1): low is smooth and even, high is gritty with more bite. "tube.sag" (0..1): more gives a spongier feel on chords and blunts fast palm mutes, so keep it under 0.5 for tight rhythm parts. "tube.body_db" (0..12) lifts the low resonance at 105 Hz; with a bass guitar in the song keep it at 2 to 4. "tube.mix" blends it with the untouched sound.
-- "tube.kind" picks the tube, each with its own voice at about the same loudness: "kt88" (default) is firm and even with an open top; "el34" pushes the mids and crunches early, for parts that must cut through; "12ax7" is tight and bright with bite and almost no sag, for fast palm-muted rhythm; "300b" is the softest and roundest with the most give, for cleans and singing leads. Sag and Body act differently per tube (the 300b sags most and its body sits lowest; the 12ax7 hardly sags).
-- Change one setting at a time and give the musician the bars to listen to; the block's Bypass switches it out for comparison.
+- Every track has a tape machine (set_tape): guitars, vocals, stems, drum parts and keys. It prints the track to analogue tape before the track's EQ: soft saturation that thickens, peaks rounded off, a gentler top and a fuller low end. The loudness is matched to what went in, so it changes colour, not level.
+- For a guitar: first check the capture, since most of an amp's character is in which capture the tone uses; a thin capture stays thin. Then set_tape "on" true. Start at the defaults (drive 0.5, speed_ips 15, warmth 0.35). For more thickness raise "drive" to 0.6–0.7; above 0.8 on an already high-gain guitar it turns to mush.
+- For a vocal: drive 0.4–0.55, speed_ips 15, warmth 0.25–0.4. It smooths harsh consonants and rounds loud notes. If it gets dull, lower warmth before touching the EQ.
+- "speed_ips": 30 is clean and open, 15 is the classic warm sound, 7.5 is dark with a fat low end (bass, lo-fi parts). "warmth" (0–1) is how much top end the tape takes away. "bias" 0.5 is normal; lower gets gritty and thin on quiet notes. "saturation" is how soon peaks round off.
+- "wow" and "flutter" (0–1) are slow pitch drift and fast shimmer: a little (0.1–0.2) on keys or clean guitar sounds like a real machine; more sounds worn. Leave both at 0 on bass and on tight rhythm parts.
+- "hiss" (0–1) is the tape's own noise under the track, at one steady level whatever the track does: 0 is none, 0.3 is barely there (about −65 dB), 0.5 about −57 dB, 1 plainly heard. It runs through the whole track, also where the track is silent, and every track with hiss adds to the total, so for an old-tape feel put it on one or two tracks, not all.
+- Change one setting at a time and give the musician the bars to listen to. A change is heard a few seconds later (the whole track is run through the machine again); the Tape card's On button switches it out for comparison. A keys part hears its tape in a bounce only.
+
+## Fades, a part that is too loud in one section, and other level moves (the volume line)
+
+- Every track has a volume line on top of its fader: its level over the song. Use it when the level should change during the song; use set_gain when the whole track is too loud or soft.
+- A fade out: ride_volume with "from" where it starts, "to" where it is gone, "to_db" -60. A fade in: "from_db" -60, "to_db" 0.
+- A part that is too loud in one section: ride_volume with from and to a beat apart at the section's start and the same "from_db" (0) and "to_db" (say -4) reversed at its end: one move down at the start, one move back up at the end. Each ride holds its end level until the next point.
+- A single word or note that jumps out: a short dip (down 2–4 dB over a beat before it, back up after). For a whole vocal that is uneven, use the compressor instead.
+- set_rides replaces the whole line; with "points":[] it clears it. The musician can also draw it: the Volume line card's "Draw in lane" (volume_line).
+
+## An uneven track (compressor) and a dry one (reverb)
+
+- set_compressor evens a track out: a vocal that jumps out or gets lost, a bass with some notes louder, a clean guitar. Start with threshold_db -18, ratio 3, attack_ms 10, release_ms 150 and lower the threshold until the loud parts come down 3–6 dB; add makeup_db to bring the level back. Slower attack (30) keeps the punch of picked notes and drum hits. High-gain guitars are already compressed by the amp: leave them.
+- Reverb: the song has one reverb (set_reverb) and each track sends to it (set_send), so everything sits in the same room. A vocal: plate or hall, decay_s 1.8–2.5, predelay_ms 30–60 so the words stay up front, send -14 to -10. A guitar solo: hall, send -12. Rhythm guitars and bass: little or none. Darker ("tone" 0.3) sits behind the mix, brighter stands out.
+- Set the reverb once for the song, then give each track its own send. level_db turns all of it up or down at once.
+- A drum part has its own reverb inside the kit (set_drum_mix); send it to the song's reverb only for a shared room.
+- Limits to tell the musician: a reverb tail stops where the track's clip ends, and a keys part gets its compressor and reverb in a bounce only.
 
 ## A song whose opening was cut off
 
@@ -163,3 +181,28 @@ them. Give the stretch a tempo section instead.
 
 The click and the ruler follow a tempo section; a count-in into it is on its tempo. Bar
 numbers, sections, loops and the drum editor's grid stay on the song's tempo.
+
+Copying a track: duplicate_track makes a whole copy of a track (audio, takes, notes, settings) right after it; with settings_only it makes an empty track with the same sound (tone, tape, EQ, level, pan, kit or synth), which is the way to set up a second part that should sound like the first.
+
+## A keyboard part: writing notes, fixing timing
+
+- A keyboard track's notes are edited like a drum track's: edit_notes with "key" as the pitch (60 is middle C; 12 up is an octave) and "len_s" how long the key is held in seconds (a beat is 60 / bpm). set_note_length changes how long existing notes are held, in beats; set_velocity how hard.
+- A part played by hand that is a little off the beat: quantize. Start with "strength":0.5 (tighter, still human); use 1 when it should be exact (a sequenced synth line, an arpeggio). "grid" is the smallest note in the part: 1/16 for most, 1/8 for slow chords, 1/8T or 1/16T for triplets. Give from_bar and to_bar to fix one passage only. "lengths":true also evens out how long the notes are held; leave it off for a played part.
+- Chords: one note per key at the same bar position. A sustained pad: one long note per chord tone, the length of the chord.
+- The musician can see and edit it all on screen: note_editor (the Keys card's "Edit the notes", or E).
+
+## A singing-glass sound (Vitrum)
+
+Vitrum is the app's own synth: a held, glassy tone like a wet finger on a glass rim, which swells by itself. Put it on a keyboard track with set_keys synth "vitrum" (or add_track kind "vitrum"); its sounds are Tortuga (the reference), Velvet Glass, Tight Glass and Still Glass (set_keys sound). Its controls are all 0–1, set with set_keys set {id: value}; keys_controls lists them with their values.
+
+- Too much movement: lower beating first (0.4 is the start; 0.15–0.25 is calm), then motion.depth and drift. More shimmer: raise beating.
+- A little harsh: raise smoothness (0.2–0.4), then tube (0.2–0.4) and tape (0.3–0.5) for a rounder, warmer top. warmth also rounds the top but saturates each note; past about 0.6 it starts to sound driven.
+- Fuller: raise body (0.6–0.7); tape adds some low weight too. Thin or dull: raise brilliance or richness.
+- Wider: width 1.0; tape widens a little more. A part that should sit to one side: width 0–0.3 and pan (0 left, 1 right).
+- Long pads: attack 0.65–0.8, release 0.7+, some reverb. A line with fast notes: Tight Glass, or attack about 0.25 and release about 0.4.
+- To keep a setting for other songs: save_keys_preset track NAME name "..." saves the track's synth, sound and controls for the whole album; open_keys_preset puts it on a keyboard track in any song (the app state lists them under keys.presets). This works for the organ and the OB-Xf too.
+- Play it as held notes and slow chords; many notes close together in a low register get thick.
+
+## A Moog-style synth sound
+
+There is no Moog itself here; two instruments get close. On a keyboard track playing Surge XT (set_keys synth "surge"), the sounds whose id starts with "Moog style/" are the library's Moog-named basses and leads: list them with keys_sounds synth "surge" find "moog style" and put one on with set_keys sound. Odin 2 (set_keys synth "odin", or add_track kind "odin") has ladder filters and fat basses and leads of its own: keys_sounds synth "odin" find "bass" or "lead". Say which sound you picked so it can be judged by ear, and offer two or three others to try.

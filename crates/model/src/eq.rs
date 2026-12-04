@@ -179,6 +179,132 @@ impl Eq {
     }
 }
 
+/// The master's limiter: it holds the mix under a ceiling, and Push turns the mix up into it
+/// so the whole song gets louder. It has no look-ahead, so it adds no delay to playback,
+/// monitoring or recording.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Limiter {
+    #[serde(default)]
+    pub on: bool,
+    /// dB the mix is turned up before the ceiling (0 to 18).
+    #[serde(default)]
+    pub push_db: f32,
+    /// The loudest the output gets, dBFS (−6 to 0).
+    #[serde(default = "ceiling_default")]
+    pub ceiling_db: f32,
+    /// How fast it lets go after a peak, ms (20 to 1000).
+    #[serde(default = "release_default")]
+    pub release_ms: f32,
+}
+
+fn ceiling_default() -> f32 {
+    -1.0
+}
+
+fn release_default() -> f32 {
+    150.0
+}
+
+impl Default for Limiter {
+    fn default() -> Limiter {
+        Limiter { on: false, push_db: 0.0, ceiling_db: ceiling_default(), release_ms: release_default() }
+    }
+}
+
+impl Limiter {
+    pub fn clamped(mut self) -> Limiter {
+        let ok = |v: f32, d: f32| if v.is_finite() { v } else { d };
+        self.push_db = ok(self.push_db, 0.0).clamp(0.0, 18.0);
+        self.ceiling_db = ok(self.ceiling_db, ceiling_default()).clamp(-6.0, 0.0);
+        self.release_ms = ok(self.release_ms, release_default()).clamp(20.0, 1000.0);
+        self
+    }
+
+    pub fn summary(&self) -> String {
+        if self.on { format!("push {:+.1} dB, ceiling {:.1} dB, release {:.0} ms", self.push_db, self.ceiling_db, self.release_ms) } else { "off".into() }
+    }
+}
+
+/// The master's compressor: it turns the mix down gently while it is above the threshold, so
+/// loud and quiet parts sit closer together ("glue"). Both sides are turned down together.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Compressor {
+    #[serde(default)]
+    pub on: bool,
+    /// Where it starts working, dB (−40 to 0).
+    #[serde(default = "threshold_default")]
+    pub threshold_db: f32,
+    /// How hard: 2 lets 1 dB out for every 2 dB over the threshold (1 to 10).
+    #[serde(default = "ratio_default")]
+    pub ratio: f32,
+    /// How fast it grabs, ms (1 to 100): slower lets drum hits through.
+    #[serde(default = "attack_default")]
+    pub attack_ms: f32,
+    /// How fast it lets go, ms (50 to 1000).
+    #[serde(default = "comp_release_default")]
+    pub release_ms: f32,
+    /// dB added back after it (0 to 12).
+    #[serde(default)]
+    pub makeup_db: f32,
+}
+
+fn threshold_default() -> f32 {
+    -18.0
+}
+
+fn ratio_default() -> f32 {
+    2.0
+}
+
+fn attack_default() -> f32 {
+    30.0
+}
+
+fn comp_release_default() -> f32 {
+    200.0
+}
+
+impl Default for Compressor {
+    fn default() -> Compressor {
+        Compressor { on: false, threshold_db: threshold_default(), ratio: ratio_default(), attack_ms: attack_default(), release_ms: comp_release_default(), makeup_db: 0.0 }
+    }
+}
+
+impl Compressor {
+    pub fn clamped(mut self) -> Compressor {
+        let ok = |v: f32, d: f32| if v.is_finite() { v } else { d };
+        self.threshold_db = ok(self.threshold_db, threshold_default()).clamp(-40.0, 0.0);
+        self.ratio = ok(self.ratio, ratio_default()).clamp(1.0, 10.0);
+        self.attack_ms = ok(self.attack_ms, attack_default()).clamp(1.0, 100.0);
+        self.release_ms = ok(self.release_ms, comp_release_default()).clamp(50.0, 1000.0);
+        self.makeup_db = ok(self.makeup_db, 0.0).clamp(0.0, 12.0);
+        self
+    }
+
+    pub fn summary(&self) -> String {
+        if self.on { format!("threshold {:.1} dB, ratio {:.1}:1, attack {:.0} ms, release {:.0} ms, make-up {:+.1} dB", self.threshold_db, self.ratio, self.attack_ms, self.release_ms, self.makeup_db) } else { "off".into() }
+    }
+}
+
+/// What the whole mix goes through once the tracks are added up: an EQ, a compressor, the
+/// master level, then the limiter.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct Master {
+    #[serde(default, skip_serializing_if = "Eq::is_unset")]
+    pub eq: Eq,
+    #[serde(default)]
+    pub compressor: Compressor,
+    #[serde(default)]
+    pub limiter: Limiter,
+}
+
+impl Master {
+    /// Nothing set at all: not worth saving.
+    pub fn is_unset(&self) -> bool {
+        self.eq.is_unset() && self.limiter == Limiter::default() && self.compressor == Compressor::default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

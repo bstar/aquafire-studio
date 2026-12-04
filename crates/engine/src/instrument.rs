@@ -27,12 +27,45 @@ pub struct Live {
     pub l: Vec<f32>,
     pub r: Vec<f32>,
     pub pads: rtrb::Consumer<[u8; 3]>,
+    /// A keyboard's controls moved from the screen: (index into its knobs, value).
+    pub tweaks: rtrb::Consumer<(u16, f32)>,
+    /// The part's keys that are down (a keyboard track), and the song frame expected next:
+    /// when the song stops or jumps, they are let go.
+    pub held: [u64; 2],
+    pub next: u64,
+}
+
+/// What a keyboard track plays: the synth, its sound and the controls set on top.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeysSpec {
+    pub synth: aquafire_studio_model::KeysSynth,
+    pub sound: String,
+    pub set: std::collections::BTreeMap<String, f32>,
+}
+
+impl KeysSpec {
+    pub fn of(i: &aquafire_studio_model::Instrument) -> Option<KeysSpec> {
+        match i {
+            aquafire_studio_model::Instrument::Keys { synth, sound, set } => Some(KeysSpec { synth: *synth, sound: sound.clone(), set: set.clone() }),
+            _ => None,
+        }
+    }
+
+    /// What needs a new instrument when it changes: the synth, and its sound where a sound is
+    /// a whole patch (the organ's and Vitrum's sounds are only their controls).
+    pub fn identity(&self) -> (aquafire_studio_model::KeysSynth, String) {
+        (self.synth, if matches!(self.synth, aquafire_studio_model::KeysSynth::Organ | aquafire_studio_model::KeysSynth::Vitrum) { String::new() } else { self.sound.clone() })
+    }
 }
 
 pub struct Player {
     /// The plugin's own window, if open. First, so it closes before the instrument drops.
     window: Mutex<Option<aquafire_studio_plugins::PluginWindow>>,
     pub kit: PathBuf,
+    /// A keyboard track's synth and patch ([`KeysSpec::identity`]); `kit` is empty then.
+    pub keys: Option<(aquafire_studio_model::KeysSynth, String)>,
+    /// A keyboard's controls as last sent to it, and the way to send more.
+    tweaks: Mutex<(Vec<f32>, Option<rtrb::Producer<(u16, f32)>>)>,
     /// The block length it was loaded for. DrumGizmo stalls (reallocating) when run with
     /// another, so the audio thread skips it then, and the engine loads a new one.
     pub block: usize,
@@ -64,9 +97,12 @@ impl Player {
     /// Starts loading `kit` for blocks of `block` frames; it plays once loaded.
     pub fn load(kit: &Path, sample_rate: u32, block: usize) -> Arc<Player> {
         let (tx, rx) = rtrb::RingBuffer::new(256);
+        let (_, tweaks) = rtrb::RingBuffer::new(1);
         let p = Arc::new(Player {
             window: Mutex::new(None),
             kit: kit.to_path_buf(),
+            keys: None,
+            tweaks: Mutex::new((Vec::new(), None)),
             block,
             slot: Mutex::new(None),
             pads: Mutex::new(tx),
@@ -83,7 +119,7 @@ impl Player {
                     c.set_all(m.0);
                     m.1 = Some(c);
                 }
-                let live = Live { inst, events: Vec::with_capacity(MAX_EVENTS), l: vec![0.0; aquafire_studio_plugins::drumgizmo::MAX_BLOCK], r: vec![0.0; aquafire_studio_plugins::drumgizmo::MAX_BLOCK], pads: rx };
+                let live = Live { inst, events: Vec::with_capacity(MAX_EVENTS), l: vec![0.0; aquafire_studio_plugins::drumgizmo::MAX_BLOCK], r: vec![0.0; aquafire_studio_plugins::drumgizmo::MAX_BLOCK], pads: rx, tweaks, held: [0; 2], next: 0 };
                 *me.slot.lock().unwrap() = Some(live);
                 me.status.store(Status::Ready as u8, Ordering::Release);
             }
@@ -97,6 +133,78 @@ impl Player {
             p.status.store(Status::Failed as u8, Ordering::Release);
         }
         p
+    }
+
+    /// Starts loading a keyboard synth with its sound; it plays once loaded.
+    pub fn load_keys(spec: &KeysSpec, sample_rate: u32, block: usize) -> Arc<Player> {
+        let (tx, rx) = rtrb::RingBuffer::new(256);
+        let (ttx, trx) = rtrb::RingBuffer::new(1024);
+        let applied = aquafire_studio_plugins::keys::values(spec.synth, &spec.sound, &spec.set).unwrap_or_default();
+        let p = Arc::new(Player {
+            window: Mutex::new(None),
+            kit: PathBuf::new(),
+            keys: Some(spec.identity()),
+            tweaks: Mutex::new((applied, Some(ttx))),
+            block,
+            slot: Mutex::new(None),
+            pads: Mutex::new(tx),
+            status: AtomicU8::new(Status::Loading as u8),
+            error: Mutex::new(String::new()),
+            lit: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
+            mix: Mutex::new((Mix::default(), None)),
+        });
+        let me = p.clone();
+        let spec = spec.clone();
+        let spawned = std::thread::Builder::new().name("keys-loader".into()).spawn(move || match aquafire_studio_plugins::keys::open(spec.synth, &spec.sound, &spec.set, sample_rate, false) {
+            Ok(inst) => {
+                let live = Live { inst, events: Vec::with_capacity(MAX_EVENTS), l: vec![0.0; aquafire_studio_plugins::drumgizmo::MAX_BLOCK], r: vec![0.0; aquafire_studio_plugins::drumgizmo::MAX_BLOCK], pads: rx, tweaks: trx, held: [0; 2], next: 0 };
+                *me.slot.lock().unwrap() = Some(live);
+                me.status.store(Status::Ready as u8, Ordering::Release);
+            }
+            Err(e) => {
+                log::warn!("{}: {e}", spec.synth.label());
+                *me.error.lock().unwrap() = e;
+                me.status.store(Status::Failed as u8, Ordering::Release);
+            }
+        });
+        if spawned.is_err() {
+            p.status.store(Status::Failed as u8, Ordering::Release);
+        }
+        p
+    }
+
+    /// A keyboard's sound and controls as the song has them now: what changed since the last
+    /// call is sent to the synth and heard on the next block.
+    pub fn set_keys(&self, spec: &KeysSpec) {
+        let Ok(want) = aquafire_studio_plugins::keys::values(spec.synth, &spec.sound, &spec.set) else { return };
+        let Ok(mut t) = self.tweaks.lock() else { return };
+        let (have, tx) = &mut *t;
+        let Some(tx) = tx else { return };
+        if have.len() != want.len() {
+            *have = vec![f32::NAN; want.len()];
+        }
+        for (i, (h, w)) in have.iter_mut().zip(&want).enumerate() {
+            if *h != *w && tx.push((i as u16, *w)).is_ok() {
+                *h = *w;
+            }
+        }
+    }
+
+    /// A key down (velocity 1–127) or up (0) on a keyboard track, now.
+    pub fn key(&self, key: u8, vel: u8) {
+        if let Ok(mut q) = self.pads.lock() {
+            let _ = q.push(aquafire_studio_plugins::Event::key(0, key, vel).data);
+        }
+    }
+
+    /// Plays a key for `ms` on a keyboard track.
+    pub fn tap(self: &Arc<Self>, key: u8, vel: u8, ms: u64) {
+        self.key(key, vel.clamp(1, 127));
+        let me = self.clone();
+        let _ = std::thread::Builder::new().name("key-up".into()).spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(ms.clamp(20, 20_000)));
+            me.key(key, 0);
+        });
     }
 
     /// The musician's level and EQ per drum: heard on the next block.
@@ -123,6 +231,9 @@ impl Player {
 
     /// Plays a note now (a pad on the screen). Velocity 1–127.
     pub fn hit(&self, key: u8, vel: u8) {
+        if self.keys.is_some() {
+            return self.key(key, vel.clamp(1, 127));
+        }
         if let Ok(mut q) = self.pads.lock() {
             let _ = q.push([0x99, key & 0x7f, vel.clamp(1, 127)]);
         }

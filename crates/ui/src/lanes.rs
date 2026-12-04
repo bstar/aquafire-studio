@@ -9,13 +9,16 @@ use crate::widgets;
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, Mesh, Pos2, Rect, Sense, Stroke, Ui, Vec2,
 };
-use aquafire_studio_model::{Clip, Role, Section, Snap, Song, Source, Track, clip_edit, fmt_position, same_line};
+use aquafire_studio_model::{Clip, RIDE_OFF_DB, Ride, Role, Section, Snap, Song, Source, Track, clip_edit, fmt_position, same_line};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-pub const MAP_W: f32 = 260.0;
+pub const MAP_W: f32 = 278.0;
+/// The range strip at the far left of the section map: drag in it to set the range that
+/// loops and that a bounce of the range exports.
+const RAIL_W: f32 = 18.0;
 /// The section cards end here (from the map's left); the bar ruler fills the rest of the map.
-const CARDS_R: f32 = 210.0;
+const CARDS_R: f32 = 228.0;
 pub const HEADER_H: f32 = 112.0;
 const BODY_GAP: f32 = 0.0;
 /// Track columns grow with the song area between these widths; below the minimum the lanes
@@ -50,6 +53,8 @@ pub enum Action {
     Pan(String, f32),
     /// Click (a point: `a_s == b_s`) or drag (a range) in a lane; `None` clears it.
     Select(Option<Selection>),
+    /// Open this drum or keyboard track's notes in the editor (a double click).
+    EditNotes(u32),
     /// A clip edge was dragged: the clip holding `at_s` gets a new start or end (song seconds).
     Trim {
         track: String,
@@ -147,6 +152,49 @@ enum Gesture {
     /// Holding the playhead (grabbed, or dragged in the section map). It stays `offset_s` from
     /// the pointer, so grabbing it a few pixels off doesn't make it jump.
     Scrub { offset_s: f64 },
+    /// Dragging out the range in the range strip, from bar `anchor`.
+    Rail { anchor: f64 },
+    /// Dragging a point of a track's volume line (see [`RideDrag`]).
+    Ride,
+}
+
+/// A point of a volume line being dragged: the track, its points as they are right now (the
+/// song's follow a moment later), which one is held, and the undo step the drag is.
+#[derive(Debug, Clone)]
+struct RideDrag {
+    track: u32,
+    points: Vec<Ride>,
+    idx: usize,
+    stroke: u64,
+}
+
+/// Space left and right of a lane that the volume line stays out of.
+const RIDE_PAD: f32 = 10.0;
+/// How close (px) the pointer has to be to a point of the volume line to grab it.
+const RIDE_GRAB: f32 = 9.0;
+/// The most a volume line is drawn up to, dB (the right edge of the lane).
+const RIDE_TOP: f32 = 6.0;
+/// Under this the line is in the lane's left fifth, down to silence at its edge.
+const RIDE_KNEE: f32 = -24.0;
+
+/// Where a ride level sits across a lane, 0–1: silence at the left, +6 dB at the right, with
+/// most of the width for the top 30 dB.
+fn ride_pos(db: f32) -> f32 {
+    if db >= RIDE_KNEE { 0.2 + (db.min(RIDE_TOP) - RIDE_KNEE) / (RIDE_TOP - RIDE_KNEE) * 0.8 } else { ((db - RIDE_OFF_DB) / (RIDE_KNEE - RIDE_OFF_DB)).max(0.0) * 0.2 }
+}
+
+/// The ride level at a place across a lane (0–1), in half dB steps; silence at the far left.
+fn ride_db(pos: f32) -> f32 {
+    let pos = pos.clamp(0.0, 1.0);
+    if pos < 0.03 {
+        return RIDE_OFF_DB;
+    }
+    let db = if pos >= 0.2 { RIDE_KNEE + (pos - 0.2) / 0.8 * (RIDE_TOP - RIDE_KNEE) } else { RIDE_OFF_DB + pos / 0.2 * (RIDE_KNEE - RIDE_OFF_DB) };
+    (db * 2.0).round() / 2.0
+}
+
+fn ride_text(db: f32) -> String {
+    if db <= RIDE_OFF_DB { "silent".into() } else { format!("{db:+.1} dB") }
 }
 
 /// How close (px) the pointer has to be to a clip's top or bottom edge to grab it.
@@ -383,6 +431,93 @@ fn head_face(p: &egui::Painter, t: &Theme, col: Rect, picked: bool, color: Color
     p.rect_filled(Rect::from_min_max(col.min, Pos2::new(col.right() - 1.0, col.top() + 4.0)), CornerRadius::ZERO, color);
 }
 
+/// A track header's right-click menu. `armed`: whether it is armed, when tracks can be.
+fn track_menu(ui: &mut Ui, t: &Theme, tr: &Track, armed: Option<bool>, actions: &mut Vec<Action>) {
+    use aquafire_studio_engine::Command;
+    use egui::RichText;
+    ui.set_min_width(230.0);
+    let name = || tr.name.clone();
+    ui.label(RichText::new(&tr.name).font(fonts::semi(12.0)).color(t.dim));
+    ui.separator();
+    if ui.button("Duplicate track").on_hover_text("A whole copy right after this one: its audio, takes, notes and every setting").clicked() {
+        actions.push(Action::Run(Command::DuplicateTrack { track: name(), name: None, settings_only: false }));
+        ui.close();
+    }
+    if ui.button("New track with these settings").on_hover_text("An empty track of the same kind with the same level, pan, tone, tape, EQ and instrument: nothing recorded on it").clicked() {
+        actions.push(Action::Run(Command::DuplicateTrack { track: name(), name: None, settings_only: true }));
+        ui.close();
+    }
+    ui.separator();
+    // Rename, in place: Enter takes it.
+    let id = egui::Id::unique(("track_menu_name", tr.id, &tr.name));
+    let mut text = ui.data(|d| d.get_temp::<String>(id)).unwrap_or_else(name);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Name").font(fonts::ui(12.0)).color(t.dim));
+        let r = ui.add(egui::TextEdit::singleline(&mut text).desired_width(150.0));
+        if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            if !text.trim().is_empty() && text.trim() != tr.name {
+                actions.push(Action::Run(Command::RenameTrack { track: name(), name: text.trim().to_string() }));
+            }
+            ui.close();
+        }
+    });
+    ui.data_mut(|d| d.insert_temp(id, text));
+    ui.separator();
+    let tick = |ui: &mut Ui, on: bool, label: &str| -> bool {
+        let mut b = on;
+        let hit = ui.checkbox(&mut b, label).changed();
+        if hit {
+            ui.close();
+        }
+        hit
+    };
+    if tick(ui, tr.mute, "Mute") {
+        actions.push(Action::Mute(name(), !tr.mute));
+    }
+    if tick(ui, tr.solo, "Solo") {
+        actions.push(Action::Solo(name(), !tr.solo));
+    }
+    if let Some(on) = armed
+        && tick(ui, on, "Armed for recording")
+    {
+        actions.push(Action::Arm((!on).then(name)));
+    }
+    if tick(ui, tr.tape.on, "Tape") {
+        let mut c = crate::tape::set(&tr.name);
+        if let Command::SetTape { on, .. } = &mut c {
+            *on = Some(!tr.tape.on);
+        }
+        actions.push(Action::Run(c));
+    }
+    if tick(ui, tr.eq.on, "EQ") {
+        let mut c = crate::eq::set(&tr.name);
+        if let Command::SetEq { on, .. } = &mut c {
+            *on = Some(!tr.eq.on);
+        }
+        actions.push(Action::Run(c));
+    }
+    ui.separator();
+    if (tr.gain_db != 0.0 || tr.pan != 0.0) && ui.button("Reset level and pan").clicked() {
+        if tr.gain_db != 0.0 {
+            actions.push(Action::Gain(name(), 0.0));
+        }
+        if tr.pan != 0.0 {
+            actions.push(Action::Pan(name(), 0.0));
+        }
+        ui.close();
+    }
+    if tr.group_id.is_some() && ui.button("Take out of its group").clicked() {
+        actions.push(Action::Run(Command::UngroupTracks { tracks: vec![name()] }));
+        ui.close();
+    }
+    ui.menu_button("Delete track", |ui| {
+        if ui.button(RichText::new(format!("Delete {}", tr.name)).color(t.rec)).on_hover_text("Undo brings it back; its audio stays on disk").clicked() {
+            actions.push(Action::Run(Command::DeleteTrack { track: name() }));
+            ui.close();
+        }
+    });
+}
+
 /// Max-abs peaks of all channels, `PEAKS_PER_SEC` per second.
 pub fn peaks(audio: &aquafire_studio_project::Audio) -> Vec<f32> {
     let per = (audio.sample_rate as usize / PEAKS_PER_SEC).max(1);
@@ -418,9 +553,13 @@ pub struct View<'a> {
     pub selected_track: Option<u32>,
     /// The group shown in the inspector's Group card.
     pub selected_group: Option<u32>,
+    /// The notes played so far in the MIDI take being recorded (on `rec.recording`).
+    pub live_notes: &'a [aquafire_studio_model::Note],
     /// Drum tracks rendering ahead: track, how far through the song (0–1) and how strongly
     /// to show it (1, fading to 0 once it is done).
     pub rendered: &'a [(u32, f32, f32)],
+    /// The track whose volume line can be edited in its lane (the others' are only shown).
+    pub rides_edit: Option<u32>,
 }
 
 pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
@@ -486,7 +625,8 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
                     .color(t.dim),
             )
             .on_hover_text(
-                "Click a section to loop it · drag a section border to move it\n\
+                "Drag in the strip at the far left to set the range that loops and exports (click it to clear)\n\
+                 Click a section to go to it · drag a section border to move it\n\
                  Drag the playhead to scrub\n\
                  Right-click the playhead to split a section, a section to rename or delete it",
             );
@@ -566,7 +706,8 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
         head_face(painter, t, col, picked, color);
         let name_ink = t.text;
         // The colour bar and the name select the track (its details open in the inspector).
-        let name_hit = Rect::from_min_max(col.min, Pos2::new(col.right(), col.top() + 28.0)).intersect(lanes_area);
+        // The whole header face does (its buttons and sliders, drawn after, stay on top).
+        let name_hit = col.intersect(lanes_area);
         let nresp = ui.interact(name_hit, ui.make_persistent_id(("track_pick", tr.id)), Sense::click_and_drag()).on_hover_text("Click to show this track's details and actions on the right.\nTo move it, drag the dots at its top left. Drag the name onto another track to group them, onto a group to put it in, or onto the bar numbers to take it out of its group.");
         if nresp.dragged() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
@@ -577,9 +718,14 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
         if nresp.drag_stopped() {
             dropped = Some(i);
         }
-        if nresp.clicked() {
+        if nresp.clicked() || nresp.secondary_clicked() {
             actions.push(Action::SelectTrack(tr.id));
         }
+        if nresp.double_clicked() && tr.is_midi() {
+            actions.push(Action::EditNotes(tr.id));
+        }
+        let armed_here = Some(tr.id) == armed;
+        nresp.context_menu(|ui| track_menu(ui, t, tr, v.rec.is_some().then_some(armed_here), &mut actions));
         // The grip (top left): slide the track to a new place. It never groups.
         let grip = Rect::from_min_size(Pos2::new(col.left() + 2.0, col.top() + 7.0), Vec2::new(14.0, 20.0));
         let gresp = ui.interact(grip.intersect(lanes_area), ui.make_persistent_id(("track_grip", tr.id)), Sense::drag()).on_hover_text("Drag to slide this track to a new place.\nIt does not group it.");
@@ -943,12 +1089,12 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
             continue;
         }
         let y = y.round();
-        painter.rect_filled(Rect::from_min_max(Pos2::new(lanes_left, y), Pos2::new(rect.right(), y + 1.0)), CornerRadius::ZERO, Color32::from_black_alpha(56));
+        painter.rect_filled(Rect::from_min_max(Pos2::new(lanes_left, y), Pos2::new(rect.right(), y + 1.0)), CornerRadius::ZERO, Color32::from_black_alpha(30));
     }
     for r in &s.tempo_sections {
         for (_, at) in r.beats().filter(|(k, _)| k % bpb == 0) {
             let y = y_of(at).round();
-            painter.rect_filled(Rect::from_min_max(Pos2::new(lanes_left, y), Pos2::new(rect.right(), y + 1.0)), CornerRadius::ZERO, Color32::from_black_alpha(56));
+            painter.rect_filled(Rect::from_min_max(Pos2::new(lanes_left, y), Pos2::new(rect.right(), y + 1.0)), CornerRadius::ZERO, Color32::from_black_alpha(30));
         }
     }
     // Loop band.
@@ -972,10 +1118,9 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
         }
         let col = section_color(t, &sec.name, k);
         let r = Rect::from_min_max(
-            Pos2::new(rect.left() + 6.0, y0),
+            Pos2::new(rect.left() + RAIL_W + 6.0, y0),
             Pos2::new(rect.left() + CARDS_R, y1),
         );
-        let active = looping.is_some_and(|(a, z)| (sec.start_bar > a || same_line(a, sec.start_bar)) && (sec.end_bar < z || same_line(z, sec.end_bar)));
         // A header strip in the section's colour over a tinted body.
         painter.rect_filled(r, CornerRadius::same(3), crate::theme::mix(t.map, col, 0.32));
         let head = Rect::from_min_max(r.min, Pos2::new(r.right(), (r.top() + 17.0).min(r.bottom())));
@@ -991,8 +1136,18 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
         if r.height() >= 50.0 && !sec.note.is_empty() {
             body_clip.text(Pos2::new(r.left() + 6.0, r.top() + 41.0), Align2::LEFT_CENTER, &sec.note, fonts::ui(11.0), t.dim);
         }
-        if active {
-            painter.rect_stroke(r, CornerRadius::same(3), Stroke::new(2.0, t.accent), egui::StrokeKind::Inside);
+    }
+    // Range strip: the range that loops and exports, set by dragging here.
+    let rail = Rect::from_min_max(Pos2::new(rect.left() + 3.0, body.top()), Pos2::new(rect.left() + RAIL_W, body.bottom()));
+    painter.rect_filled(rail, CornerRadius::same(3), crate::theme::mix(t.map, t.bg, 0.55));
+    painter.rect_stroke(rail, CornerRadius::same(3), Stroke::new(1.0, t.line), egui::StrokeKind::Inside);
+    if let Some((a, z)) = looping {
+        let r = Rect::from_min_max(Pos2::new(rail.left() + 2.0, y_of(s.bar_to_s(a)).max(rail.top())), Pos2::new(rail.right() - 2.0, y_of(s.bar_to_s(z)).min(rail.bottom())));
+        if r.height() > 0.0 {
+            painter.rect_filled(r, CornerRadius::same(2), t.accent.gamma_multiply(0.75));
+            for y in [r.top(), r.bottom() - 3.0] {
+                painter.rect_filled(Rect::from_min_max(Pos2::new(r.left(), y), Pos2::new(r.right(), (y + 3.0).min(r.bottom()))), CornerRadius::same(1), t.ink);
+            }
         }
     }
     // Bar ruler between the section cards and the lanes: a tick per bar (longer on each 4-bar
@@ -1095,7 +1250,21 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
             let tick = crate::theme::mix(color, Color32::WHITE, 0.6);
             let (top, bottom) = (r.top() + 2.0, r.bottom());
             let half = (w * 0.067).max(3.0);
-            for n in tr.notes() {
+            // A keyboard's notes: low keys left, high right, as long as they are held.
+            let keys = tr.is_keys();
+            let (lo, hi) = tr.notes().iter().fold((127u8, 0u8), |(a, b), n| (a.min(n.key), b.max(n.key)));
+            let span = hi.saturating_sub(lo).max(12) as f32;
+            for n in tr.notes().iter().filter(|_| keys) {
+                let (y, y1) = (y_of(n.t_s), y_of(n.t_s + n.len_s.max(0.0)));
+                if y1 < top || y > bottom {
+                    continue;
+                }
+                let kw = ((w - 6.0) / (span + 1.0)).clamp(2.0, 9.0);
+                let cx = x0 + 3.0 + (w - 6.0 - kw) * (n.key.saturating_sub(lo) as f32 / span);
+                let a = if dimmed { 0.35 } else { 0.45 + 0.55 * n.vel as f32 / 127.0 };
+                lane_painter.rect_filled(Rect::from_min_max(Pos2::new(cx, y.max(top)), Pos2::new(cx + kw, y1.max(y + 2.0).min(bottom))), CornerRadius::ZERO, tick.gamma_multiply(a));
+            }
+            for n in tr.notes().iter().filter(|_| !keys) {
                 let y = y_of(n.t_s);
                 if y < top || y > bottom {
                     continue;
@@ -1103,6 +1272,29 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
                 let cx = x0 + half + 3.0 + (w - 2.0 * half - 6.0) * drum_column(n.key);
                 let a = if dimmed { 0.35 } else { 0.45 + 0.55 * n.vel as f32 / 127.0 };
                 lane_painter.rect_filled(Rect::from_min_max(Pos2::new(cx - half, y - 1.0), Pos2::new(cx + half, y + 1.0)), CornerRadius::ZERO, tick.gamma_multiply(a));
+            }
+        }
+        // The take being played in, as it is played: a key still held grows with the playhead.
+        if tr.is_midi() && v.rec.is_some_and(|r| r.recording == Some(tr.id)) && !v.live_notes.is_empty() {
+            let (top, bottom) = (body.top() + 2.0, body.bottom());
+            let ink = crate::theme::mix(t.rec, Color32::WHITE, 0.35);
+            if tr.is_keys() {
+                let (lo, hi) = tr.notes().iter().chain(v.live_notes).fold((127u8, 0u8), |(a, b), n| (a.min(n.key), b.max(n.key)));
+                let span = hi.saturating_sub(lo).max(12) as f32;
+                let kw = ((w - 6.0) / (span + 1.0)).clamp(3.0, 9.0);
+                for n in v.live_notes {
+                    let end = if n.len_s > 0.0 { n.t_s + n.len_s } else { v.play_s.max(n.t_s) };
+                    let (y, y1) = (y_of(n.t_s), y_of(end));
+                    let cx = x0 + 3.0 + (w - 6.0 - kw) * (n.key.saturating_sub(lo) as f32 / span);
+                    lane_painter.rect_filled(Rect::from_min_max(Pos2::new(cx, y.max(top)), Pos2::new(cx + kw, y1.max(y + 3.0).min(bottom))), CornerRadius::ZERO, ink);
+                }
+            } else {
+                let half = (w * 0.067).max(3.0);
+                for n in v.live_notes {
+                    let y = y_of(n.t_s);
+                    let cx = x0 + half + 3.0 + (w - 2.0 * half - 6.0) * drum_column(n.key);
+                    lane_painter.rect_filled(Rect::from_min_max(Pos2::new(cx - half, y - 1.5), Pos2::new(cx + half, y + 1.5)), CornerRadius::ZERO, ink);
+                }
             }
         }
         for (ci, c) in tr.clips().iter().enumerate() {
@@ -1208,11 +1400,11 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
         for b in 1..=bars + 1 {
             let phrase = (b - 1) % 4 == 0;
             if phrase || bar_px >= 6.0 {
-                line(y_of(s.bar_to_s(b as f64)), if phrase { 44 } else { 28 });
+                line(y_of(s.bar_to_s(b as f64)), if phrase { 24 } else { 14 });
             }
             if beat_px >= 8.0 && b <= bars {
                 for k in 1..bpb {
-                    line(y_of(s.bar_to_s(b as f64 + k as f64 / bpb as f64)), 14);
+                    line(y_of(s.bar_to_s(b as f64 + k as f64 / bpb as f64)), 7);
                 }
             }
         }
@@ -1281,6 +1473,69 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
     let gesture: Option<Gesture> = ui.data(|d| d.get_temp(gesture_id));
     // The offset the lanes were drawn with this frame (the scrollbar below may still move it).
     let drawn_off = off;
+    // ── Volume lines: a track's level through the song, time down and level across its lane.
+    let ride_id = ui.make_persistent_id("lanes_ride_drag");
+    let ride_drag: Option<RideDrag> = ui.data(|d| d.get_temp(ride_id));
+    let ride_edit = v.rides_edit.and_then(|id| s.tracks.iter().position(|tr| tr.id == id)).filter(|i| matches!(cols.get(col_ix[*i]), Some(Col::Track(_))));
+    let ride_x0 = |i: usize| lanes_left + col_ix[i] as f32 * col_w - drawn_off;
+    let ride_x = |i: usize, db: f32| ride_x0(i) + RIDE_PAD + ride_pos(db) * (col_w - 2.0 * RIDE_PAD);
+    // The points of the lane being edited: the ones in hand while dragging.
+    let ride_points = |i: usize| -> Vec<Ride> {
+        match &ride_drag {
+            Some(d) if d.track == s.tracks[i].id => d.points.clone(),
+            _ => s.tracks[i].strip.rides.clone(),
+        }
+    };
+    for (i, tr) in s.tracks.iter().enumerate() {
+        let editing = ride_edit == Some(i);
+        if !matches!(cols.get(col_ix[i]), Some(Col::Track(_))) || (tr.strip.rides.is_empty() && !editing) {
+            continue;
+        }
+        let pts = ride_points(i);
+        if editing {
+            // Where the fader's own level is.
+            let x = ride_x(i, 0.0);
+            lane_painter.add(egui::Shape::dashed_line(&[Pos2::new(x, body.top()), Pos2::new(x, body.bottom())], Stroke::new(1.0, t.dim.gamma_multiply(0.7)), 4.0, 6.0));
+        }
+        let mut line = Vec::with_capacity(pts.len() + 2);
+        line.push(Pos2::new(ride_x(i, pts.first().map_or(0.0, |p| p.db)), body.top()));
+        line.extend(pts.iter().map(|p| Pos2::new(ride_x(i, p.db), y_of(p.t_s))));
+        line.push(Pos2::new(ride_x(i, pts.last().map_or(0.0, |p| p.db)), body.bottom()));
+        if editing {
+            lane_painter.add(egui::Shape::line(line.clone(), Stroke::new(4.0, Color32::from_black_alpha(110))));
+        }
+        lane_painter.add(egui::Shape::line(line, Stroke::new(if editing { 2.0 } else { 1.25 }, if editing { t.bright } else { t.lt.gamma_multiply(0.55) })));
+        if editing {
+            for (k, p) in pts.iter().enumerate() {
+                let c = Pos2::new(ride_x(i, p.db), y_of(p.t_s));
+                let held = ride_drag.as_ref().is_some_and(|d| d.idx == k);
+                lane_painter.rect_filled(Rect::from_center_size(c, Vec2::splat(if held { 11.0 } else { 9.0 })), CornerRadius::same(2), Color32::from_black_alpha(160));
+                lane_painter.rect_filled(Rect::from_center_size(c, Vec2::splat(if held { 8.0 } else { 6.0 })), CornerRadius::same(1), if held { t.accent } else { t.bright });
+                if held {
+                    let right = c.x < ride_x0(i) + col_w * 0.6;
+                    tag(&lane_painter, Pos2::new(if right { c.x + 10.0 } else { c.x - 74.0 }, c.y - 9.0), Vec2::new(64.0, 18.0), &ride_text(p.db), t.b2, t.bright);
+                }
+            }
+        }
+    }
+    let in_ride_col = |p: Pos2| ride_edit.is_some_and(|i| p.x >= ride_x0(i).max(lanes_area.left()) && p.x < (ride_x0(i) + col_w).min(lanes_area.right()) && p.y >= body.top() && p.y <= body.bottom());
+    let ride_point_at = |p: Pos2| -> Option<usize> {
+        let i = ride_edit.filter(|_| in_ride_col(p))?;
+        let d = |r: &Ride| (Pos2::new(ride_x(i, r.db), y_of(r.t_s)) - p).length();
+        s.tracks[i].strip.rides.iter().enumerate().map(|(k, r)| (k, d(r))).filter(|(_, d)| *d <= RIDE_GRAB).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(k, _)| k)
+    };
+    let ride_level_at = |i: usize, x: f32| ride_db((x - ride_x0(i) - RIDE_PAD) / (col_w - 2.0 * RIDE_PAD));
+    let ride_cmd = |i: usize, pts: &[Ride], stroke: Option<u64>| {
+        let points = pts.iter().map(|r| aquafire_studio_engine::RidePoint { at: aquafire_studio_engine::Pos::At(format!("{:.4}s", r.t_s)), db: r.db }).collect();
+        Action::Run(aquafire_studio_engine::Command::SetRides { track: s.tracks[i].name.clone(), points, stroke })
+    };
+    // `pts` with a point put in at its time: the new list and where the point is in it.
+    let ride_with = |pts: &[Ride], new: Ride| -> (Vec<Ride>, usize) {
+        let mut pts: Vec<Ride> = pts.iter().copied().filter(|r| (r.t_s - new.t_s).abs() > 0.005).collect();
+        let k = pts.partition_point(|r| r.t_s < new.t_s);
+        pts.insert(k, new);
+        (pts, k)
+    };
     let col_of = |id: u32| {
         s.tracks
             .iter()
@@ -1316,12 +1571,12 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
     if v.show_bar1 {
         let y = y_of(s.bar1_offset_s);
         painter.line_segment(
-            [Pos2::new(rect.left() + 8.0, y), Pos2::new(rect.right(), y)],
+            [Pos2::new(rect.left() + RAIL_W + 8.0, y), Pos2::new(rect.right(), y)],
             Stroke::new(1.0, t.blue),
         );
         tag(
             &painter,
-            Pos2::new(rect.left() + 150.0, y + 3.0),
+            Pos2::new(rect.left() + RAIL_W + 150.0, y + 3.0),
             Vec2::new(98.0, 18.0),
             &format!("bar 1 · {:.3}s", s.bar1_offset_s),
             t.blue,
@@ -1339,7 +1594,7 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
     let py = y_of(play_s);
     painter.line_segment(
         [
-            Pos2::new(rect.left() + 6.0, py),
+            Pos2::new(rect.left() + RAIL_W + 6.0, py),
             Pos2::new(rect.right(), py),
         ],
         Stroke::new(1.0, t.accent),
@@ -1349,7 +1604,7 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
     let (bar, beat) = s.bar_beat(play_s);
     tag(
         &painter,
-        Pos2::new(rect.left() + 180.0, py - 9.0),
+        Pos2::new(rect.left() + RAIL_W + 180.0, py - 9.0),
         Vec2::new(62.0, 18.0),
         &format!("{}.{}", bar.max(0), beat),
         t.accent,
@@ -1448,7 +1703,7 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
     // one's start (moving it moves both). In the map a border wins over the playhead, which
     // often sits on one; the playhead can still be grabbed in the lanes.
     let section_edge_at = |p: Pos2| -> Option<(usize, bool)> {
-        if p.x < rect.left() + 8.0 || p.x >= lanes_area.left() {
+        if p.x < rect.left() + RAIL_W + 8.0 || p.x >= lanes_area.left() {
             return None;
         }
         let near = |bar: f64| (p.y - y_of(s.bar_to_s(bar))).abs() <= EDGE_GRAB;
@@ -1463,15 +1718,27 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
             }
         })
     };
+    // The range strip, and which end of the range (if any) is under the pointer there.
+    let in_rail = |p: Pos2| p.x < rect.left() + RAIL_W + 2.0 && p.y >= body.top();
+    let rail_edge_at = |p: Pos2| -> Option<f64> {
+        let (a, z) = v.loop_bars?;
+        let near = |bar: f64| (p.y - y_of(s.bar_to_s(bar))).abs() <= EDGE_GRAB + 1.0;
+        // The other end stays put.
+        if near(a) { Some(z) } else if near(z) { Some(a) } else { None }
+    };
     let on_playhead =
-        |p: Pos2| (p.y - py).abs() <= PLAYHEAD_GRAB && p.x >= rect.left() + 8.0 && section_edge_at(p).is_none();
+        |p: Pos2| (p.y - py).abs() <= PLAYHEAD_GRAB && p.x >= rect.left() + RAIL_W + 8.0 && section_edge_at(p).is_none();
     if let Some(hp) = resp.hover_pos()
         && gesture.is_none()
     {
-        if section_edge_at(hp).is_some() {
+        if in_rail(hp) {
+            ui.ctx().set_cursor_icon(if rail_edge_at(hp).is_some() { egui::CursorIcon::ResizeVertical } else { egui::CursorIcon::Crosshair });
+        } else if section_edge_at(hp).is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
         } else if on_playhead(hp) {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        } else if in_ride_col(hp) {
+            ui.ctx().set_cursor_icon(if ride_point_at(hp).is_some() { egui::CursorIcon::Grab } else { egui::CursorIcon::Crosshair });
         } else if hp.x >= lanes_area.left() && edge_at(hp).is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
         }
@@ -1494,10 +1761,22 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
         && let Some(o) = ui.input(|i| i.pointer.press_origin())
         && !in_bar(o)
     {
-        let g = if let Some((idx, start)) = section_edge_at(o) {
+        let g = if in_rail(o) {
+            Some(Gesture::Rail { anchor: rail_edge_at(o).unwrap_or_else(|| s.s_to_bar(snap(to_s(o.y)))) })
+        } else if let Some((idx, start)) = section_edge_at(o) {
             Some(Gesture::SectionEdge { idx, start })
         } else if on_playhead(o) || o.x < lanes_area.left() {
             Some(Gesture::Scrub { offset_s: 0.0 })
+        } else if let Some(i) = ride_edit.filter(|_| in_ride_col(o)) {
+            // A point of the volume line: the one under the pointer, or a new one there.
+            let stroke = ui.input(|x| x.time).to_bits();
+            let (points, idx) = match ride_point_at(o) {
+                Some(k) => (s.tracks[i].strip.rides.clone(), k),
+                None => ride_with(&s.tracks[i].strip.rides, Ride { t_s: snap(to_s(o.y)), db: ride_level_at(i, o.x) }),
+            };
+            actions.push(ride_cmd(i, &points, Some(stroke)));
+            ui.data_mut(|d| d.insert_temp(ride_id, RideDrag { track: s.tracks[i].id, points, idx, stroke }));
+            Some(Gesture::Ride)
         } else {
             match edge_at(o) {
             Some((track, at_s, top)) => Some(Gesture::Edge { track, at_s, top }),
@@ -1519,6 +1798,25 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
     if let (Some(g), Some(pos)) = (gesture, resp.interact_pointer_pos().or(resp.hover_pos())) {
         let now = snap(to_s(pos.y));
         match g {
+            Gesture::Rail { anchor } => {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                let end = s.s_to_bar(now).clamp(s.first_line(), bars as f64 + 1.0);
+                let (a, z) = if end < anchor { (end, anchor) } else { (anchor, end) };
+                let (ya, yz) = (y_of(s.bar_to_s(a)), y_of(s.bar_to_s(z)));
+                painter.rect_filled(Rect::from_min_max(Pos2::new(rect.left() + 5.0, ya), Pos2::new(rect.left() + RAIL_W - 2.0, yz)), CornerRadius::same(2), t.accent);
+                painter.rect_filled(Rect::from_min_max(Pos2::new(rect.left() + RAIL_W, ya), Pos2::new(rect.right(), yz)), CornerRadius::ZERO, t.accent.gamma_multiply(0.07));
+                for y in [ya, yz] {
+                    painter.line_segment([Pos2::new(rect.left() + 3.0, y), Pos2::new(rect.right(), y)], Stroke::new(1.0, t.accent));
+                }
+                let span = Section { name: String::new(), start_bar: a, end_bar: z, note: String::new() }.span(bpb);
+                tag(&painter, Pos2::new(rect.left() + RAIL_W + 6.0, y_of(s.bar_to_s(end)) - 11.0), Vec2::new(150.0, 22.0), &span, t.accent, t.ink);
+                if resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
+                    if z - a > 1e-6 {
+                        actions.push(Action::Loop(a, z));
+                    }
+                    ui.data_mut(|d| d.remove::<Gesture>(gesture_id));
+                }
+            }
             Gesture::Scrub { offset_s } => {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
                 let at = (to_s(pos.y) + offset_s).clamp(0.0, len);
@@ -1547,7 +1845,7 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
                                 let gy = y_of(s.bar_to_s(g));
                                 let on_bar = (g - g.round()).abs() < 1e-6;
                                 painter.line_segment(
-                                    [Pos2::new(rect.left() + 8.0, gy), Pos2::new(ruler.right(), gy)],
+                                    [Pos2::new(rect.left() + RAIL_W + 8.0, gy), Pos2::new(ruler.right(), gy)],
                                     Stroke::new(1.0, t.accent.gamma_multiply(if on_bar { 0.45 } else { 0.2 })),
                                 );
                                 g += step;
@@ -1556,7 +1854,7 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
                     }
                     let y = y_of(s.bar_to_s(bar));
                     painter.line_segment(
-                        [Pos2::new(rect.left() + 8.0, y), Pos2::new(ruler.right(), y)],
+                        [Pos2::new(rect.left() + RAIL_W + 8.0, y), Pos2::new(ruler.right(), y)],
                         Stroke::new(2.0, t.accent),
                     );
                     tag(
@@ -1618,6 +1916,26 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
                     ui.data_mut(|d| d.remove::<Gesture>(gesture_id));
                 }
             }
+            Gesture::Ride => {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                if let (Some(mut d), Some(i)) = (ride_drag.clone(), ride_edit) {
+                    // It stays between its neighbours.
+                    let lo = d.idx.checked_sub(1).map_or(0.0, |k| d.points[k].t_s + 0.01);
+                    let hi = d.points.get(d.idx + 1).map_or(len, |r| r.t_s - 0.01);
+                    let new = Ride { t_s: now.clamp(lo, hi.max(lo)), db: ride_level_at(i, pos.x) };
+                    if d.points.get(d.idx).is_some_and(|r| *r != new) {
+                        d.points[d.idx] = new;
+                        actions.push(ride_cmd(i, &d.points, Some(d.stroke)));
+                        ui.data_mut(|x| x.insert_temp(ride_id, d));
+                    }
+                }
+                if resp.drag_stopped() || ride_drag.is_none() || ride_edit.is_none() {
+                    ui.data_mut(|d| {
+                        d.remove::<Gesture>(gesture_id);
+                        d.remove::<RideDrag>(ride_id);
+                    });
+                }
+            }
             Gesture::Range { track, from_s } => {
                 let (a, b) = if now < from_s {
                     (now, from_s)
@@ -1652,32 +1970,50 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
     {
         let sec_s = to_s(pos.y);
         let bar = s.s_to_bar(sec_s);
-        if pos.x < rect.left() + MAP_W {
+        if in_rail(pos) {
+            // A click in the range strip (no drag) clears the range.
+            if v.loop_bars.is_some() {
+                actions.push(Action::Run(aquafire_studio_engine::Command::ClearLoop));
+            }
+        } else if pos.x < rect.left() + MAP_W {
+            // A section is a place to go to; the range is set in the strip, not here.
             if let Some(sec) = s.section_at_bar(bar) {
-                // Shift: from the section clicked first (or the loop there is) through this one.
-                let anchor_id = gesture_id.with("loop_anchor");
-                let anchor = ui.data(|d| d.get_temp::<(f64, f64)>(anchor_id)).or(v.loop_bars);
-                match anchor.filter(|_| ui.input(|i| i.modifiers.shift)) {
-                    Some((a, z)) => actions.push(Action::Loop(a.min(sec.start_bar), z.max(sec.end_bar))),
-                    None => {
-                        ui.data_mut(|d| d.insert_temp(anchor_id, (sec.start_bar, sec.end_bar)));
-                        actions.push(Action::LoopSection(sec.name.clone()));
-                        actions.push(Action::Locate(sec.start_bar));
-                    }
-                }
+                actions.push(Action::Locate(sec.start_bar));
+            }
+        } else if let Some(i) = ride_edit.filter(|_| in_ride_col(pos)) {
+            // A click on the lane being edited puts a point of its volume line there.
+            if ride_point_at(pos).is_none() {
+                let (points, _) = ride_with(&s.tracks[i].strip.rides, Ride { t_s: snap(sec_s), db: ride_level_at(i, pos.x) });
+                actions.push(ride_cmd(i, &points, None));
             }
         } else {
             // To the nearest beat (Shift: exactly where clicked).
             actions.push(Action::Locate(s.s_to_bar(snap(sec_s))));
-            let sel = track_at(pos.x)
-                .filter(|tr| clip_edit::at(tr.clips(), sec_s, 0.0).is_some())
-                .map(|tr| Selection {
-                    track: tr.id,
-                    a_s: sec_s,
-                    b_s: sec_s,
-                });
+            // A click on a MIDI track's notes picks the whole part (Delete removes it).
+            let part = track_at(pos.x).filter(|tr| tr.is_midi()).and_then(|tr| {
+                let a = tr.notes().iter().map(|n| n.t_s).reduce(f64::min)?;
+                let b = tr.notes().iter().map(|n| n.t_s + n.len_s.max(0.05)).reduce(f64::max)?;
+                (sec_s >= a - 0.5 && sec_s <= b + 0.5).then_some(Selection { track: tr.id, a_s: a, b_s: b })
+            });
+            let sel = part.or_else(|| {
+                track_at(pos.x)
+                    .filter(|tr| clip_edit::at(tr.clips(), sec_s, 0.0).is_some())
+                    .map(|tr| Selection {
+                        track: tr.id,
+                        a_s: sec_s,
+                        b_s: sec_s,
+                    })
+            });
             actions.push(Action::Select(sel));
         }
+    }
+    // A double click on a drum or keyboard track's lane opens its notes in the editor.
+    if resp.double_clicked()
+        && let Some(pos) = resp.interact_pointer_pos()
+        && let Some(tr) = track_at(pos.x).filter(|tr| tr.is_midi())
+    {
+        actions.push(Action::SelectTrack(tr.id));
+        actions.push(Action::EditNotes(tr.id));
     }
     // Take strips sit over the lanes and take their clicks.
     for (k, (r, track, take)) in strips.into_iter().enumerate() {
@@ -1692,6 +2028,14 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
         if hit.clicked() {
             actions.push(Action::PickTake { track, take });
         }
+    }
+    // A right-click on a point of the volume line takes it out.
+    let ride_hit = resp.secondary_clicked().then(|| resp.interact_pointer_pos()).flatten().and_then(|p| Some((ride_edit?, ride_point_at(p)?)));
+    if let Some((i, k)) = ride_hit {
+        let mut points = s.tracks[i].strip.rides.clone();
+        points.remove(k);
+        actions.push(ride_cmd(i, &points, None));
+        return actions;
     }
     context_menu(ui, &resp, s, play_s, v.snap, rect, &on_playhead, &to_s, &mut actions);
     actions

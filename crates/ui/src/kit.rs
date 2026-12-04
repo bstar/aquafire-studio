@@ -274,6 +274,41 @@ pub struct State {
     pub key_before: bool,
     /// The change this view asked to hear the kit without, to let go of it again.
     pub hold: Option<String>,
+    pub feet: Feet,
+}
+
+/// Which bass drum each kick lands on, when the kit has one kick and the picture two: the
+/// main foot (the side away from the hi-hat) plays every hit on its own, and a hit that
+/// follows another faster than one foot repeats goes to the other foot.
+#[derive(Default)]
+pub struct Feet {
+    /// The kick's light when last looked at (a rise is a new hit).
+    seen: f32,
+    /// When each foot last played, in UI seconds: [hi-hat side, main side].
+    hit: [Option<f64>; 2],
+    /// The foot that played last.
+    last: usize,
+    /// The bass drum just clicked: the next hit is its.
+    next: Option<usize>,
+}
+
+impl Feet {
+    /// Seconds a single foot needs between hits; anything faster is shared by both.
+    const ONE_FOOT_S: f64 = 0.21;
+    /// How long a hit stays lit, as the pads do.
+    const GLOW_S: f64 = 0.25;
+
+    /// Takes the kick's light now and returns the light of each bass drum.
+    fn step(&mut self, lit: f32, now: f64) -> [f32; 2] {
+        if lit > self.seen + 0.02 {
+            let at = now - (1.0 - lit as f64) * Self::GLOW_S;
+            let fast = self.hit[self.last].is_some_and(|t| at - t < Self::ONE_FOOT_S);
+            self.last = self.next.take().unwrap_or(if fast { 1 - self.last } else { 1 });
+            self.hit[self.last] = Some(at);
+        }
+        self.seen = lit;
+        self.hit.map(|t| t.map_or(0.0, |t| (1.0 - (now - t) / Self::GLOW_S).clamp(0.0, 1.0) as f32))
+    }
 }
 
 pub enum Action {
@@ -338,32 +373,57 @@ fn mic_label(name: &str) -> (String, u8) {
     }
 }
 
-/// A drum or cymbal on the stage: where it is (kit space: x 0 left … 1 right, y 0 far … 1 at
-/// the drummer), its size, whether it is a cymbal, and its part.
+/// A drum or cymbal of the kit: its name, whether it is a cymbal, and its part.
 struct Spot {
     name: &'static str,
-    x: f32,
-    y: f32,
-    r: f32,
     cymbal: bool,
     part: usize,
 }
 
 const SPOTS: [Spot; 14] = [
-    Spot { name: "Kick", x: 0.50, y: 0.30, r: 0.115, cymbal: false, part: 0 },
-    Spot { name: "Snare", x: 0.345, y: 0.70, r: 0.078, cymbal: false, part: 1 },
-    Spot { name: "Tom 1", x: 0.425, y: 0.50, r: 0.062, cymbal: false, part: 2 },
-    Spot { name: "Tom 2", x: 0.575, y: 0.50, r: 0.068, cymbal: false, part: 2 },
-    Spot { name: "Floor 1", x: 0.685, y: 0.73, r: 0.084, cymbal: false, part: 2 },
-    Spot { name: "Floor 2", x: 0.80, y: 0.60, r: 0.09, cymbal: false, part: 2 },
-    Spot { name: "Hat", x: 0.215, y: 0.60, r: 0.07, cymbal: true, part: 3 },
-    Spot { name: "Ride", x: 0.80, y: 0.36, r: 0.10, cymbal: true, part: 3 },
-    Spot { name: "Crash L", x: 0.27, y: 0.33, r: 0.09, cymbal: true, part: 4 },
-    Spot { name: "Crash R", x: 0.665, y: 0.20, r: 0.095, cymbal: true, part: 4 },
-    Spot { name: "China L", x: 0.13, y: 0.38, r: 0.075, cymbal: true, part: 4 },
-    Spot { name: "China R", x: 0.92, y: 0.22, r: 0.075, cymbal: true, part: 4 },
-    Spot { name: "Splash L", x: 0.39, y: 0.14, r: 0.05, cymbal: true, part: 4 },
-    Spot { name: "Splash R", x: 0.555, y: 0.08, r: 0.05, cymbal: true, part: 4 },
+    Spot { name: "Kick", cymbal: false, part: 0 },
+    Spot { name: "Snare", cymbal: false, part: 1 },
+    Spot { name: "Tom 1", cymbal: false, part: 2 },
+    Spot { name: "Tom 2", cymbal: false, part: 2 },
+    Spot { name: "Floor 1", cymbal: false, part: 2 },
+    Spot { name: "Floor 2", cymbal: false, part: 2 },
+    Spot { name: "Hat", cymbal: true, part: 3 },
+    Spot { name: "Ride", cymbal: true, part: 3 },
+    Spot { name: "Crash L", cymbal: true, part: 4 },
+    Spot { name: "Crash R", cymbal: true, part: 4 },
+    Spot { name: "China L", cymbal: true, part: 4 },
+    Spot { name: "China R", cymbal: true, part: 4 },
+    Spot { name: "Splash L", cymbal: true, part: 4 },
+    Spot { name: "Splash R", cymbal: true, part: 4 },
+];
+
+/// Where the kit's picture shows a spot, in kit space ([`stage::KIT_W`] × [`stage::KIT_H`]): the
+/// ellipse of its head or bronze (centre x, y, radius x, y), which lights up, and the ellipse
+/// that takes its clicks (a drum's head and shell). The kit has two bass drums, so the kick has
+/// two; the splashes share the small cymbal in the middle.
+struct Piece {
+    spot: usize,
+    head: [f32; 4],
+    hit: [f32; 4],
+}
+
+/// Nearest the eye first: a click goes to the first piece it lands in.
+const PIECES: [Piece; 15] = [
+    Piece { spot: 8, head: [388.0, 67.0, 170.0, 62.0], hit: [388.0, 67.0, 170.0, 62.0] },
+    Piece { spot: 9, head: [927.0, 68.0, 156.0, 60.0], hit: [927.0, 68.0, 156.0, 60.0] },
+    Piece { spot: 10, head: [215.0, 185.0, 163.0, 62.0], hit: [215.0, 185.0, 163.0, 62.0] },
+    Piece { spot: 7, head: [1128.0, 175.0, 178.0, 76.0], hit: [1128.0, 175.0, 178.0, 76.0] },
+    Piece { spot: 11, head: [1272.0, 255.0, 80.0, 33.0], hit: [1272.0, 255.0, 80.0, 33.0] },
+    Piece { spot: 12, head: [622.0, 125.0, 50.0, 24.0], hit: [622.0, 125.0, 50.0, 26.0] },
+    Piece { spot: 13, head: [714.0, 125.0, 50.0, 24.0], hit: [714.0, 125.0, 50.0, 26.0] },
+    Piece { spot: 6, head: [387.0, 298.0, 105.0, 34.0], hit: [387.0, 298.0, 105.0, 34.0] },
+    Piece { spot: 1, head: [668.0, 380.0, 108.0, 42.0], hit: [668.0, 420.0, 112.0, 85.0] },
+    Piece { spot: 0, head: [410.0, 592.0, 165.0, 165.0], hit: [410.0, 592.0, 165.0, 165.0] },
+    Piece { spot: 0, head: [915.0, 600.0, 170.0, 170.0], hit: [915.0, 600.0, 170.0, 170.0] },
+    Piece { spot: 5, head: [1175.0, 335.0, 112.0, 45.0], hit: [1175.0, 430.0, 115.0, 135.0] },
+    Piece { spot: 4, head: [985.0, 290.0, 97.0, 38.0], hit: [985.0, 330.0, 97.0, 75.0] },
+    Piece { spot: 2, head: [572.0, 200.0, 92.0, 40.0], hit: [572.0, 255.0, 98.0, 100.0] },
+    Piece { spot: 3, head: [783.0, 200.0, 95.0, 40.0], hit: [783.0, 258.0, 100.0, 102.0] },
 ];
 
 /// The stage spot a kit piece ("KDrumL", "HihatOpen", "CrashRXtra"…) is played on.
@@ -393,25 +453,34 @@ fn spot_of(piece: &str) -> Option<usize> {
     })
 }
 
-/// Where a microphone stands on the stage, in kit space (rooms are above 0: beyond the kit).
+/// Where a microphone's capsule is on the stage when it is left as the kit has it, in kit
+/// space (overheads are above the picture, rooms in front of it).
 fn mic_place(name: &str, order: u8, mix: &KitMix, m: &MicMix) -> (f32, f32) {
     let n = name.to_lowercase();
     let pan = aquafire_studio_plugins::kit::channel_pan(name);
     let two = n.contains('2');
     match order {
-        0 => (0.50, 0.36),
-        1 => (0.50, 0.10),
-        2 => (0.285, 0.66),
-        3 => (0.40, 0.79),
-        4 => (if two { 0.575 } else { 0.425 }, 0.415),
-        5 => if two { (0.86, 0.50) } else { (0.75, 0.83) },
-        6 => (0.15, 0.55),
-        7 => (0.87, 0.30),
-        8 => (0.5 + pan * 0.30 * mix.bus.width.clamp(0.0, 1.0), 0.93),
-        9 => (0.5 + m.pan.unwrap_or(pan).clamp(-1.0, 1.0) * 0.22, -0.10 - mix.bus.room_m.clamp(0.0, 12.0) / 12.0 * 0.20),
-        _ => (0.06, 0.9),
+        0 => (410.0, 662.0),
+        1 => (915.0, 676.0),
+        2 => (598.0, 366.0),
+        3 => (742.0, 452.0),
+        4 => (if two { 850.0 } else { 505.0 }, 188.0),
+        5 => if two { (1268.0, 318.0) } else { (905.0, 282.0) },
+        6 => (296.0, 270.0),
+        7 => (1238.0, 108.0),
+        8 => (700.0 + pan * OH_SPREAD * mix.bus.width.clamp(0.0, 1.0), -45.0),
+        9 => (700.0 + m.pan.unwrap_or(pan).clamp(-1.0, 1.0) * ROOM_SPREAD, ROOM_NEAR + mix.bus.room_m.clamp(0.0, 12.0) / 12.0 * ROOM_DEPTH),
+        _ => (-150.0, 520.0),
     }
 }
+
+/// Kit units from the middle to an outer overhead at full width, and to a room mic panned hard.
+const OH_SPREAD: f32 = 430.0;
+const ROOM_SPREAD: f32 = 880.0;
+/// Kit units a room mic comes towards the eye from 0 m to 12 m back.
+const ROOM_DEPTH: f32 = 110.0;
+/// Where a room mic's capsule is at 0 m, in kit units from the picture's top.
+const ROOM_NEAR: f32 = 640.0;
 
 fn panel<R>(ui: &mut Ui, t: &Theme, add: impl FnOnce(&mut Ui) -> R) -> R {
     widgets::card(ui, t, add)
@@ -561,7 +630,7 @@ fn header(ui: &mut Ui, st: &mut State, v: &View, mix: &KitMix, out: &mut Vec<Act
 fn profile_rows(ui: &mut Ui, st: &mut State, v: &View, mix: &KitMix, out: &mut Vec<Action>) {
     let t = v.t;
     let Some(m) = v.track.midi.as_ref() else { return };
-    let aquafire_studio_model::Instrument::DrumGizmo { kit: file } = &m.instrument;
+    let Some(file) = m.instrument.kit() else { return };
     let names: Vec<String> = v.profiles.iter().map(|p| p.name.clone()).collect();
     let current = m.profile.as_deref();
     let saved = current.and_then(|c| v.profiles.iter().find(|p| p.name.eq_ignore_ascii_case(c)));
@@ -631,31 +700,39 @@ fn model_menu(ui: &mut Ui, t: &Theme, now: Option<MicModel>) -> Option<Option<Mi
     pick
 }
 
-/// The stage: a studio floor seen from above (BASELINE › Kit view › Stage). The drummer sits
-/// at the bottom; the kit stands on a rug, its close mics on booms aimed at the drums, the
-/// overheads over the stool, the room mics on stands out on the concrete beyond the kick.
+/// The stage: the live room seen from the front (BASELINE › Kit view › Stage). The kit stands on
+/// the rug; its close mics are on stands among the drums, the overheads hang above it, the room
+/// mics stand in front, nearer the eye the further back they are.
 fn stage(ui: &mut Ui, st: &mut State, v: &View, mix: &KitMix, out: &mut Vec<Action>, want: &mut Option<String>) {
     let t = v.t;
-    const H: f32 = 600.0;
-    /// The strip at the top where the room mics stand.
-    const ROOM_H: f32 = 150.0;
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), H), Sense::hover());
+    let w = ui.available_width();
+    let h = (w / stage::ROOM_ASPECT).clamp(420.0, 860.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
     let p = ui.painter_at(rect);
     let art = st.art.get_or_insert_with(|| stage::Art::new(ui.ctx()));
-    // Kit space to the screen: one scale for both axes so circles stay round.
-    let s = H - ROOM_H - 30.0;
-    let kit_top = rect.top() + ROOM_H;
-    let at = |x: f32, y: f32| Pos2::new(rect.center().x + (x - 0.5) * s * 1.95, kit_top + y * s);
-    let room_y = |m: f32| at(0.5, -0.10 - m / 12.0 * 0.20).y;
-    let marks: Vec<(f32, String)> = [3.0, 6.0, 9.0, 12.0].iter().map(|m| (room_y(*m), format!("+{m:.0} m"))).collect();
-    let rug = Rect::from_min_max(at(0.10, 0.0), at(0.90, 1.05));
-    stage::floor(&p, art, rect, rug, &marks);
+    // Kit space to the screen: the kit's picture, most of the stage high, its feet on the rug.
+    // On whole pixels, so its picture is drawn pixel for pixel.
+    let ppp = ui.ctx().pixels_per_point();
+    let snap = |x: f32| (x * ppp).round() / ppp;
+    let u = snap((h * 0.70 / stage::KIT_H).min(w * 0.78 / stage::KIT_W) * stage::KIT_W) / stage::KIT_W;
+    let kit_rect = Rect::from_min_size(Pos2::new(snap(rect.center().x - stage::KIT_W * u / 2.0), snap(rect.bottom() - h * 0.07 - stage::KIT_H * u)), Vec2::new(stage::KIT_W * u, snap(stage::KIT_H * u)));
+    art.fit(ui.ctx(), rect.width(), kit_rect.width());
+    let art = &*art;
+    let at = |x: f32, y: f32| kit_rect.min + Vec2::new(x, y) * u;
+    stage::room(&p, art, rect);
+    for m in [6.0, 12.0] {
+        stage::mark(&p, rect, at(0.0, ROOM_NEAR + m / 12.0 * ROOM_DEPTH).y, &format!("+{m:.0} m"));
+    }
+    // The stands behind the kit are known only once the mics are placed, further down.
+    let behind = p.add(egui::Shape::Noop);
+    let mut back: Vec<egui::Shape> = Vec::new();
+    stage::kit(&p, art, kit_rect);
     p.rect_stroke(rect, CornerRadius::same(4), Stroke::new(1.0, t.line), egui::StrokeKind::Inside);
-    let note = stage::rgb(0xcfc8b4);
-    p.text(Pos2::new(rect.left() + 16.0, rect.top() + 16.0), Align2::LEFT_CENTER, "Click a drum to hear it · drag any mic to move it · click a mic to choose which it is · hold Alt on a changed mic to hear the kit's own", fonts::ui(12.0), note);
-    stage::throne(&p, at(0.5, 0.97), 0.07 * s);
+    let help = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 30.0));
+    p.rect_filled(help, CornerRadius::same(4), Color32::from_black_alpha(130));
+    p.text(Pos2::new(rect.left() + 16.0, rect.top() + 15.0), Align2::LEFT_CENTER, "Click a drum to hear it · drag any mic to move it · click a mic to choose which it is · hold Alt on a changed mic to hear the kit's own", fonts::ui(12.0), stage::rgb(0xcfc8b4));
 
-    // Drums, then the cymbals over them.
+    // The drums and cymbals: what just played, what is picked, what the pointer is on.
     let mut lit = [0.0f32; SPOTS.len()];
     let mut key = [None; SPOTS.len()];
     for pad in v.pads {
@@ -664,37 +741,39 @@ fn stage(ui: &mut Ui, st: &mut State, v: &View, mix: &KitMix, out: &mut Vec<Acti
             key[i].get_or_insert(pad.key);
         }
     }
-    let mut order: Vec<usize> = (0..SPOTS.len()).filter(|i| key[*i].is_some()).collect();
-    order.sort_by_key(|i| SPOTS[*i].cymbal);
-    for i in order {
-        let sp = &SPOTS[i];
-        let Some(k) = key[i] else { continue };
-        let c = at(sp.x, sp.y);
-        let r = sp.r * s;
-        let col = part_color(t, sp.part);
-        let picked = (st.part == sp.part).then_some(col);
-        let hit = Rect::from_center_size(c, Vec2::splat(r * 2.0));
-        let resp = ui.interact(hit, ui.scope_id().with(("kit_spot", i)), Sense::click());
-        let over = resp.hover_pos().is_some_and(|m| m.distance(c) <= r);
-        if v.ready && over && ui.input(|i| i.pointer.primary_pressed()) {
-            // Harder towards the middle.
-            let d = resp.hover_pos().map_or(0.0, |m| m.distance(c) / r);
-            out.push(Action::Hit(k, (127.0 - d * 60.0).round() as u8));
-            st.part = sp.part;
+    let inside = |e: &[f32; 4], q: Pos2| -> f32 {
+        let d = (q - at(e[0], e[1])) / u;
+        ((d.x / e[2]).powi(2) + (d.y / e[3]).powi(2)).sqrt()
+    };
+    let resp = ui.interact(kit_rect, ui.scope_id().with("kit_pieces"), Sense::click());
+    let over = resp.hover_pos().and_then(|q| PIECES.iter().position(|pc| key[pc.spot].is_some() && inside(&pc.hit, q) <= 1.0));
+    if let (true, Some(i), Some(q)) = (v.ready && ui.input(|i| i.pointer.primary_pressed()), over, resp.hover_pos()) {
+        let sp = PIECES[i].spot;
+        // Harder towards the middle.
+        if let Some(k) = key[sp] {
+            out.push(Action::Hit(k, (127.0 - inside(&PIECES[i].hit, q).min(1.0) * 60.0).round() as u8));
         }
-        let ink = stage::rgb(0x3a3326);
-        if i == 0 {
-            stage::kick(&p, c, r, picked, lit[i], over);
-            p.text(c, Align2::CENTER_CENTER, sp.name, fonts::semi(11.0), stage::rgb(0xf0d8c8));
-        } else if sp.cymbal {
-            stage::cymbal(&p, c, r, sp.name.starts_with("China"), picked, lit[i], over);
-            p.text(c + Vec2::new(0.0, r * 0.5), Align2::CENTER_CENTER, sp.name, fonts::semi(10.0), stage::rgb(0x3b2a10));
-        } else {
-            let shell = if sp.part == 1 { stage::rgb(0x5e5f67) } else { stage::rgb(0x7a2f22) };
-            stage::drum(&p, art, c, r, shell, picked, lit[i], over);
-            p.text(c + Vec2::new(0.0, r * 0.45), Align2::CENTER_CENTER, sp.name, fonts::semi(11.0), ink);
+        st.part = SPOTS[sp].part;
+        if sp == 0 {
+            // A clicked bass drum is the one that lights.
+            st.feet.next = Some((PIECES[i].head[0] > stage::KIT_W / 2.0) as usize);
         }
-        resp.on_hover_text(format!("{}: click to play (harder towards the middle); its controls show below", sp.name));
+    }
+    // One kick in the kit, two bass drums in the picture: the feet share the hits.
+    let feet = st.feet.step(lit[0], ui.input(|i| i.time));
+    for (i, pc) in PIECES.iter().enumerate().rev() {
+        let sp = &SPOTS[pc.spot];
+        if key[pc.spot].is_none() {
+            continue;
+        }
+        let (c, r) = (at(pc.head[0], pc.head[1]), Vec2::new(pc.head[2], pc.head[3]) * u);
+        let glow = if pc.spot == 0 { feet[(pc.head[0] > stage::KIT_W / 2.0) as usize] } else { lit[pc.spot] };
+        stage::lit(&p, c, r, sp.cymbal, glow);
+        stage::outline(&p, c, r, (st.part == sp.part).then_some(part_color(t, sp.part)), over == Some(i));
+    }
+    if let Some(i) = over {
+        let name = SPOTS[PIECES[i].spot].name;
+        resp.on_hover_text_at_pointer(format!("{name}: click to play (harder towards the middle); its controls show below"));
     }
     if lit.iter().any(|l| *l > 0.0) {
         ui.ctx().request_repaint();
@@ -708,16 +787,24 @@ fn stage(ui: &mut Ui, st: &mut State, v: &View, mix: &KitMix, out: &mut Vec<Acti
     let overheads: Vec<(usize, &String)> = v.mics.iter().enumerate().take(KIT_MICS).filter(|(_, n)| mic_label(n).1 == 8).collect();
     let mut tags = Vec::new();
     for (i, name) in v.mics.iter().enumerate().take(KIT_MICS) {
+        let part = aquafire_studio_plugins::drummix::mic_part(name);
+        // The piece a channel belongs to: its own drum, or the nearest of its part.
+        let piece_near = |q: Pos2| {
+            let own = spot_of(name);
+            PIECES
+                .iter()
+                .filter(|pc| own.map_or(SPOTS[pc.spot].part == part, |k| pc.spot == k))
+                .min_by(|a, b| at(a.head[0], a.head[1]).distance(q).total_cmp(&at(b.head[0], b.head[1]).distance(q)))
+        };
         // A direct channel is a finished sample, not a mic on a stand: a tag on its drum.
         if name.to_lowercase().contains("direct") {
-            let part = aquafire_studio_plugins::drummix::mic_part(name);
-            if let Some(sp) = spot_of(name).map(|k| &SPOTS[k]).or_else(|| SPOTS.iter().find(|sp| sp.part == part)) {
+            if let Some(pc) = piece_near(kit_rect.center()) {
                 let on = st.mic == Some(i) && st.part == part;
                 let mut text = format!("{} sample", KIT_PARTS[part]);
                 if let Some(x) = mix.mics[i].model {
                     text += &format!(" · {}", x.short());
                 }
-                let r = stage::tag(&p, at(sp.x, sp.y) - Vec2::new(0.0, sp.r * s * 0.55), &text, part_color(t, part), on);
+                let r = stage::tag(&p, at(pc.head[0], pc.head[1]), &text, part_color(t, part), on);
                 let resp = ui.interact(r.expand(4.0), ui.scope_id().with(("kit_direct", i)), Sense::click()).on_hover_text(format!("{name}: a finished sample of the {}, mixed in with its mics. Where a drum has one it is most of what is heard. Click to choose what it sounds like, below.", KIT_PARTS[part].to_lowercase()));
                 if resp.clicked() {
                     st.part = part;
@@ -727,7 +814,6 @@ fn stage(ui: &mut Ui, st: &mut State, v: &View, mix: &KitMix, out: &mut Vec<Acti
             continue;
         }
         let (label, order) = mic_label(name);
-        let part = aquafire_studio_plugins::drummix::mic_part(name);
         let kind = match order {
             8 => MicKind::Overhead,
             9 => MicKind::Room,
@@ -735,39 +821,33 @@ fn stage(ui: &mut Ui, st: &mut State, v: &View, mix: &KitMix, out: &mut Vec<Acti
         };
         let m = mix.mics[i];
         let pan0 = aquafire_studio_plugins::kit::channel_pan(name);
-        // A close mic's drum: its own, or the nearest of its part.
         let own_at = {
             let (x, y) = mic_place(name, order, &KitMix::default(), &MicMix::default());
             at(x, y)
         };
-        let drum = spot_of(name)
-            .map(|k| &SPOTS[k])
-            .or_else(|| SPOTS.iter().filter(|sp| sp.part == part).min_by(|a, b| at(a.x, a.y).distance(own_at).total_cmp(&at(b.x, b.y).distance(own_at))))
-            .map(|sp| (at(sp.x, sp.y), sp.r * s));
-        // Along the boom (towards the drum), across it, and how far across the head it can point.
+        let drum = piece_near(own_at).map(|pc| (at(pc.head[0], pc.head[1]), pc.head[2] * u));
+        // Towards the drum, across it, and how far across the head it can point.
         let aim0 = drum.map(|(dc, _)| dc - own_at).filter(|d| d.length() > 4.0).map_or(Vec2::new(0.0, -1.0), |d| d.normalized());
         let across = Vec2::new(-aim0.y, aim0.x);
         let reach = drum.map_or(24.0, |(dc, r)| (r * 0.8).min((dc - own_at).length() * 0.7 + 6.0));
-        // Where it stands, which way it points, and the spot on the head it points at.
-        let geo = |mix: &KitMix, m: &MicMix| -> (Pos2, Vec2, Option<Pos2>) {
+        // Where its capsule is and the spot on the head it points at.
+        let geo = |mix: &KitMix, m: &MicMix| -> (Pos2, Option<Pos2>) {
             let (x, y) = mic_place(name, order, mix, m);
             let base = at(x, y);
             match kind {
-                MicKind::Overhead => (base - Vec2::new(0.0, m.distance.clamp(-1.0, 1.0) * OH_PX), Vec2::new(0.0, -1.0), None),
-                MicKind::Room => (base, Vec2::new(0.0, 1.0), None),
+                MicKind::Overhead => (base - Vec2::new(0.0, m.distance.clamp(-1.0, 1.0) * OH_PX), None),
+                MicKind::Room => (base, None),
                 MicKind::Close => {
                     let c = base - aim0 * along_px(m.distance);
-                    let Some((dc, _)) = drum else { return (c, aim0, None) };
-                    let target = dc + across * reach * (m.position.clamp(-1.0, 1.0) + 1.0) / 2.0;
-                    (c, Some(target - c).filter(|d| d.length() > 2.0).map_or(aim0, |d| d.normalized()), Some(target))
+                    (c, drum.map(|(dc, _)| dc + across * reach * (m.position.clamp(-1.0, 1.0) + 1.0) / 2.0))
                 }
             }
         };
-        let (c, aim, target) = geo(mix, &m);
-        let (ghost, _, _) = geo(&KitMix::default(), &MicMix::default());
+        let (c, target) = geo(mix, &m);
+        let (ghost, _) = geo(&KitMix::default(), &MicMix::default());
         let col = part_color(t, part);
         let silent = mix.mic_values()[i][1] < 0.5;
-        let hit = Rect::from_center_size(c, Vec2::new(32.0, 32.0));
+        let hit = Rect::from_center_size(c, Vec2::new(34.0, 34.0));
         let resp = ui.interact(hit, ui.scope_id().with(("kit_mic", i)), Sense::click_and_drag());
         if resp.clicked() || resp.secondary_clicked() || resp.drag_started() {
             st.part = part;
@@ -803,18 +883,18 @@ fn stage(ui: &mut Ui, st: &mut State, v: &View, mix: &KitMix, out: &mut Vec<Acti
                             }
                         }
                     }
-                    let w = ((d.b + dv.x * pan0 / (0.30 * s * 1.95)).clamp(0.0, 1.0) * 100.0).round() / 100.0;
+                    let w = ((d.b + dv.x * pan0 / (OH_SPREAD * u)).clamp(0.0, 1.0) * 100.0).round() / 100.0;
                     if pan0 != 0.0 && (dv.x.abs() > 5.0 || d.b != mix.bus.width) && w != mix.bus.width {
                         out.push(bus_cmd(v, None, Some(w), None));
                     }
                 }
                 MicKind::Room => {
-                    // Up the screen is further back: the tape runs to 12 m.
-                    let back = ((d.a - dv.y / (0.20 * s) * 12.0).clamp(0.0, 12.0) * 10.0).round() / 10.0;
+                    // Down the screen is towards the eye: further back from the kit, to 12 m.
+                    let back = ((d.a + dv.y / (ROOM_DEPTH * u) * 12.0).clamp(0.0, 12.0) * 10.0).round() / 10.0;
                     if back != mix.bus.room_m {
                         out.push(bus_cmd(v, Some(back), None, None));
                     }
-                    let pan = ((d.b + dv.x / (0.22 * s * 1.95)).clamp(-1.0, 1.0) * 100.0).round() / 100.0;
+                    let pan = ((d.b + dv.x / (ROOM_SPREAD * u)).clamp(-1.0, 1.0) * 100.0).round() / 100.0;
                     if (dv.x.abs() > 8.0 || m.pan.is_some()) && (pan - m.pan.unwrap_or(pan0)).abs() > 0.004 {
                         out.push(place_cmd(v, name, None, None, Some(pan)));
                     }
@@ -843,15 +923,10 @@ fn stage(ui: &mut Ui, st: &mut State, v: &View, mix: &KitMix, out: &mut Vec<Acti
         if hot && alt && changed {
             *want = Some(format!("mic:{name}"));
         }
-        let mount = match kind {
-            MicKind::Overhead => stage::Mount::Overhead,
-            MicKind::Room => stage::Mount::Stand,
-            MicKind::Close => stage::Mount::Boom,
-        };
         // A moved mic leaves a ghost where the kit has it.
         if ghost.distance(c) > 3.0 {
-            let faint = Color32::from_white_alpha(70);
-            p.line_segment([ghost, c], Stroke::new(1.0, Color32::from_white_alpha(40)));
+            let faint = Color32::from_white_alpha(90);
+            p.line_segment([ghost, c], Stroke::new(1.0, Color32::from_white_alpha(60)));
             p.circle_stroke(ghost, 8.0, Stroke::new(1.5, faint));
         }
         // Where on the head it points, once that is not the kit's own (or while it is held).
@@ -860,14 +935,53 @@ fn stage(ui: &mut Ui, st: &mut State, v: &View, mix: &KitMix, out: &mut Vec<Acti
             p.circle_filled(q, 3.5, col);
             p.circle_stroke(q, 3.5, Stroke::new(1.0, Color32::from_black_alpha(160)));
         }
-        let body = m.model.map_or(own_body(order), |x| x.body());
         // A mic that carries next to nothing of its drum is drawn faint.
         let faint = !silent && v.cmp.faint(i).is_some();
-        let mut pm = p.clone();
-        if faint {
-            pm.set_opacity(0.4);
+        let sprite = match kind {
+            MicKind::Overhead => stage::Sprite::Overhead,
+            MicKind::Room => stage::Sprite::Condenser,
+            MicKind::Close => stage::Sprite::of(m.model.map_or(own_body(order), |x| x.body())),
+        };
+        let placed = stage::Placed {
+            sprite,
+            head: c,
+            scale: u * match kind {
+                MicKind::Overhead => 0.9,
+                // Nearer the eye is larger.
+                MicKind::Room => 0.9 + mix.bus.room_m.clamp(0.0, 12.0) / 12.0 * 0.3,
+                MicKind::Close => match sprite {
+                    stage::Sprite::Clip => 0.75,
+                    stage::Sprite::Kick => 0.8,
+                    _ => 0.9,
+                },
+            },
+            flip: match kind {
+                MicKind::Overhead => pan0 > 0.0,
+                MicKind::Room => m.pan.unwrap_or(pan0) < 0.0,
+                MicKind::Close => aim0.x < -0.2,
+            },
+            floor: sprite.stands().then(|| at(0.0, if kind == MicKind::Overhead { 772.0 } else { 748.0 }).y),
+            tint: if silent {
+                Color32::from_gray(96)
+            } else if faint {
+                Color32::from_white_alpha(110)
+            } else {
+                Color32::WHITE
+            },
+        };
+        if sprite.stands() {
+            // The stand is behind the drums; the mic itself shows over them.
+            if let Some(f) = placed.foot() {
+                back.push(stage::foot_shadow(f, 26.0 * placed.scale));
+            }
+            back.push(placed.whole(art));
+            p.add(placed.top(art));
+        } else {
+            p.add(placed.whole(art));
         }
-        stage::mic(&pm, c, aim, body, mount, silent, (hot || picked).then_some(if hot { Color32::WHITE } else { col }));
+        if hot || picked {
+            p.circle_stroke(c, 17.0, Stroke::new(2.0, if hot { Color32::WHITE } else { col }));
+        }
         if silent {
             stage::muted(&p, c, t.rec);
         }
@@ -900,18 +1014,18 @@ fn stage(ui: &mut Ui, st: &mut State, v: &View, mix: &KitMix, out: &mut Vec<Acti
         if want.as_deref() == Some(&format!("mic:{name}")) {
             text = format!("{label} · the kit's own, while Alt is held");
         }
-        // Under the stands and overheads; behind a close mic, along its boom, off the drum.
-        let tag_at = match mount {
-            stage::Mount::Stand => c + Vec2::new(0.0, 52.0),
-            stage::Mount::Overhead => c + Vec2::new(0.0, 24.0),
-            stage::Mount::Boom => c - aim0 * 40.0,
+        // Over the overheads and rooms; behind a close mic, away from its drum.
+        let tag_at = match kind {
+            MicKind::Overhead => c - Vec2::new(0.0, 30.0),
+            MicKind::Room => c - Vec2::new(0.0, 62.0 * placed.scale),
+            MicKind::Close => c - aim0 * 30.0,
         };
         tags.push((tag_at, text, col, picked || hot));
         let sounds = m.model.map_or("the kit's own mic".to_string(), |x| format!("a {}", x.name()));
         let tip = match kind {
-            MicKind::Room => format!("{label} room mic, {:.1} m back, sounds like {sounds}. Drag up the tape: further back is later, darker and softer. Drag sideways for its place left to right.", mix.bus.room_m),
+            MicKind::Room => format!("{label} room mic, {:.1} m back, sounds like {sounds}. Drag down, towards you: further back from the kit is later, darker and softer. Drag sideways for its place left to right.", mix.bus.room_m),
             MicKind::Overhead => format!("{label}, sounds like {sounds}. Drag up or down for the height: low is bright, dry cymbals; high is the whole kit, softer. Drag sideways for the width ({:.0}%).", mix.bus.width * 100.0),
-            MicKind::Close => format!("{name}, sounds like {sounds}. Drag along its boom: nearer is fatter with more hit, further is thinner. Drag across the drum: the middle is thud and stick, the edge rings."),
+            MicKind::Close => format!("{name}, sounds like {sounds}. Drag away from its drum: nearer is fatter with more hit, further is thinner. Drag across the drum: the middle is thud and stick, the edge rings."),
         } + " Click to choose the mic · double-click for the kit's own place · hold Alt to hear the kit's own here.";
         let cursor = if resp.dragged() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab };
         let resp = resp.on_hover_cursor(cursor);
@@ -928,11 +1042,11 @@ fn stage(ui: &mut Ui, st: &mut State, v: &View, mix: &KitMix, out: &mut Vec<Acti
             out.push(Action::Run(mic_model_cmd(v, name, model)));
         }
     }
+    p.set(behind, egui::Shape::Vec(back));
     for (at, text, col, bright) in tags {
         stage::tag(&p, at, &text, col, bright);
     }
 }
-
 /// The picked mic: which it sounds like, where it stands, and the curve that makes.
 fn mic_panel(ui: &mut Ui, st: &mut State, v: &View, mix: &KitMix, out: &mut Vec<Action>) {
     let t = v.t;
@@ -1451,5 +1565,42 @@ mod tests {
         assert_eq!(mic_label("FTom2"), ("Floor 2".to_string(), 5));
         assert_eq!(mic_label("OHCenter"), ("OH C".to_string(), 8));
         assert_eq!(mic_label("AmbLeft"), ("Room L".to_string(), 9));
+    }
+}
+
+#[cfg(test)]
+mod feet_tests {
+    use super::Feet;
+
+    /// Plays kicks at the given times and returns the foot each landed on.
+    fn feet(times: &[f64]) -> Vec<usize> {
+        let mut f = Feet::default();
+        let mut out = Vec::new();
+        let (mut now, mut next) = (0.0f64, 0);
+        let mut last: Option<f64> = None;
+        while next < times.len() || now < times[times.len() - 1] + 0.1 {
+            if next < times.len() && times[next] <= now {
+                last = Some(times[next]);
+                next += 1;
+                let lit = (1.0 - (now - last.unwrap()) / 0.25).max(0.0) as f32;
+                f.step(lit, now);
+                out.push(f.last);
+            } else {
+                let lit = last.map_or(0.0, |t| (1.0 - (now - t) / 0.25).max(0.0) as f32);
+                f.step(lit, now);
+            }
+            now += 1.0 / 60.0;
+        }
+        out
+    }
+
+    #[test]
+    fn slow_kicks_stay_on_the_main_foot() {
+        assert_eq!(feet(&[0.0, 0.5, 1.0, 1.5]), [1, 1, 1, 1]);
+    }
+
+    #[test]
+    fn a_fast_run_alternates_from_the_main_foot() {
+        assert_eq!(feet(&[0.0, 0.1, 0.2, 0.3, 0.4, 1.0, 1.1]), [1, 0, 1, 0, 1, 1, 0]);
     }
 }

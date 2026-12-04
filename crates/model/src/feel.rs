@@ -276,6 +276,45 @@ pub fn straighten(notes: &mut [Note], grid: Grid, bar1_s: f64, beat_s: f64, from
     moved
 }
 
+/// A grid step by name, in beats: 1/4, 1/8, 1/16, 1/32, and 1/8T, 1/16T for triplets.
+pub fn step_beats(name: &str) -> Option<f64> {
+    Some(match name.trim().to_lowercase().as_str() {
+        "1/4" => 1.0,
+        "1/8" => 0.5,
+        "1/16" => 0.25,
+        "1/32" => 0.125,
+        "1/8t" => 1.0 / 3.0,
+        "1/16t" => 1.0 / 6.0,
+        _ => return None,
+    })
+}
+
+/// Quantize: moves the notes sounding in `from_s..to_s` to the nearest step of `step` beats
+/// (`strength` 1 all the way, 0.5 half way) and drops their nudges, so they sound where they
+/// are written. `lengths`: a held note's length becomes a whole number of steps too (at least
+/// one). Returns how many notes changed.
+#[allow(clippy::too_many_arguments)]
+pub fn quantize(notes: &mut Vec<Note>, step: f64, strength: f64, lengths: bool, bar1_s: f64, beat_s: f64, from_s: f64, to_s: f64) -> usize {
+    let mut changed = 0;
+    for n in notes.iter_mut() {
+        let sounds = n.t_s + n.nudge_ms as f64 / 1000.0;
+        if sounds < from_s || sounds >= to_s {
+            continue;
+        }
+        let pos = (sounds - bar1_s) / beat_s;
+        let at = bar1_s + (pos + ((pos / step).round() * step - pos) * strength.clamp(0.0, 1.0)) * beat_s;
+        let len = if lengths && n.len_s > 0.0 { ((n.len_s / beat_s / step).round().max(1.0)) * step * beat_s } else { n.len_s };
+        if (at - n.t_s).abs() > 1e-7 || n.nudge_ms != 0.0 || (len - n.len_s).abs() > 1e-7 {
+            changed += 1;
+        }
+        n.t_s = at.max(0.0);
+        n.nudge_ms = 0.0;
+        n.len_s = len;
+    }
+    tidy(notes);
+    changed
+}
+
 /// Removes every nudge in `from_s..to_s`; of two hits then on the same drum at the same time,
 /// the louder stays. Returns how many nudges were cleared.
 pub fn clear_nudges(notes: &mut Vec<Note>, from_s: f64, to_s: f64) -> usize {
@@ -303,6 +342,22 @@ mod tests {
 
     const BEAT: f64 = 0.5;
     const BAR1: f64 = 0.1;
+
+    #[test]
+    fn quantize_moves_notes_onto_the_grid_and_rounds_their_lengths() {
+        let n = |t_s: f64, len_s: f64, nudge_ms: f32| Note { t_s, key: 60, vel: 100, len_s, nudge_ms };
+        // A sixteenth is 0.125 s here. One late note, one nudged, one outside the range.
+        let mut notes = vec![n(BAR1 + 0.14, 0.2, 0.0), n(BAR1 + 0.5, 0.01, 20.0), n(BAR1 + 4.03, 0.3, 0.0)];
+        assert_eq!(quantize(&mut notes, 0.25, 1.0, true, BAR1, BEAT, 0.0, BAR1 + 2.0), 2);
+        assert!((notes[0].t_s - (BAR1 + 0.125)).abs() < 1e-9 && (notes[0].len_s - 0.25).abs() < 1e-9);
+        assert!((notes[1].t_s - (BAR1 + 0.5)).abs() < 1e-9 && notes[1].nudge_ms == 0.0 && (notes[1].len_s - 0.125).abs() < 1e-9);
+        assert!((notes[2].t_s - (BAR1 + 4.03)).abs() < 1e-9);
+        // Half strength goes half way.
+        let mut notes = vec![n(BAR1 + 0.165, 0.0, 0.0)];
+        quantize(&mut notes, 0.25, 0.5, false, BAR1, BEAT, 0.0, 10.0);
+        assert!((notes[0].t_s - (BAR1 + 0.145)).abs() < 1e-9 && notes[0].len_s == 0.0);
+        assert_eq!(step_beats("1/16T"), Some(1.0 / 6.0));
+    }
 
     #[test]
     fn a_note_with_a_length_is_stopped_that_long_after_its_hit() {

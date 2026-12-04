@@ -340,6 +340,12 @@ pub fn readout(ui: &mut Ui, t: &Theme, label: &str, value: &str, value_color: Co
     readout_with(ui, t, label, value, value_color, None, false, tip)
 }
 
+/// A readout as wide as `widest` whatever its value is, so a changing number never moves or
+/// resizes what is next to it.
+pub fn readout_fixed(ui: &mut Ui, t: &Theme, label: &str, value: &str, value_color: Color32, widest: &str, tip: &str) -> Response {
+    readout_impl(ui, t, label, value, value_color, None, false, Some(widest), tip)
+}
+
 /// A readout with a second number after its value (" · 3"). `crt` gives it the CRT background.
 #[allow(clippy::too_many_arguments)]
 pub fn readout_with(
@@ -352,6 +358,11 @@ pub fn readout_with(
     crt: bool,
     tip: &str,
 ) -> Response {
+    readout_impl(ui, t, label, value, value_color, extra, crt, None, tip)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn readout_impl(ui: &mut Ui, t: &Theme, label: &str, value: &str, value_color: Color32, extra: Option<(&str, Color32)>, crt: bool, widest: Option<&str>, tip: &str) -> Response {
     let p = ui.painter();
     let font = fonts::mono(13.0);
     let lg = fl::caps(p, label, 10.0, t.dim);
@@ -359,7 +370,9 @@ pub fn readout_with(
     let sep = extra.map(|_| p.layout_no_wrap(" · ".into(), font.clone(), t.lt));
     let xg = extra.map(|(s, c)| p.layout_no_wrap(s.to_string(), font.clone(), c));
     // Room for the widest value, so changing numbers don't move what follows.
-    let reserve = if value.ends_with("ms") { p.layout_no_wrap("≈00.0 ms".into(), font.clone(), value_color).size().x } else { 0.0 };
+    let reserve = if let Some(w) = widest {
+        p.layout_no_wrap(w.to_string(), font.clone(), value_color).size().x
+    } else if value.ends_with("ms") { p.layout_no_wrap("≈00.0 ms".into(), font.clone(), value_color).size().x } else { 0.0 };
     let vw = vg.size().x.max(reserve) + sep.as_ref().map_or(0.0, |g| g.size().x) + xg.as_ref().map_or(0.0, |g| g.size().x.max(p.layout_no_wrap("000".into(), font, t.lt).size().x));
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(lg.size().x.max(vw) + 20.0, 42.0), Sense::click());
     if ui.is_rect_visible(rect) {

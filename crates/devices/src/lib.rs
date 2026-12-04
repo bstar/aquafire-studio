@@ -1,7 +1,7 @@
 //! Built-in devices: the guitar tone chain.
 //!
 //! ```text
-//! guitar ─ input ─ comp ─ boost ─ phaser ─ pedal capture ─ amp capture ─ gate ─ EQ ─ tube ─ cab A/B ─ output ─┬─ dry
+//! guitar ─ input ─ comp ─ boost ─ phaser ─ pedal capture ─ amp capture ─ gate ─ EQ ─ cab A/B ─ output ─┬─ dry
 //!            └──── gate detector (high-passed, so hum cannot hold it open) ┘          ├─ echo
 //!                                                                                   └─ room
 //! ```
@@ -22,7 +22,6 @@ pub mod conv;
 pub mod dsp;
 pub mod fx;
 pub mod pedals;
-pub mod tube;
 pub mod tuner;
 
 use arc_swap::ArcSwap;
@@ -178,7 +177,6 @@ pub struct ToneParams {
     pub dc: f32,
     pub eq_on: bool,
     pub eq: [Coefs; 5],
-    pub tube: tube::TubeParams,
     pub cab_on: bool,
     pub cab_a: f32,
     pub cab_b: f32,
@@ -268,7 +266,6 @@ impl ToneParams {
                 Coefs::high_shelf(sr, 3200.0, e.treble_db),
                 Coefs::lowpass(sr, e.high_cut_hz.clamp(2000.0, 20_000.0).min(sr * 0.45), 0.707),
             ],
-            tube: tube::TubeParams::from(&tone.tube, sr),
             cab_on: tone.cab.on,
             cab_a,
             cab_b,
@@ -387,7 +384,6 @@ pub struct ToneProcessor {
     phaser: Phaser,
     boost: [Biquad; 2],
     eq: [Biquad; 5],
-    tube: tube::Tube,
     dc: [DcBlock; 2],
     spread: Spreader,
     delay: Delay,
@@ -440,7 +436,6 @@ pub fn tone_chain(sr: f32) -> (ToneHost, ToneProcessor) {
         phaser: Phaser::default(),
         boost: Default::default(),
         eq: Default::default(),
-        tube: tube::Tube::default(),
         dc: Default::default(),
         spread: Spreader::new(sr),
         delay: Delay::new(sr),
@@ -594,7 +589,6 @@ impl ToneProcessor {
                 f.process(c, mono);
             }
         }
-        self.tube.process(&p.tube, mono);
         if p.cab_on && (self.cab_a.is_some() || self.cab_b.is_some()) {
             let side = &mut self.side[..n];
             side.copy_from_slice(mono);

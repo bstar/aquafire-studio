@@ -133,6 +133,12 @@ pub struct Track {
     /// The track's parametric EQ, after everything else it does and before its fader.
     #[serde(default, skip_serializing_if = "Eq::is_unset")]
     pub eq: Eq,
+    /// The track's tape machine, before its EQ.
+    #[serde(default, skip_serializing_if = "Tape::is_unset")]
+    pub tape: Tape,
+    /// Volume rides, the compressor and the reverb send.
+    #[serde(default, skip_serializing_if = "Strip::is_unset")]
+    pub strip: Strip,
 }
 
 /// The notes of a MIDI track and what plays them.
@@ -145,7 +151,8 @@ pub struct Midi {
     /// The musician's level and EQ per drum, on top of the kit's built-in mix.
     #[serde(default, skip_serializing_if = "KitMix::is_flat")]
     pub mix: KitMix,
-    /// The kit profile last opened or saved here ([`KitProfile`]), by name.
+    /// The kit profile ([`KitProfile`]) or, on a keyboard track, the keyboard preset
+    /// ([`KeysPreset`]) last opened or saved here, by name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
     /// How the written notes are played ([`Feel`]): never written into them.
@@ -568,14 +575,95 @@ pub enum Instrument {
     /// A DrumGizmo kit: its drumkit XML file (the MIDI map next to it is used).
     #[serde(rename = "drumgizmo")]
     DrumGizmo { kit: PathBuf },
+    /// A keyboard: which one, which of its sounds, and the controls moved away from that sound.
+    Keys {
+        synth: KeysSynth,
+        /// The sound as the keyboard lists it (an organ registration's name, a patch's
+        /// "Group/Name"); empty is the keyboard as it comes.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        sound: String,
+        /// Controls by id, in the control's own units (a drawbar 0–8, a knob 0–1).
+        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        set: std::collections::BTreeMap<String, f32>,
+    },
+}
+
+/// The keyboards a keys track can play.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KeysSynth {
+    /// A tonewheel organ through a rotary speaker (setBfree).
+    Organ,
+    /// An analogue polysynth in the OB-X family (OB-Xf).
+    Obxf,
+    /// A hybrid synth with a very large sound library (Surge XT).
+    Surge,
+    /// A 24-voice synth with ladder filters (Odin 2).
+    Odin,
+    /// Singing glass: stacked, beating odd-harmonic voices (the app's own).
+    Vitrum,
+}
+
+impl KeysSynth {
+    pub const ALL: [KeysSynth; 5] = [KeysSynth::Organ, KeysSynth::Obxf, KeysSynth::Surge, KeysSynth::Odin, KeysSynth::Vitrum];
+
+    /// The name on screen.
+    pub fn label(self) -> &'static str {
+        match self {
+            KeysSynth::Organ => "Organ",
+            KeysSynth::Obxf => "OB-Xf",
+            KeysSynth::Surge => "Surge XT",
+            KeysSynth::Odin => "Odin 2",
+            KeysSynth::Vitrum => "Vitrum",
+        }
+    }
+
+    /// The name in commands and song files.
+    pub fn id(self) -> &'static str {
+        match self {
+            KeysSynth::Organ => "organ",
+            KeysSynth::Obxf => "obxf",
+            KeysSynth::Surge => "surge",
+            KeysSynth::Odin => "odin",
+            KeysSynth::Vitrum => "vitrum",
+        }
+    }
+
+    /// From a name as someone types it ("organ", "OB-Xf", "surge xt", "synth").
+    pub fn find(name: &str) -> Option<KeysSynth> {
+        let n: String = name.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect();
+        match n.as_str() {
+            "organ" | "b3" | "hammond" | "setbfree" | "tonewheel" => Some(KeysSynth::Organ),
+            "obxf" | "obx" | "ob" | "oberheim" | "synth" | "analog" | "analogue" => Some(KeysSynth::Obxf),
+            "surge" | "surgext" => Some(KeysSynth::Surge),
+            "odin" | "odin2" => Some(KeysSynth::Odin),
+            "vitrum" | "glass" => Some(KeysSynth::Vitrum),
+            _ => None,
+        }
+    }
 }
 
 impl Instrument {
-    /// The kit's folder name, for display ("CrocellKit").
+    /// What it plays, for display: the kit's folder name ("CrocellKit"), or the keyboard and
+    /// its sound ("Organ · Jazz 1 all").
     pub fn label(&self) -> String {
         match self {
             Instrument::DrumGizmo { kit } => kit.parent().and_then(|p| p.file_name()).or(kit.file_stem()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "no kit".into()),
+            Instrument::Keys { synth, sound, .. } if sound.is_empty() => synth.label().to_string(),
+            Instrument::Keys { synth, sound, .. } => format!("{} · {}", synth.label(), sound.rsplit('/').next().unwrap_or(sound)),
         }
+    }
+
+    /// The drum kit's file, when this is a drum kit.
+    pub fn kit(&self) -> Option<&PathBuf> {
+        match self {
+            Instrument::DrumGizmo { kit } => Some(kit),
+            Instrument::Keys { .. } => None,
+        }
+    }
+
+    pub fn is_keys(&self) -> bool {
+        matches!(self, Instrument::Keys { .. })
     }
 }
 
@@ -646,6 +734,14 @@ pub struct Group {
 impl Track {
     pub fn is_midi(&self) -> bool {
         self.midi.is_some()
+    }
+    /// A MIDI track that plays a drum kit.
+    pub fn is_drums(&self) -> bool {
+        self.midi.as_ref().is_some_and(|m| !m.instrument.is_keys())
+    }
+    /// A MIDI track that plays a keyboard.
+    pub fn is_keys(&self) -> bool {
+        self.midi.as_ref().is_some_and(|m| m.instrument.is_keys())
     }
     pub fn notes(&self) -> &[Note] {
         self.midi.as_ref().map_or(&[], |m| &m.notes)
@@ -759,10 +855,16 @@ pub mod kit_changes;
 pub use kit_changes::{KitChange, KitSetup, mic_title};
 pub mod kit_profile;
 pub use kit_profile::KitProfile;
+pub mod keys_preset;
+pub use keys_preset::KeysPreset;
 pub mod feel;
 pub mod eq;
+pub mod tape;
+pub mod strip;
+pub use strip::{RIDE_MAX_DB, RIDE_OFF_DB, Reverb, Ride, Strip};
 pub mod folders;
-pub use eq::{BandKind, Eq, EqBand};
+pub use eq::{BandKind, Compressor, Eq, EqBand, Limiter, Master};
+pub use tape::{TAPE_SPEEDS, Tape};
 pub use feel::{FEEL_DRUMS, FEEL_PRESETS, Feel, Grid, SwingOn};
 pub mod pattern;
 pub use pattern::{Pattern, PatternNote};
@@ -1114,6 +1216,9 @@ pub struct Song {
     /// (one song measured +2.7 dB), so the master starts with 6 dB of headroom.
     #[serde(default = "default_master_db")]
     pub master_db: f32,
+    /// The master section: the mix's own EQ and limiter.
+    #[serde(default, skip_serializing_if = "eq::Master::is_unset")]
+    pub master: eq::Master,
     /// Practice settings (they apply only in Practice mode).
     #[serde(default)]
     pub practice: Practice,
@@ -1123,6 +1228,9 @@ pub struct Song {
     /// Stretches played at another tempo than the song's, in time order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tempo_sections: Vec<TempoSection>,
+    /// The reverb every track can send to.
+    #[serde(default, skip_serializing_if = "Reverb::is_unset")]
+    pub reverb: Reverb,
 }
 
 /// A stretch of the song played at its own tempo (a free intro, a slower bridge). The click and
@@ -1306,6 +1414,7 @@ impl Song {
             for k in &mut t.takes {
                 k.start_s = later(k.start_s);
             }
+            t.strip.insert_time(at_s, len_s);
             if let Some(m) = &mut t.midi {
                 let copies: Vec<Note> = copy_from_s.map_or(vec![], |from| m.notes.iter().filter(|n| n.t_s >= from - EPS && n.t_s < from + len_s - EPS).map(|n| Note { t_s: at_s + (n.t_s - from), ..n.clone() }).collect());
                 for n in &mut m.notes {
@@ -1387,6 +1496,11 @@ impl Song {
                 }
                 m.notes.iter_mut().filter(|n| n.t_s >= at_s - EPS).for_each(|n| n.t_s += d);
             }
+            if d < 0.0 {
+                t.strip.remove_time(at_s, at_s - d);
+            } else {
+                t.strip.insert_time(at_s, d);
+            }
         }
         self.move_tempo(|t| if t >= at_s - EPS { (t + d).max(at_s) } else { t });
         self.length_s += d;
@@ -1429,6 +1543,7 @@ impl Song {
             for k in &mut t.takes {
                 k.start_s = up(k.start_s);
             }
+            t.strip.remove_time(a, b);
             if let Some(m) = &mut t.midi {
                 m.notes.retain(|n| !(n.t_s >= a - EPS && n.t_s < b - EPS));
                 m.notes.iter_mut().for_each(|n| n.t_s = up(n.t_s));
@@ -1629,9 +1744,11 @@ mod tests {
             click: Click::default(),
             notes: vec![],
             master_db: -6.0,
+            master: Default::default(),
             practice: Default::default(),
             groups: Vec::new(),
             tempo_sections: Vec::new(),
+            reverb: Default::default(),
         }
     }
 

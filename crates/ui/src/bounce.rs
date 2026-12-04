@@ -91,15 +91,15 @@ pub fn card_ui(ui: &mut Ui, v: &View) -> Vec<Action> {
         // What.
         caps(ui, "WHAT", t.dim);
         let loop_name = match v.loop_bars {
-            Some((a, b)) => format!("Loop · bars {}–{}", aquafire_studio_engine::fmt_bar((a * 100.0).round() / 100.0), aquafire_studio_engine::fmt_bar((b * 100.0).round() / 100.0)),
-            None => "Loop".to_string(),
+            Some((a, b)) => format!("Range · bars {}–{}", aquafire_studio_engine::fmt_bar((a * 100.0).round() / 100.0), aquafire_studio_engine::fmt_bar((b * 100.0).round() / 100.0)),
+            None => "Range".to_string(),
         };
         let sel = usize::from(o.range == Range::Loop);
         if let Some(i) = widgets::segmented(ui, t, &["Whole song", &loop_name], sel, 30.0, true) {
             o.range = if i == 1 { Range::Loop } else { Range::Song };
         }
         if o.range == Range::Loop && v.loop_bars.is_none() {
-            dim(ui, t, "No loop is set: drag across the ruler to make one, or bounce the whole song.");
+            dim(ui, t, "No range is set: drag in the strip left of the sections to make one, or bounce the whole song.");
         }
         ui.add_space(2.0);
         if toggle_chip(ui, t, if o.stems { "✓ Each track as its own file" } else { "Each track as its own file" }, o.stems) {
@@ -153,7 +153,7 @@ pub fn card_ui(ui: &mut Ui, v: &View) -> Vec<Action> {
         // Go.
         ui.horizontal(|ui| {
             let busy = v.running.is_some();
-            let go = if busy { widgets::pill_later(ui, t, "Bouncing…") } else { widgets::pill_accent(ui, t, if o.stems { "Bounce every track" } else { "Bounce the whole mix" }).on_hover_text("Every track that is not muted (only the soloed ones, if any are)") };
+            let go = if busy { widgets::pill_later(ui, t, "Bouncing…") } else { widgets::pill_accent(ui, t, match (o.range == Range::Loop, o.stems) { (true, true) => "Bounce every track, range only", (true, false) => "Bounce the range", (false, true) => "Bounce every track", (false, false) => "Bounce the whole song" }).on_hover_text("Every track that is not muted (only the soloed ones, if any are)") };
             if go.clicked() && !busy {
                 out.push(if o.folder.is_none() { Action::Choose { then_bounce: true } } else { Action::Bounce });
             }

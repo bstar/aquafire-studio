@@ -190,7 +190,7 @@ pub fn card_ui(ui: &mut Ui, v: &View, st: &mut State) -> Vec<Action> {
         }
         if tr.is_midi() {
             let n = tr.notes().len();
-            bits.push(format!("{n} hit{}", if n == 1 { "" } else { "s" }));
+            bits.push(format!("{n} {}{}", if tr.is_keys() { "note" } else { "hit" }, if n == 1 { "" } else { "s" }));
         } else {
             let clips = tr.clips();
             let muted = clips.iter().filter(|c| c.mute).count();

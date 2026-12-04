@@ -11,7 +11,7 @@ fn main() {
     let song = aquafire_studio_model::Song::load(std::path::Path::new(&a[1])).expect("song");
     let t = song.tracks.iter().find(|t| t.is_midi()).expect("a drum track");
     let midi = t.midi.as_ref().unwrap();
-    let aquafire_studio_model::Instrument::DrumGizmo { kit: file } = &midi.instrument;
+    let file = midi.instrument.kit().expect("a drum track");
     let kit = aquafire_studio_plugins::kit::kits_in(file.parent().unwrap()).into_iter().find(|k| k.file == *file).expect("kit");
     let sr = song.sample_rate;
     let ph = focus::phrases(&kit, &|n| midi.notes.iter().filter(|x| x.key == n).count(), sr);

@@ -187,9 +187,10 @@ fn clip_gain(c: &RenderClip, k: u64) -> f32 {
 fn add(state: &RenderState, owner: usize, gain: f32, pan: [f32; 2], covers: u64, w: &mut f32, p: u64, l: &[f32], r: &[f32], out_l: &mut [f32], out_r: &mut [f32], part: Option<PartGain>) {
     let n = l.len();
     let pg = part.filter(|x| x.idx == owner);
+    let (r0, rstep) = state.ride(owner, p, n).unwrap_or((1.0, 0.0));
     if *w >= 1.0 {
         for k in 0..n {
-            let mut g = gain;
+            let mut g = gain * (r0 + rstep * k as f32);
             if let Some(x) = pg {
                 g *= (x.g0 + x.step * k as f32).max(0.0);
             }
@@ -201,7 +202,7 @@ fn add(state: &RenderState, owner: usize, gain: f32, pan: [f32; 2], covers: u64,
     let (mut kept_l, mut kept_r) = ([0f32; CHUNK], [0f32; CHUNK]);
     mix_tracks(state, p, &mut kept_l[..n], &mut kept_r[..n], part, Pick::Only(covers));
     for k in 0..n {
-        let mut g = gain;
+        let mut g = gain * (r0 + rstep * k as f32);
         if let Some(x) = pg {
             g *= (x.g0 + x.step * k as f32).max(0.0);
         }

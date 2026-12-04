@@ -12,6 +12,13 @@
       # The open-source plugins Aquafire Studio is developed and tested against.
       # They come from Nixpkgs, not the host distro, so they link against the same
       # glibc and libraries as the binary that loads them.
+      # Odin 2's factory sounds: the package builds them into the plugin for its own
+      # browser only, so take the patch files from its source (GPL-3, same version).
+      odinSounds = pkgs.runCommand "odin2-factory-presets" { } ''
+        mkdir -p $out/share/odin2/Soundbanks
+        cp -r "${pkgs.odin2.src}/assets/Soundbanks/Factory Presets" $out/share/odin2/Soundbanks/
+      '';
+
       plugins = pkgs.symlinkJoin {
         name = "aquafire-studio-plugins";
         paths = with pkgs; [
@@ -21,10 +28,15 @@
           x42-avldrums           # multi-out drum kits (LV2), DrumGizmo fallback
           drumgizmo              # sampled rock kits (LV2 only)
           surge-xt               # synth (CLAP/VST3)
-          setbfree               # organ (LV2)
+          setbfree               # tonewheel organ with rotary speaker (LV2)
+          ob-xf                  # analogue polysynth in the OB-X family (CLAP/LV2/VST3)
+          sfizz-ui               # SFZ sample player, for sampled pianos (LV2/VST3)
           zam-plugins            # extra dynamics / delay (CLAP/LV2/VST3)
           ratatouille-lv2        # reference NAM + IR host to compare our built-in NAM against
           neural-amp-modeler-lv2 # reference NAM loader
+          odin2                  # 24-voice synth with ladder filters (LV2/VST3/CLAP, GPL-3)
+          odinSounds
+          chow-tape-model        # analogue tape machine, the Tape stage on every track (LV2, GPL-3)
         ];
       };
 

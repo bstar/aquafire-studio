@@ -2,6 +2,8 @@
 //! area. Time runs top to bottom like the lanes; each drum of the kit is a column and each row
 //! a step of the grid. Click to write a hit, right-click to remove one, drag to move. The
 //! track's feel is not shown here: this is the part as written (with each hit's own nudge).
+//! A keyboard track opens in the same editor: its keys are the columns, low to high, and a
+//! note is as long as the key is held (drag its lower edge).
 
 use crate::fonts;
 use crate::lanes;
@@ -103,8 +105,27 @@ pub fn columns(kit: Option<&Kit>, notes: &[Note], only_used: bool) -> Vec<Col> {
     cols
 }
 
+/// A keyboard's columns: one per key, low to high, from C3 to C6 or as far as the notes go.
+pub fn pitch_columns(notes: &[Note]) -> Vec<Col> {
+    let lo = notes.iter().map(|n| n.key).min().map_or(48, |k| k.saturating_sub(5).min(48)) / 12 * 12;
+    let hi = notes.iter().map(|n| n.key).max().map_or(84, |k| k.saturating_add(5).max(84)) as u32;
+    let hi = (hi.div_ceil(12) * 12).min(127) as u8;
+    (lo..=hi).map(|k| Col { name: aquafire_studio_model::tab::pitch_name(k), key: k, keys: vec![k] }).collect()
+}
+
+/// The editor's columns for `track`: its kit's drums, or a keyboard's keys.
+pub fn cols_of(track: &Track, kit: Option<&Kit>, only_used: bool) -> Vec<Col> {
+    if track.is_keys() { pitch_columns(track.notes()) } else { columns(kit, track.notes(), only_used) }
+}
+
+fn black_key(key: u8) -> bool {
+    matches!(key % 12, 1 | 3 | 6 | 8 | 10)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Drag {
+    /// A keyboard note's lower edge: the note, and how long it is now held (beats).
+    Len { t_s: f64, key: u8, beats: f64 },
     None,
     /// Moving the selection: where the pointer went down, and how far it has gone.
     Move { from: Pos2, beats: f64, cols: i32, free: bool },
@@ -129,6 +150,8 @@ pub struct State {
     pub sel: Vec<(f64, u8)>,
     /// The column last touched (its hits show in the strength strip).
     pub column: Option<u8>,
+    /// How long a new keyboard note is held, beats (0: one step).
+    pub len_beats: f64,
     last_vel: HashMap<u8, u8>,
     drag: Drag,
     /// Copied hits: beats from the start of the bar the first was in, note, strength, nudge.
@@ -153,6 +176,7 @@ impl Default for State {
             only_used: false,
             sel: Vec::new(),
             column: None,
+            len_beats: 0.0,
             last_vel: HashMap::new(),
             drag: Drag::None,
             clip: Vec::new(),
@@ -269,7 +293,7 @@ fn moved(v: &View, st: &mut State, cols: &[Col], beats: f64, dcol: i32, free: bo
 /// lanes' own hotkeys don't also fire.
 pub fn keys(ctx: &egui::Context, v: &View, st: &mut State) -> Vec<Action> {
     let mut out = Vec::new();
-    let cols = columns(v.kit, v.track.notes(), st.only_used);
+    let cols = cols_of(v.track, v.kit, st.only_used);
     let none = egui::Modifiers::NONE;
     let cmd = egui::Modifiers::COMMAND;
     let (esc, del, all, dup, paint, up, down) = ctx.input_mut(|i| {
@@ -308,7 +332,7 @@ pub fn keys(ctx: &egui::Context, v: &View, st: &mut State) -> Vec<Action> {
         let base = (first / bpb + 1e-6).floor() * bpb;
         st.clip = sel.iter().map(|n| (v.beat_of(n.t_s) - base, n.key, n.vel, n.nudge_ms, n.len_s)).collect();
         // So the system clipboard has something and Ctrl+V reaches us.
-        ctx.copy_text(format!("{} drum hits", st.clip.len()));
+        ctx.copy_text(format!("{} notes", st.clip.len()));
     }
     if (del || cut) && !sel.is_empty() {
         out.push(v.edit(st, sel.iter().map(|n| v.at(n)).collect(), Vec::new(), false));
@@ -357,7 +381,8 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View, st: &mut State) -> Vec<Action> {
     let song = v.song;
     let notes = v.track.notes();
     let bpb = song.beats_per_bar as f64;
-    let cols = columns(v.kit, notes, st.only_used);
+    let pitched = v.track.is_keys();
+    let cols = cols_of(v.track, v.kit, st.only_used);
     let step = st.step.beats();
     let (first_beat, last_beat) = (v.beat_of(0.0), v.beat_of(song.length_s));
     if st.patterns_at.is_none_or(|at| at.elapsed().as_secs() >= 4) {
@@ -401,11 +426,12 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View, st: &mut State) -> Vec<Action> {
         if chip(ui, "Paint", st.paint, "B · dragging writes a hit on every step it crosses") {
             st.paint = !st.paint;
         }
-        if chip(ui, if st.only_used { "Used drums" } else { "All drums" }, st.only_used, "Show every drum of the kit, or only the ones this track plays") {
+        if !pitched && chip(ui, if st.only_used { "Used drums" } else { "All drums" }, st.only_used, "Show every drum of the kit, or only the ones this track plays") {
             st.only_used = !st.only_used;
         }
         // Feel.
         let feel = v.track.midi.as_ref().map(|m| m.feel).unwrap_or_default();
+        if !pitched {
         ui.menu_button(egui::RichText::new(format!("Feel: {} ▾", feel.preset_name().unwrap_or("Your own"))).font(fonts::semi(13.0)).color(t.bright), |ui| {
             ui.set_min_width(300.0);
             ui.label(egui::RichText::new("How the written notes are played. The notes here never change.").font(fonts::ui(12.0)).color(t.dim));
@@ -445,6 +471,7 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View, st: &mut State) -> Vec<Action> {
                 }
             }
         });
+        }
         // Patterns.
         let sel = v.selected(st);
         let (from_bar, bars) = if !sel.is_empty() {
@@ -455,6 +482,7 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View, st: &mut State) -> Vec<Action> {
         } else {
             ((song.s_to_bar(v.play_s) + 1e-6).floor().max(1.0), 1)
         };
+        if !pitched {
         ui.menu_button(egui::RichText::new("Patterns ▾").font(fonts::semi(13.0)).color(t.bright), |ui| {
             ui.set_min_width(320.0);
             let what = if bars == 1 { format!("bar {from_bar:.0}") } else { format!("bars {from_bar:.0}–{:.0}", from_bar + bars as f64 - 1.0) };
@@ -491,6 +519,7 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View, st: &mut State) -> Vec<Action> {
                 });
             }
         });
+        }
         // Tidy: onto the grid.
         let nudged = notes.iter().filter(|n| n.nudge_ms != 0.0).count();
         let off = notes.iter().filter(|n| {
@@ -502,6 +531,13 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View, st: &mut State) -> Vec<Action> {
             let range = (!sel.is_empty()).then(|| (from_bar, from_bar + bars as f64));
             let scope = if range.is_some() { "the selected bars" } else { "the whole track" };
             ui.label(egui::RichText::new(format!("{off} of {} notes are written off the grid · {nudged} have a nudge", notes.len())).font(fonts::ui(12.0)).color(t.dim));
+            if widgets::pill_small(ui, t, &format!("Quantize {scope} to {}", st.step.label())).on_hover_text(if pitched { "Moves every note onto the nearest step of the editor's grid and rounds how long it is held: it plays exactly in time" } else { "Moves every note onto the nearest step of the editor's grid: it plays exactly in time" }).clicked() {
+                out.push(Action::Run(Command::Quantize { track: v.name(), grid: Some(st.step.label().to_string()), strength: None, lengths: Some(pitched), from_bar: range.map(|r| r.0), to_bar: range.map(|r| r.1) }));
+            }
+            if widgets::pill_small(ui, t, "Quantize half way").on_hover_text("The same, but each note only goes half the way to its step: tighter, still played by hand").clicked() {
+                out.push(Action::Run(Command::Quantize { track: v.name(), grid: Some(st.step.label().to_string()), strength: Some(0.5), lengths: None, from_bar: range.map(|r| r.0), to_bar: range.map(|r| r.1) }));
+            }
+            ui.separator();
             if widgets::pill_small(ui, t, &format!("Straighten {scope}")).on_hover_text("Writes every note on the grid and keeps the difference as its nudge: nothing sounds different").clicked() {
                 out.push(Action::Run(Command::Straighten { track: v.name(), grid: None, from_bar: range.map(|r| r.0), to_bar: range.map(|r| r.1) }));
             }
@@ -543,13 +579,20 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View, st: &mut State) -> Vec<Action> {
     let col_of = |key: u8| cols.iter().position(|c| c.keys.contains(&key));
     let note_h = ((step as f32) * zoom - 1.0).clamp(5.0, 26.0);
     let cell_of = |beat: f64| (beat / step + 1e-6).floor() as i64;
+    // A keyboard note is as tall as it is long (one with no length written plays half a beat).
+    let held = |n: &Note| if n.len_s > 0.0 { n.len_s / song.beat_s() } else { 0.5 };
+    let h_of = |n: &Note| if pitched { ((held(n) as f32) * zoom - 1.0).max(5.0) } else { note_h };
+    let new_len = if st.len_beats > 0.0 { st.len_beats } else { step };
+    let new_stop = if pitched { new_len * song.beat_s() } else { 0.0 };
     let note_under = |p: Pos2| {
         if !grid.contains(p) || cols.is_empty() {
             return None;
         }
         let c = col_at(p.x);
-        notes.iter().filter(|n| col_of(n.key) == Some(c)).filter(|n| (y_of(v.beat_of(n.t_s)) - 1.0..=y_of(v.beat_of(n.t_s)) + note_h).contains(&p.y)).max_by(|a, b| a.t_s.total_cmp(&b.t_s)).copied()
+        notes.iter().filter(|n| col_of(n.key) == Some(c)).filter(|n| (y_of(v.beat_of(n.t_s)) - 1.0..=y_of(v.beat_of(n.t_s)) + h_of(n)).contains(&p.y)).max_by(|a, b| a.t_s.total_cmp(&b.t_s)).copied()
     };
+    // The lower edge of a keyboard note, where its length is dragged.
+    let on_edge = |n: &Note, p: Pos2| pitched && p.y >= y_of(v.beat_of(n.t_s)) + h_of(n) - (h_of(n) * 0.35).min(7.0);
     // The hits the strength strip shows.
     let shown: Vec<Note> = if !st.sel.is_empty() { v.selected(st) } else { notes.iter().filter(|n| st.column.is_some_and(|k| col_of(k) == col_of(n.key))).copied().collect() };
     let set_vel = |p: Pos2, st: &mut State, out: &mut Vec<Action>| {
@@ -568,7 +611,10 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View, st: &mut State) -> Vec<Action> {
         let c = &cols[col_at(p.x)];
         let bar_n = (b / bpb).floor();
         let under = note_under(p);
-        st.hover = format!("bar {} · beat {:.2} · {}{}", bar_n as i64 + 1, b - bar_n * bpb + 1.0, short(&c.name), under.map_or(String::new(), |n| format!(" · {}{}", n.vel, if n.nudge_ms != 0.0 { format!(" · {:+.0} ms", n.nudge_ms) } else { String::new() }) + &if n.len_s > 0.0 { format!(" · stopped after {:.2} s", n.len_s) } else { String::new() }));
+        st.hover = format!("bar {} · beat {:.2} · {}{}", bar_n as i64 + 1, b - bar_n * bpb + 1.0, short(&c.name), under.map_or(String::new(), |n| format!(" · {}{}", n.vel, if n.nudge_ms != 0.0 { format!(" · {:+.0} ms", n.nudge_ms) } else { String::new() }) + &if pitched { format!(" · held {:.2} beats", held(&n)) } else if n.len_s > 0.0 { format!(" · stopped after {:.2} s", n.len_s) } else { String::new() }));
+        if under.is_some_and(|n| on_edge(&n, p)) && st.drag == Drag::None {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+        }
         // Alt + wheel: how hard the hit under the pointer is.
         let wheel = ui.input(|i| if i.modifiers.alt { i.smooth_scroll_delta.y + i.smooth_scroll_delta.x } else { 0.0 });
         if let Some(n) = under
@@ -613,8 +659,15 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View, st: &mut State) -> Vec<Action> {
                         st.sel = vec![(n.t_s, n.key)];
                     }
                     st.last_vel.insert(n.key, n.vel);
-                    out.push(Action::Hit(n.key, n.vel));
-                    st.drag = Drag::Move { from: p, beats: 0.0, cols: 0, free: false };
+                    if pitched {
+                        st.len_beats = held(&n);
+                    }
+                    if on_edge(&n, p) {
+                        st.drag = Drag::Len { t_s: n.t_s, key: n.key, beats: held(&n) };
+                    } else {
+                        out.push(Action::Hit(n.key, n.vel));
+                        st.drag = Drag::Move { from: p, beats: 0.0, cols: 0, free: false };
+                    }
                 }
             } else if mods.command {
                 st.sel.clear();
@@ -625,7 +678,7 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View, st: &mut State) -> Vec<Action> {
                 let key = cols[c].key;
                 let vel = st.last_vel.get(&key).copied().unwrap_or(100);
                 if (0.0..song.length_s).contains(&v.s_of(beat)) {
-                    out.push(v.edit(st, Vec::new(), vec![NoteIn { bar: v.bar_of_beat(beat), key, vel, nudge_ms: 0.0, stop_s: 0.0 }], st.paint));
+                    out.push(v.edit(st, Vec::new(), vec![NoteIn { bar: v.bar_of_beat(beat), key, vel, nudge_ms: 0.0, stop_s: new_stop }], st.paint));
                     out.push(Action::Hit(key, vel));
                     st.sel = vec![(v.s_of(beat), key)];
                     st.drag = if st.paint { Drag::Paint { col: c, last: cell } } else { Drag::Move { from: p, beats: 0.0, cols: 0, free: false } };
@@ -643,6 +696,10 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View, st: &mut State) -> Vec<Action> {
                 *beats = if (p.y - from.y).abs() < 4.0 { 0.0 } else if mods.shift { raw } else { (raw / step).round() * step };
                 *dc = if cols.is_empty() { 0 } else { col_at(p.x) as i32 - col_at(from.x) as i32 };
             }
+            Drag::Len { t_s, beats, .. } => {
+                let raw = beat_at(p.y) - v.beat_of(*t_s);
+                *beats = if mods.shift { raw.max(0.03125) } else { ((raw / step).round() * step).max(step) };
+            }
             Drag::Box { b, .. } => *b = p,
             Drag::Paint { col, last } => {
                 let cell = cell_of(beat_at(p.y));
@@ -652,7 +709,7 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View, st: &mut State) -> Vec<Action> {
                     let key = cols[c].key;
                     let vel = st.last_vel.get(&key).copied().unwrap_or(100);
                     if (0.0..song.length_s).contains(&v.s_of(beat)) && !notes.iter().any(|n| col_of(n.key) == Some(c) && (v.beat_of(n.t_s) - beat).abs() < step * 0.4) {
-                        out.push(v.edit(st, Vec::new(), vec![NoteIn { bar: v.bar_of_beat(beat), key, vel, nudge_ms: 0.0, stop_s: 0.0 }], true));
+                        out.push(v.edit(st, Vec::new(), vec![NoteIn { bar: v.bar_of_beat(beat), key, vel, nudge_ms: 0.0, stop_s: new_stop }], true));
                         out.push(Action::Hit(key, vel));
                     }
                 }
@@ -675,6 +732,15 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View, st: &mut State) -> Vec<Action> {
             Drag::Move { beats, cols: dc, free, .. } => {
                 if let Some(a) = moved(v, st, &cols, beats, dc, free) {
                     out.push(a);
+                }
+            }
+            Drag::Len { t_s, key, beats } => {
+                let grabbed = notes.iter().find(|n| n.key == key && (n.t_s - t_s).abs() < 1e-3);
+                if grabbed.is_some_and(|n| (held(n) - beats).abs() > 1e-6) {
+                    // Every picked note gets the length, or just this one.
+                    let which: Vec<NoteAt> = if st.sel.len() > 1 { v.selected(st).iter().map(|n| v.at(n)).collect() } else { grabbed.map(|n| v.at(n)).into_iter().collect() };
+                    out.push(Action::Run(Command::SetNoteLength { track: v.name(), notes: which, beats }));
+                    st.len_beats = beats;
                 }
             }
             Drag::Box { a, b } => {
@@ -706,6 +772,24 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View, st: &mut State) -> Vec<Action> {
         let active = st.column.is_some_and(|k| c.keys.contains(&k));
         let used = notes.iter().any(|n| c.keys.contains(&n.key));
         let hovered = head_resp.hovered() && pos.is_some_and(|q| r.contains(q));
+        if pitched {
+            // A key of the keyboard; the Cs are named (every key when there is room).
+            let black = black_key(c.key);
+            let k = Rect::from_min_max(Pos2::new(r.left() + 0.5, r.top() + if black { 4.0 } else { 12.0 }), Pos2::new(r.right() - 0.5, r.bottom() - 2.0));
+            let face = if black { Color32::from_gray(26) } else { Color32::from_gray(if used { 232 } else { 206 }) };
+            p.rect_filled(k, CornerRadius { nw: 0, ne: 0, sw: 3, se: 3 }, face);
+            if active || hovered {
+                p.rect_filled(k, CornerRadius { nw: 0, ne: 0, sw: 3, se: 3 }, v.color.gamma_multiply(if active { 0.55 } else { 0.3 }));
+            }
+            if c.key % 12 == 0 || (col_w >= 34.0 && !black) {
+                p.text(Pos2::new(k.center().x, k.bottom() - 3.0), Align2::CENTER_BOTTOM, &c.name, fonts::mono(if col_w < 22.0 { 8.0 } else { 9.5 }), Color32::from_gray(40));
+            }
+            if head_resp.clicked() && hovered {
+                st.column = Some(c.key);
+                out.push(Action::Hit(c.key, st.last_vel.get(&c.key).copied().unwrap_or(100)));
+            }
+            continue;
+        }
         if active || hovered {
             p.rect_filled(r.shrink(1.0), CornerRadius::same(6), v.color.gamma_multiply(if active { 0.22 } else { 0.10 }));
         }
@@ -732,6 +816,12 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View, st: &mut State) -> Vec<Action> {
         if b - ty > 16.0 {
             let g = p.layout(sec.name.clone(), fonts::semi(11.0), t.bright, SECTIONS_W - 14.0);
             p.galley(Pos2::new(rail.left() + 10.0, ty), g, t.bright);
+        }
+    }
+    // A keyboard's black keys run down the grid a shade darker.
+    if pitched {
+        for (i, _) in cols.iter().enumerate().filter(|(_, c)| black_key(c.key)) {
+            p.rect_filled(Rect::from_min_size(Pos2::new(grid.left() + i as f32 * col_w, body.top()), Vec2::new(col_w, body.height())), CornerRadius::ZERO, Color32::BLACK.gamma_multiply(0.16));
         }
     }
     // The active column.
@@ -761,7 +851,9 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View, st: &mut State) -> Vec<Action> {
     }
     for i in 0..=cols.len() {
         let x = grid.left() + i as f32 * col_w;
-        p.line_segment([Pos2::new(x, body.top()), Pos2::new(x, body.bottom())], Stroke::new(1.0, t.line.gamma_multiply(0.7)));
+        // On a keyboard the line at each C is the strong one.
+        let a = if !pitched { 0.7 } else if cols.get(i).is_none_or(|c| c.key % 12 == 0) { 0.9 } else { 0.3 };
+        p.line_segment([Pos2::new(x, body.top()), Pos2::new(x, body.bottom())], Stroke::new(1.0, t.line.gamma_multiply(a)));
     }
     // The loop.
     if let Some((a, b)) = v.loop_bars {
@@ -774,20 +866,31 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View, st: &mut State) -> Vec<Action> {
         Drag::Move { beats, cols: dc, .. } if beats != 0.0 || dc != 0 => Some((beats, dc)),
         _ => None,
     };
-    let block = |c: usize, beat: f64| Rect::from_min_size(Pos2::new(grid.left() + c as f32 * col_w + 2.0, y_of(beat)), Vec2::new(col_w - 4.0, note_h));
+    let pad = if col_w < 20.0 { 1.0 } else { 2.0 };
+    let block_h = |c: usize, beat: f64, h: f32| Rect::from_min_size(Pos2::new(grid.left() + c as f32 * col_w + pad, y_of(beat)), Vec2::new(col_w - 2.0 * pad, h));
+    let block = |c: usize, beat: f64| block_h(c, beat, if pitched { ((new_len as f32) * zoom - 1.0).max(5.0) } else { note_h });
+    let stretch = match st.drag {
+        Drag::Len { t_s, key, beats } => Some((t_s, key, ((beats as f32) * zoom - 1.0).max(5.0))),
+        _ => None,
+    };
     for n in notes {
         let beat = v.beat_of(n.t_s);
-        if beat < top - 2.0 || beat > top + visible + 1.0 {
+        if beat + (if pitched { held(n) } else { 0.0 }) < top - 2.0 || beat > top + visible + 1.0 {
             continue;
         }
         let Some(c) = col_of(n.key) else { continue };
         let sel = st.is_sel(n);
-        let r = block(c, beat);
+        // While its edge is dragged a note (and the picked ones with it) shows its new length.
+        let h = match stretch {
+            Some((t_s, key, h)) if (n.key == key && (n.t_s - t_s).abs() < 1e-3) || (sel && st.sel.len() > 1) => h,
+            _ => h_of(n),
+        };
+        let r = block_h(c, beat, h);
         let k = n.vel as f32 / 127.0;
         let fade = if sel && ghost.is_some() { 0.35 } else { 1.0 };
         p.rect_filled(r, CornerRadius::same(3), v.color.gamma_multiply(0.26 * fade));
         p.rect_filled(Rect::from_min_size(r.min, Vec2::new(r.width() * k, r.height())), CornerRadius::same(3), v.color.gamma_multiply((0.5 + 0.5 * k) * fade));
-        if n.len_s > 0.0 {
+        if n.len_s > 0.0 && !pitched {
             // A hand stops it here: a stem down from the hit to a bar across.
             let y = y_of(beat + (n.nudge_ms as f64 / 1000.0 + n.len_s) / song.beat_s());
             let x = r.center().x;
@@ -804,7 +907,7 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View, st: &mut State) -> Vec<Action> {
         }
         if let (true, Some((db, dc))) = (sel, ghost) {
             let c2 = (c as i32 + dc).clamp(0, cols.len() as i32 - 1) as usize;
-            let g = block(c2, beat + db);
+            let g = block_h(c2, beat + db, h);
             p.rect_filled(g, CornerRadius::same(3), v.color.gamma_multiply(0.8));
             p.rect_stroke(g, CornerRadius::same(3), Stroke::new(1.5, t.bright), StrokeKind::Outside);
         }
@@ -835,7 +938,7 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View, st: &mut State) -> Vec<Action> {
         }
     }
     if shown.is_empty() {
-        let g = p.layout("Click a drum or pick hits to set how hard they are played".to_string(), fonts::ui(11.0), t.dim, strip.width() - 12.0);
+        let g = p.layout(if pitched { "Click a key or pick notes to set how hard they are played" } else { "Click a drum or pick hits to set how hard they are played" }.to_string(), fonts::ui(11.0), t.dim, strip.width() - 12.0);
         p.galley(Pos2::new(strip.left() + 8.0, body.top() + 10.0), g, t.dim);
     }
     // The playhead.
@@ -847,7 +950,7 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View, st: &mut State) -> Vec<Action> {
         ui.ctx().request_repaint();
     }
     if notes.is_empty() {
-        p.text(grid.center(), Align2::CENTER_CENTER, "No notes yet: click a step to write a hit", fonts::ui(14.0), t.dim);
+        p.text(grid.center(), Align2::CENTER_CENTER, if pitched { "No notes yet: click a step under a key to write a note, drag its lower edge for its length" } else { "No notes yet: click a step to write a hit" }, fonts::ui(14.0), t.dim);
     }
     out
 }

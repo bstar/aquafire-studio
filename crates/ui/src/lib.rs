@@ -4,7 +4,7 @@
 //! ┌ toolbar 76 ─ transport · bar.beat · tempo · click/repeat/tuner · song · settings ─┐
 //! ├ command bar 76 ─ ✦ Tell Aquafire Studio what you want…  · suggestions ─────────────────┤
 //! │ song area (1028)                         │ inspector (rest)                       │
-//! │  section map 260 │ one column per track  │  cards for the current mode            │
+//! │  section map 278 │ one column per track  │  cards for the current mode            │
 //! ├ status bar 28 ─ device · rate · buffer · snap · click · assistant ────────────────┤
 //! ```
 //!
@@ -23,10 +23,13 @@ mod fl;
 mod fonts;
 mod hw;
 mod inspector;
+mod keys;
 mod kit;
 mod lanes;
+mod master;
 mod profiles;
 mod stage;
+mod strip;
 mod record;
 mod roll;
 mod songs;
@@ -36,7 +39,7 @@ mod theme;
 mod tone;
 mod track;
 mod knobs;
-mod tubes;
+mod tape;
 mod tuner;
 mod update;
 mod widgets;
@@ -72,7 +75,7 @@ const DIVIDER_HIT_W: f32 = 14.0;
 const INSPECTOR_PAD: f32 = 10.0;
 /// Between cards in the column.
 // Cards are one item spacing (8) apart; this adds to it.
-const CARD_GAP: f32 = 0.0;
+pub(crate) const CARD_GAP: f32 = 0.0;
 /// Default period requested from PipeWire: 128 frames (2.67 ms, about 6.2 ms round trip).
 /// It is clean only with `api.alsa.auto-link = false` on the Scarlett's pro-audio nodes
 /// (~/.config/wireplumber/wireplumber.conf.d/60-scarlett-pro-audio.conf). With PipeWire's
@@ -210,7 +213,7 @@ struct AddTrackForm {
     name: String,
 }
 
-const TRACK_KINDS: [(&str, &str); 4] = [("Guitar", "guitar"), ("Bass", "bass"), ("Vocal", "vocal"), ("Drums", "drums")];
+const TRACK_KINDS: [(&str, &str); 6] = [("Guitar", "guitar"), ("Bass", "bass"), ("Vocal", "vocal"), ("Drums", "drums"), ("Organ", "keys"), ("Synth", "synth")];
 
 /// A name for a new track of this kind that the song doesn't use yet.
 fn free_track_name(song: Option<&Song>, kind: usize) -> String {
@@ -219,7 +222,9 @@ fn free_track_name(song: Option<&Song>, kind: usize) -> String {
         0 => &["Rhythm L", "Rhythm R", "Lead"],
         1 => &["Bass"],
         2 => &["Vocal"],
-        _ => &["Drums", "Kit"],
+        3 => &["Drums", "Kit"],
+        4 => &["Organ"],
+        _ => &["Synth", "Pad"],
     };
     if let Some(n) = base.iter().find(|n| !taken(n)) {
         return n.to_string();
@@ -493,10 +498,20 @@ pub struct App {
     bouncing: Bouncing,
     /// The track picked in the lane headers (its card leads the inspector).
     selected_track: Option<u32>,
+    /// The selected track's volume line is edited in its lane.
+    rides_edit: bool,
+    /// The notes played so far in the MIDI take being recorded.
+    rec_notes: Vec<aquafire_studio_model::Note>,
+    /// The picked track as the engine was last told (the MIDI keyboard follows it).
+    pick_sent: Option<Option<u32>>,
     /// The picked track the tone was last switched to (so it switches once per pick).
     tone_synced: Option<u32>,
     track_ui: track::State,
     eq_ui: eq::State,
+    master_eq_ui: eq::State,
+    /// The limiter's reduction for the meter, dB, with a short decay.
+    meter_reduction: f32,
+    meter_squeeze: f32,
     drums: Drums,
     /// The drum editor over the song area.
     roll: roll::State,
@@ -638,11 +653,17 @@ impl App {
             t3k: T3k { signed_in: t3k3::signed_in(), ..Default::default() },
             bouncing: Bouncing::default(),
             selected_track: None,
+            rec_notes: Vec::new(),
+            pick_sent: None,
             tone_synced: None,
             track_ui: track::State::default(),
             eq_ui: eq::State::default(),
+            master_eq_ui: eq::State::default(),
+            meter_reduction: 0.0,
+            meter_squeeze: 0.0,
             drums: Drums::default(),
             roll: roll::State::default(),
+            rides_edit: false,
             tab: tab::State::default(),
             tuner_open: false,
             tuner_at: Pos2::new(640.0, 64.0),
@@ -871,7 +892,7 @@ impl App {
     /// The Kit view shows: the Tone tab with a drum track picked (a drum track's sound is its
     /// kit, as a guitar track's is its tone).
     fn kit_view_shows(&self) -> bool {
-        self.mode == Mode::Tone && self.snap.song.as_deref().is_some_and(|s| self.selected_track.and_then(|id| s.track(id)).is_some_and(|t| t.midi.is_some()))
+        self.mode == Mode::Tone && self.snap.song.as_deref().is_some_and(|s| self.selected_track.and_then(|id| s.track(id)).is_some_and(|t| t.is_drums()))
     }
 
     /// Goes to the Kit view (the Tone tab) or back to the tab it was opened from.
@@ -893,7 +914,7 @@ impl App {
         let Some(m) = &tr.midi else { return };
         let d = &mut self.drums;
         let player = d.player.clone().filter(|_| d.player_for == Some(tr.id));
-        let aquafire_studio_model::Instrument::DrumGizmo { kit: kit_file } = &m.instrument;
+        let Some(kit_file) = m.instrument.kit() else { return };
         let kit = d.kits.iter().find(|k| &k.file == kit_file);
         let clock = self.transport.clock();
         let sr = self.audio.status().sample_rate.max(1) as f64;
@@ -1426,10 +1447,17 @@ impl App {
     }
 
     fn poll_jobs(&mut self) {
+        // The MIDI keyboard plays the picked track.
+        if self.pick_sent != Some(self.selected_track)
+            && let Ok(mut e) = self.engine.try_lock()
+        {
+            e.set_picked_track(self.selected_track);
+            self.pick_sent = Some(self.selected_track);
+        }
         if self.healed_at.elapsed() > Duration::from_secs(1) {
             self.healed_at = Instant::now();
             if let Some(what) = self.audio.heal() {
-                self.info = Some((format!("Reconnected the {what}"), Instant::now()));
+                self.info = Some((if what == "MIDI keyboard" { "MIDI keyboard connected".to_string() } else { format!("Reconnected the {what}") }, Instant::now()));
             }
         }
         while let Ok(d) = self.rx.try_recv() {
@@ -1691,6 +1719,8 @@ impl App {
             e.set_practicing(self.mode == Mode::Practice);
             e.set_record_mode(self.mode == Mode::Record);
             let polled = e.poll();
+            self.rec_notes.clear();
+            self.rec_notes.extend_from_slice(e.recording_notes());
             self.loading = e.loading();
             let now = e.rendering_tracks();
             for r in self.rendering.iter_mut() {
@@ -1992,7 +2022,11 @@ impl App {
                 }
                 roll::Action::Hit(key, vel) => {
                     if let Ok(e) = self.engine.try_lock() {
-                        e.hit(track, key, vel);
+                        // A keyboard's key is let go again; a drum just rings.
+                        match e.player(track).filter(|_| e.song().and_then(|s| s.track(track)).is_some_and(|t| t.is_keys())) {
+                            Some(p) => p.tap(key, vel, 280),
+                            None => e.hit(track, key, vel),
+                        }
                     }
                 }
                 roll::Action::Locate(bar) => self.quick(Command::Locate { bar: bar.into() }),
@@ -2008,10 +2042,7 @@ impl App {
         if self.drums.kits.is_empty() && self.drums.scanned.is_none() {
             self.drums.kits = aquafire_studio_plugins::find_kits(&aquafire_studio_plugins::kits_dir());
         }
-        let kit = tr.midi.as_ref().and_then(|m| {
-            let aquafire_studio_model::Instrument::DrumGizmo { kit } = &m.instrument;
-            self.drums.kits.iter().find(|k| &k.file == kit).cloned()
-        });
+        let kit = tr.midi.as_ref().and_then(|m| m.instrument.kit()).and_then(|kit| self.drums.kits.iter().find(|k| &k.file == kit).cloned());
         let t = self.theme;
         let album = self.snap.tone.album.clone();
         let v = roll::View { t: &t, song: &song, track: tr, kit: kit.as_ref(), color: lanes::track_color(&t, tr), play_s: self.play_s(), playing: self.transport.playing(), loop_bars: self.snap.loop_bars, album: &album };
@@ -2077,7 +2108,7 @@ impl App {
                 self.tab_show(Some(id));
             }
             self.kit_keys(ctx);
-            // E: edit the picked drum track's notes.
+            // E: edit the picked drum or keyboard track's notes.
             if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(Key::E))
                 && let Some(id) = self.selected_track.filter(|id| self.snap.song.as_deref().and_then(|s| s.track(*id)).is_some_and(|t| t.is_midi()))
             {
@@ -2257,6 +2288,14 @@ impl App {
         let (a, b) = (song.s_to_bar(sel.a_s), song.s_to_bar(sel.b_s));
         let clip =
             aquafire_studio_model::clip_edit::at(tr.clips(), sel.a_s, 0.0).map(|i| tr.clips()[i].clone());
+        if tr.is_midi() {
+            // A MIDI track has notes, not clips: Delete removes the picked notes.
+            if let (ClipOp::Remove, true) = (&op, sel.is_range()) {
+                self.selection = None;
+                self.quick(Command::ClearNotes { track: tr.name.clone(), from_bar: Some(song.s_to_bar(sel.a_s - 0.001)), to_bar: Some(song.s_to_bar(sel.b_s + 0.001)) });
+            }
+            return;
+        }
         let cmd = match op {
             ClipOp::SplitAtPlayhead => Command::SplitClip {
                 track: name,
@@ -2419,8 +2458,23 @@ impl App {
                 let on = s.click.enabled;
                 let rep = self.transport.repeat();
                 let (mut click, mut repeat, mut tuner) = (false, false, false);
+                let mut click_db = None;
                 widgets::group(ui, &t, Vec2::new(6.0, 5.0), 4.0, |ui| {
-                    click = widgets::caption_button(ui, &t, widgets::Icon::Click, "CLICK", on, if on { "Metronome is on (C)" } else { "Metronome is off (C)" }).clicked();
+                    let b = widgets::caption_button(ui, &t, widgets::Icon::Click, "CLICK", on, if on { "Metronome is on (C) · right-click for its volume" } else { "Metronome is off (C) · right-click for its volume" });
+                    click = b.clicked();
+                    b.context_menu(|ui| {
+                        ui.label(RichText::new("Click volume").font(fonts::ui(12.0)).color(t.dim));
+                        let was = self.snap.song.as_ref().map_or(-6.0, |s| s.click.gain_db);
+                        let mut db = was;
+                        ui.spacing_mut().slider_width = 180.0;
+                        let r = ui.add(egui::Slider::new(&mut db, -30.0..=6.0).step_by(0.5).suffix(" dB")).on_hover_text("How loud the metronome is in your ears; it is never in a bounce. Double-click for −6 dB.");
+                        if r.double_clicked() {
+                            db = -6.0;
+                        }
+                        if db != was {
+                            click_db = Some(db);
+                        }
+                    });
                     repeat = widgets::caption_button(ui, &t, widgets::Icon::Repeat, "REPEAT", rep, "At the end of the song: on, play it again from the beginning; off, go back to the beginning and stop").clicked();
                     let b = widgets::caption_button(ui, &t, widgets::Icon::Tuner, "TUNER", self.tuner_open, "Tune the guitar (U)");
                     self.tuner_at = b.rect.center_bottom() + Vec2::new(0.0, 12.0);
@@ -2428,6 +2482,9 @@ impl App {
                 });
                 if click {
                     self.quick(Command::SetClick { on: !on });
+                }
+                if let Some(db) = click_db {
+                    self.quick(Command::SetClickGain { db });
                 }
                 if repeat {
                     self.set_repeat(!rep);
@@ -2757,6 +2814,10 @@ impl App {
                     row(ui, "Plays", "a DrumGizmo kit (CrocellKit when installed)");
                     row(ui, "Input", "the pads on screen, any MIDI keyboard or pads");
                     row(ui, "Saves", "the notes; the kit plays them");
+                } else if form.kind >= 4 {
+                    row(ui, "Plays", if form.kind == 4 { "a tonewheel organ through a rotary speaker" } else { "the OB-Xf polysynth (Surge XT, Odin 2 and Vitrum can be picked on its card)" });
+                    row(ui, "Input", "the keyboard on screen, any MIDI keyboard");
+                    row(ui, "Saves", "the notes, the sound and its controls");
                 } else {
                     row(ui, "Input", &port);
                     row(ui, "Tone", &what);
@@ -2793,8 +2854,10 @@ impl App {
         let mut tone_cmds = Vec::new();
         let mut rec_acts = Vec::new();
         let mut bounce_acts = Vec::new();
+        let mut master_cmds: Vec<Command> = Vec::new();
         let mut track_acts = Vec::new();
         let mut drum_acts = Vec::new();
+        let mut keys_acts = Vec::new();
         let mut drum_player = None;
         // Cards on top, the assistant below. The border drags freely (double-click resets); near a
         // card's bottom edge it clicks onto it, so a card isn't cut by a few pixels.
@@ -2890,6 +2953,7 @@ impl App {
         // The Kit view's COMPARE bar stays put above the scrolling column.
         let mut cards_rect = cards_rect;
         let kit_shows = self.kit_view_shows();
+        let keys_shows = self.snap.song.as_deref().is_some_and(|s| self.selected_track.and_then(|id| s.track(id)).is_some_and(|t| t.is_keys()));
         if kit_shows {
             let bar = Rect::from_min_max(cards_rect.min, Pos2::new(cards_rect.right() - 12.0, cards_rect.top() + kit::BAR_H));
             ui.scope_builder(egui::UiBuilder::new().max_rect(bar), |ui| plugin_scope(ui, |ui| self.kit_workbench(ui, true)));
@@ -2922,8 +2986,51 @@ impl App {
                     };
                     track_acts = track::card_ui(ui, &tv, &mut self.track_ui);
                     ui.add_space(CARD_GAP);
-                    // A drum track's own cards: its kit, its notes, the pads.
-                    if let Some(m) = &tr.midi {
+                    // A keyboard track's own cards: its synth, sound and controls, its notes.
+                    if let Some(aquafire_studio_model::Instrument::Keys { synth, sound, set }) = tr.midi.as_ref().map(|m| &m.instrument) {
+                        let d = &mut self.drums;
+                        if d.scanned.is_none_or(|at| at.elapsed().as_secs() >= 10) {
+                            d.files = drums::midi_files(self.snap.song_dir.as_deref());
+                            d.scanned = Some(Instant::now());
+                        }
+                        let player = self.engine.try_lock().ok().and_then(|e| e.player(tr.id).cloned()).or_else(|| d.player.clone().filter(|_| d.player_for == Some(tr.id)));
+                        d.player = player.clone();
+                        d.player_for = Some(tr.id);
+                        let clock = self.transport.clock();
+                        let sr = self.audio.status().sample_rate.max(1) as f64;
+                        let lit = |key: u8| {
+                            let last = player.as_ref().map_or(0, |p| p.last_hit(key));
+                            if last == 0 || last > clock { 0.0 } else { (1.0 - (clock - last) as f64 / (0.25 * sr)).max(0.0) as f32 }
+                        };
+                        let status = player.as_ref().map(|p| p.status());
+                        if self.transport.playing() {
+                            ui.ctx().request_repaint();
+                        } else if status == Some(aquafire_studio_engine::instrument::Status::Loading) || status.is_none() {
+                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+                        }
+                        let kv = keys::View {
+                            t: &t,
+                            track: tr,
+                            color: lanes::track_color(&t, tr),
+                            synth: *synth,
+                            sound,
+                            set,
+                            status,
+                            error: player.as_ref().map(|p| p.error()).unwrap_or_default(),
+                            lit: &lit,
+                            window_open: player.as_ref().is_some_and(|p| p.window_open()),
+                            midi_files: &d.files,
+                            midi_ports: self.audio.midi_ports(),
+                            armed: self.snap.armed == Some(tr.id),
+                            recording: self.snap.recording == Some(tr.id),
+                            captured: self.rec_notes.len(),
+                            notes_open: self.roll.open == Some(tr.id),
+                            album: &self.snap.tone.album,
+                        };
+                        keys_acts = plugin_scope(ui, |ui| keys::card_ui(ui, &kv, &mut d.keys_ui));
+                        drum_player = player;
+                        ui.add_space(CARD_GAP);
+                    } else if let Some(m) = &tr.midi {
                         let d = &mut self.drums;
                         if d.scanned.is_none_or(|at| at.elapsed().as_secs() >= 10) {
                             d.kits = aquafire_studio_plugins::find_kits(&aquafire_studio_plugins::kits_dir());
@@ -2934,8 +3041,7 @@ impl App {
                         let player = self.engine.try_lock().ok().and_then(|e| e.player(tr.id).cloned()).or_else(|| d.player.clone().filter(|_| d.player_for == Some(tr.id)));
                         d.player = player.clone();
                         d.player_for = Some(tr.id);
-                        let aquafire_studio_model::Instrument::DrumGizmo { kit: kit_file } = &m.instrument;
-                        let kit = d.kits.iter().find(|k| &k.file == kit_file);
+                        let kit = m.instrument.kit().and_then(|f| d.kits.iter().find(|k| &k.file == f));
                         let clock = self.transport.clock();
                         let sr = self.audio.status().sample_rate.max(1) as f64;
                         let lit = |key: u8| {
@@ -2978,9 +3084,35 @@ impl App {
                         drum_player = player;
                         ui.add_space(CARD_GAP);
                     }
-                    // Every kind of track has an EQ.
+                    // Every kind of track has a tape machine and an EQ, in the order they are heard.
+                    let play_s = self.play_s();
+                    let stem = self.engine.try_lock().ok().and_then(|e| e.audio(tr.id).cloned());
+                    let src = tr.clips().iter().find(|c| !c.mute && play_s >= c.start_s && play_s < c.start_s + c.len_s).map(|c| tape::Src {
+                        key: (tr.id, c.take),
+                        at_s: c.src_s + (play_s - c.start_s),
+                        gain: 10f32.powf(c.gain_db / 20.0),
+                        audio: match c.take {
+                            Some(k) => self.take_peaks_of.get(&(tr.id, k)),
+                            None => stem.as_ref(),
+                        },
+                    });
+                    let now = tape::Now { playing: self.transport.playing(), play_s, len_s: song.length_s, src };
+                    for cmd in tape::card_ui(ui, &t, tr, lanes::track_color(&t, tr), &now) {
+                        track_acts.push(track::Action::Run(cmd));
+                    }
+                    ui.add_space(CARD_GAP);
                     for cmd in eq::card_ui(ui, &t, tr, lanes::track_color(&t, tr), song.sample_rate, &mut self.eq_ui) {
                         track_acts.push(track::Action::Run(cmd));
+                    }
+                    ui.add_space(CARD_GAP);
+                    // Then the compressor, the reverb send and the volume line.
+                    let range = self.selection.filter(|x| x.track == tr.id && x.is_range()).map(|x| (x.a_s, x.b_s)).or_else(|| self.snap.loop_bars.map(|(a, b)| (song.bar_to_s(a).max(0.0), song.bar_to_s(b).min(song.length_s))));
+                    let sv = strip::View { t: &t, song, track: tr, color: lanes::track_color(&t, tr), editing: self.rides_edit, range };
+                    for a in strip::cards(ui, &sv) {
+                        match a {
+                            strip::Action::Run(cmd) => track_acts.push(track::Action::Run(cmd)),
+                            strip::Action::Edit(on) => self.rides_edit = on,
+                        }
                     }
                     ui.add_space(CARD_GAP);
                 } else if let Some(song) = self.snap.song.as_deref()
@@ -3024,6 +3156,8 @@ impl App {
                     }
                     // A drum track's sound is its kit: the Kit view, and no guitar tone.
                     Mode::Tone if kit_shows => plugin_scope(ui, |ui| self.kit_workbench(ui, false)),
+                    // A keyboard track's sound is its Keys card above: no guitar tone.
+                    Mode::Tone if keys_shows => {}
                     Mode::Tone => {
                         let pt = theme::FL;
                         let rig = self.snap.tone.rig.clone();
@@ -3075,6 +3209,19 @@ impl App {
                     Mode::Mix => {
                         let opts = self.bounce_opts();
                         if let Some(song) = self.snap.song.as_deref() {
+                            let mv = master::View {
+                                t: &t,
+                                master_db: song.master_db,
+                                master: &song.master,
+                                sample_rate: song.sample_rate,
+                                peak: self.meter_peak,
+                                lufs: self.transport.lufs(),
+                                reduction_db: self.meter_reduction,
+                                squeeze_db: self.meter_squeeze,
+                                playing: self.transport.playing(),
+                            };
+                            master_cmds = master::cards(ui, &mv, &mut self.master_eq_ui);
+                            ui.add_space(CARD_GAP);
                             let bv = bounce::View {
                                 t: &t,
                                 opts: &opts,
@@ -3112,6 +3259,37 @@ impl App {
         }
         for a in bounce_acts {
             self.bounce_action(a);
+        }
+        for a in keys_acts {
+            match a {
+                keys::Action::Run(cmd) => {
+                    self.quick(cmd);
+                    self.drums.scanned = None;
+                }
+                keys::Action::Edit(id) => {
+                    if id.is_some() {
+                        self.tab.show(None);
+                    }
+                    self.roll.show(id)
+                }
+                keys::Action::Key(key, vel) => {
+                    if let Some(p) = &drum_player {
+                        p.key(key, vel);
+                    }
+                }
+                keys::Action::OpenWindow => {
+                    if let Some(p) = &drum_player
+                        && let Err(e) = p.open_window()
+                    {
+                        self.error = Some((e, Instant::now()));
+                    }
+                }
+                keys::Action::CloseWindow => {
+                    if let Some(p) = &drum_player {
+                        p.close_window();
+                    }
+                }
+            }
         }
         for a in drum_acts {
             match a {
@@ -3166,6 +3344,9 @@ impl App {
                 track::Action::Tab(id) => self.tab_show(id),
                 track::Action::Open(dir) => self.bounce_action(bounce::Action::Open(dir)),
             }
+        }
+        for cmd in master_cmds {
+            self.quick(cmd);
         }
         for a in rec_acts {
             match a {
@@ -3238,6 +3419,8 @@ impl eframe::App for Shell {
         app.follow_track_tone();
         app.follow_song_chat();
         app.meter_peak = (app.meter_peak * 0.85).max(app.transport.take_peak());
+        app.meter_reduction = (app.meter_reduction * 0.9).max(app.transport.take_reduction_db());
+        app.meter_squeeze = (app.meter_squeeze * 0.9).max(app.transport.take_squeeze_db());
         if matches!(app.mode, Mode::Tone | Mode::Record) {
             let to_db = |x: f32| if x > 1e-6 { 20.0 * x.log10() } else { -120.0 };
             let (i, o) = (to_db(app.meters.take_input()), to_db(app.meters.take_output()));
@@ -3315,6 +3498,8 @@ impl eframe::App for Shell {
                 selection: app.selection,
                 selected_track: app.selected_track,
                 selected_group: app.selected_group,
+                rides_edit: app.selected_track.filter(|_| app.rides_edit),
+                live_notes: &app.rec_notes,
                 take_peaks: &app.take_peaks,
                 rendered: &app.rendering.iter().map(|(id, p, done)| (*id, *p, done.map_or(1.0, |t| 1.0 - (t.elapsed().as_secs_f32() / RENDER_FADE.as_secs_f32()).min(1.0)))).collect::<Vec<_>>(),
                 rec: Some(lanes::RecView {
@@ -3341,9 +3526,14 @@ impl eframe::App for Shell {
                     lanes::Action::Pan(track, pan) => app.quick(Command::SetPan { track, pan }),
                     lanes::Action::Solo(track, on) => app.quick(Command::SetSolo { track, on }),
                     lanes::Action::Select(sel) => app.selection = sel,
+                    lanes::Action::EditNotes(id) => {
+                        app.tab.show(None);
+                        app.roll.show(Some(id));
+                    }
                     lanes::Action::SelectTrack(id) => {
                         app.selected_group = None;
-                        app.selected_track = if app.selected_track == Some(id) { None } else { Some(id) };
+                        // A click always picks it (Esc or the card's ✕ closes): a second click must not drop it.
+                        app.selected_track = Some(id);
                     }
                     lanes::Action::SelectGroup(id) => {
                         app.selected_track = None;
@@ -3535,6 +3725,7 @@ pub fn run() -> eframe::Result {
 #[derive(Default)]
 struct Drums {
     ui: drums::State,
+    keys_ui: keys::State,
     kit_ui: kit::State,
     kits: Vec<aquafire_studio_plugins::Kit>,
     profiles: Vec<aquafire_studio_model::KitProfile>,

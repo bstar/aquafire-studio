@@ -1,12 +1,13 @@
-//! Track EQ as the engine plays it. A track's audio (its file, each take, a drum part's
-//! render) is run through its EQ once, in the background, and the result is what the audio
-//! thread plays: so the EQ is heard the same in playback, scrubbing, slowed practice and
-//! bounces, and costs nothing while playing. A change is heard when its copy is ready (a
-//! fraction of a second); until then the copy before it keeps playing.
+//! Track tape, EQ, compressor and reverb send as the engine plays them. A track's audio (its file, each take, a drum
+//! part's render) is run through its tape machine and then its EQ once, in the background,
+//! and the result is what the audio thread plays: so both are heard the same in playback,
+//! scrubbing, slowed practice and bounces, and cost nothing while playing. A change is heard
+//! when its copy is ready (a fraction of a second for EQ, a few seconds for tape); until
+//! then the copy before it keeps playing.
 
 use crate::render::RenderTrack;
 use aquafire_studio_devices::dsp;
-use aquafire_studio_model::{Eq, Song};
+use aquafire_studio_model::{Compressor, Eq, Reverb, Song, Tape, Track};
 use aquafire_studio_project::Audio;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -35,16 +36,110 @@ impl Default for EqCache {
     }
 }
 
-/// `audio` through `eq`.
-pub fn run(audio: &Audio, eq: &Eq) -> Audio {
-    let coefs = dsp::eq_coefs(eq, audio.sample_rate as f32);
-    let mut channels = audio.channels.clone();
-    std::thread::scope(|s| {
-        for c in &mut channels {
-            let coefs = &coefs;
-            s.spawn(move || dsp::eq_run(coefs, c));
+/// What a track's strip does to its audio before the fader: tape, EQ, the compressor, and
+/// the reverb its send feeds (added to the track, so it follows the fader, mute and rides).
+#[derive(Debug, Clone, Default)]
+pub struct Chain {
+    pub tape: Tape,
+    pub eq: Eq,
+    pub post: Post,
+}
+
+/// The part of the strip after the EQ.
+#[derive(Debug, Clone, Default)]
+pub struct Post {
+    pub comp: Compressor,
+    /// The send (linear) and the song's reverb.
+    pub send: Option<(f32, Reverb)>,
+}
+
+impl Post {
+    pub fn of(song: &Song, t: &Track) -> Post {
+        Post { comp: t.strip.comp, send: t.strip.send_db.map(|db| (10f32.powf(db / 20.0), song.reverb.clamped())) }
+    }
+
+    pub fn active(&self) -> bool {
+        self.comp.on || self.send.is_some()
+    }
+
+    fn key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        if self.comp.on {
+            let c = self.comp.clamped();
+            for v in [c.threshold_db, c.ratio, c.attack_ms, c.release_ms, c.makeup_db] {
+                v.to_bits().hash(&mut h);
+            }
         }
-    });
+        if let Some((g, r)) = &self.send {
+            (g.to_bits(), r.sound_key()).hash(&mut h);
+        }
+        if self.active() { h.finish() | 1 } else { 0 }
+    }
+
+    /// Compresses `channels` and adds the reverb. One channel with a send becomes two: the
+    /// reverb is stereo.
+    pub fn run(&self, sample_rate: u32, channels: &mut Vec<Vec<f32>>) {
+        if channels.is_empty() {
+            return;
+        }
+        if self.comp.on {
+            crate::master::compress(&self.comp, sample_rate, channels);
+        }
+        if let Some((send, r)) = &self.send {
+            let gain = send * 10f32.powf(r.level_db / 20.0);
+            let mut verb = aquafire_studio_plugins::drummix::SendReverb::new(sample_rate as f32, r.kind.index(), r.decay_s, r.predelay_ms, r.tone, gain);
+            if channels.len() == 1 {
+                channels.push(channels[0].clone());
+            }
+            let (a, b) = channels.split_at_mut(1);
+            for (l, r) in a[0].iter_mut().zip(b[0].iter_mut()) {
+                let (wl, wr) = verb.run((*l + *r) * 0.5);
+                *l += wl;
+                *r += wr;
+            }
+        }
+    }
+}
+
+impl Chain {
+    /// The strip of track `owner`; `None` when it does nothing.
+    pub fn of(song: &Song, owner: usize) -> Option<Chain> {
+        let t = song.tracks.get(owner)?;
+        let c = Chain { tape: t.tape.clone(), eq: t.eq.clone(), post: Post::of(song, t) };
+        (c.tape.active() || c.eq.active() || c.post.active()).then_some(c)
+    }
+
+    /// A number that changes whenever what the strip does to a track does.
+    fn key(&self) -> u64 {
+        self.eq.sound_key() ^ self.tape.sound_key().rotate_left(17) ^ self.post.key().rotate_left(31)
+    }
+}
+
+/// `audio` through the strip `c`: tape (when it is on), EQ, compressor, reverb.
+pub fn run(audio: &Audio, c: &Chain) -> Audio {
+    let (tape, eq) = (&c.tape, &c.eq);
+    let mut channels = audio.channels.clone();
+    if tape.active() && !channels.is_empty() {
+        // One machine for both sides, so its wow and flutter move them together.
+        let mut right = if channels.len() > 1 { std::mem::take(&mut channels[1]) } else { channels[0].clone() };
+        if let Err(e) = crate::tape::run(tape, audio.sample_rate, &mut channels[0], &mut right) {
+            log::warn!("tape: {e}");
+        }
+        if channels.len() > 1 {
+            channels[1] = right;
+        }
+    }
+    if eq.active() {
+        let coefs = dsp::eq_coefs(eq, audio.sample_rate as f32);
+        std::thread::scope(|s| {
+            for c in &mut channels {
+                let coefs = &coefs;
+                s.spawn(move || dsp::eq_run(coefs, c));
+            }
+        });
+    }
+    c.post.run(audio.sample_rate, &mut channels);
     Audio { sample_rate: audio.sample_rate, channels }
 }
 
@@ -56,10 +151,36 @@ impl EqCache {
         for e in self.map.values_mut() {
             e.seen = false;
         }
+        if wait {
+            // Every copy that is missing, made side by side (a few at a time) instead of one
+            // after another: a bounce right after opening a song has them all to make.
+            let mut jobs: Vec<(usize, u64, Arc<Audio>, Chain)> = Vec::new();
+            for t in tracks.iter() {
+                let Some(chain) = Chain::of(song, t.owner) else { continue };
+                let ptr = Arc::as_ptr(&t.audio) as usize;
+                let key = chain.key();
+                // A track already swapped for its copy is found by the audio it came from.
+                let src = self.map.get(&ptr).map(|e| e.src.clone()).unwrap_or_else(|| t.audio.clone());
+                let have = self.map.get(&ptr).and_then(|e| e.out.as_ref()).is_some_and(|(k, _)| *k == key);
+                if !have && !jobs.iter().any(|j| j.0 == ptr) {
+                    jobs.push((ptr, key, src, chain));
+                }
+            }
+            for batch in jobs.chunks(8) {
+                let made: Vec<Audio> = std::thread::scope(|s| {
+                    let hs: Vec<_> = batch.iter().map(|(_, _, src, chain)| s.spawn(move || run(src, chain))).collect();
+                    hs.into_iter().map(|h| h.join().expect("track strip")).collect()
+                });
+                for ((ptr, key, src, _), audio) in batch.iter().zip(made) {
+                    let e = self.map.entry(*ptr).or_insert_with(|| Entry { src: src.clone(), out: None, running: None, seen: true });
+                    e.out = Some((*key, Arc::new(audio)));
+                }
+            }
+        }
         for t in tracks.iter_mut() {
-            let Some(eq) = song.tracks.get(t.owner).map(|x| &x.eq).filter(|e| e.active()) else { continue };
+            let Some(chain) = Chain::of(song, t.owner) else { continue };
             let ptr = Arc::as_ptr(&t.audio) as usize;
-            let key = eq.sound_key();
+            let key = chain.key();
             let e = self.map.entry(ptr).or_insert_with(|| Entry { src: t.audio.clone(), out: None, running: None, seen: true });
             e.seen = true;
             if let Some((k, a)) = &e.out
@@ -69,16 +190,16 @@ impl EqCache {
                 continue;
             }
             if wait {
-                let a = Arc::new(run(&e.src, eq));
+                let a = Arc::new(run(&e.src, &chain));
                 e.out = Some((key, a.clone()));
                 t.audio = a;
                 continue;
             }
             if e.running.is_none() {
                 e.running = Some(key);
-                let (src, eq, tx) = (e.src.clone(), eq.clone(), self.tx.clone());
+                let (src, tx) = (e.src.clone(), self.tx.clone());
                 std::thread::spawn(move || {
-                    let _ = tx.send((ptr, key, run(&src, &eq)));
+                    let _ = tx.send((ptr, key, run(&src, &chain)));
                 });
             }
             if let Some((_, a)) = &e.out {
@@ -101,5 +222,64 @@ impl EqCache {
             }
         }
         any
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn noise(n: usize) -> Vec<f32> {
+        let mut x = 22_222u32;
+        (0..n)
+            .map(|_| {
+                x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (x >> 8) as f32 / (1u32 << 23) as f32 - 1.0
+            })
+            .collect()
+    }
+
+    fn rms(x: &[f32]) -> f32 {
+        (x.iter().map(|v| v * v).sum::<f32>() / x.len().max(1) as f32).sqrt()
+    }
+
+    #[test]
+    fn a_send_adds_a_stereo_reverb_under_the_track_and_a_tail_after_it() {
+        let sr = 48_000usize;
+        for kind in aquafire_studio_model::ReverbKind::ALL {
+            let (decay_s, predelay_ms) = kind.defaults();
+            let mut dry = noise(sr * 2).iter().map(|v| v * 0.25).collect::<Vec<_>>();
+            dry.extend(vec![0.0; sr]);
+            let post = Post { comp: Compressor::default(), send: Some((1.0, Reverb { kind, decay_s, predelay_ms, ..Default::default() })) };
+            let mut ch = vec![dry.clone()];
+            post.run(sr as u32, &mut ch);
+            assert_eq!(ch.len(), 2, "the reverb is stereo");
+            let wet: Vec<f32> = ch[0].iter().zip(&dry).map(|(a, b)| a - b).collect();
+            let under = 20.0 * (rms(&wet[sr..sr * 2]) / rms(&dry[sr..sr * 2])).log10();
+            eprintln!("{kind:?}: reverb {under:.1} dB under the track");
+            assert!((-9.0..-4.0).contains(&under), "{kind:?}: {under}");
+            assert!(ch[0][sr..sr * 2].iter().zip(&ch[1][sr..sr * 2]).any(|(a, b)| (a - b).abs() > 1e-3), "the sides differ");
+            if kind != aquafire_studio_model::ReverbKind::Gated {
+                assert!(rms(&ch[0][sr * 2 + 2400..sr * 2 + 9600]) > 1e-4, "{kind:?} rings on after the track stops");
+            }
+        }
+        // No send: the track is left alone.
+        let mut ch = vec![noise(1000)];
+        Post::default().run(48_000, &mut ch);
+        assert_eq!(ch, vec![noise(1000)]);
+    }
+
+    #[test]
+    fn the_compressor_turns_loud_parts_down_and_leaves_quiet_ones() {
+        let tone = |a: f32| (0..48_000).map(|i| (i as f32 * 0.06).sin() * a).collect::<Vec<f32>>();
+        let post = Post { comp: Compressor { on: true, threshold_db: -20.0, ratio: 4.0, ..Default::default() }, send: None };
+        let (mut loud, mut quiet) = (vec![tone(0.5)], vec![tone(0.02), tone(0.02)]);
+        post.run(48_000, &mut loud);
+        post.run(48_000, &mut quiet);
+        // −6 dB in is 14 dB over: 4:1 leaves 3.5, so up to 10.5 dB comes off (a little less: it lets go between a wave's peaks).
+        let down = 20.0 * (rms(&loud[0][24_000..]) / rms(&tone(0.5)[24_000..])).log10();
+        assert!((-10.5..-8.0).contains(&down), "{down}");
+        assert_eq!(quiet, vec![tone(0.02), tone(0.02)]);
+        assert_ne!(Chain { post: post.clone(), ..Default::default() }.key(), Chain::default().key());
     }
 }

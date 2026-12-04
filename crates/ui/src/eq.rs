@@ -24,7 +24,7 @@ pub struct State {
 const GRAPH_H: f32 = 150.0;
 const GRID_HZ: [f32; 10] = [20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10_000.0, 20_000.0];
 
-fn set(track: &str) -> Command {
+pub(crate) fn set(track: &str) -> Command {
     Command::SetEq { track: track.to_string(), on: None, bands: None, band: None, kind: None, hz: None, db: None, q: None, band_on: None, remove: false, clear: false }
 }
 
@@ -44,16 +44,22 @@ fn curve_db(coefs: &[dsp::Coefs], sr: f32, hz: f32) -> f32 {
 }
 
 pub fn card_ui(ui: &mut Ui, t: &Theme, tr: &Track, color: Color32, sample_rate: u32, st: &mut State) -> Vec<Command> {
-    if st.track != Some(tr.id) {
-        *st = State { track: Some(tr.id), ..State::default() };
+    card_for(ui, t, &tr.eq, &tr.name, tr.id, "EQ", "Heard a moment after each move.", color, sample_rate, st)
+}
+
+/// The EQ card for any EQ: `name` is what `set_eq` calls it (a track, or "master"), `key`
+/// tells one from another, `heard` ends the hint under the graph.
+#[allow(clippy::too_many_arguments)]
+pub fn card_for(ui: &mut Ui, t: &Theme, eq: &Eq, name: &str, key: u32, title: &str, heard: &str, color: Color32, sample_rate: u32, st: &mut State) -> Vec<Command> {
+    if st.track != Some(key) {
+        *st = State { track: Some(key), ..State::default() };
     }
     let mut out = Vec::new();
-    let eq = &tr.eq;
-    let name = tr.name.clone();
+    let name = name.to_string();
     st.sel = st.sel.min(eq.bands.len().saturating_sub(1));
     card(ui, t, |ui| {
         ui.horizontal(|ui| {
-            widgets::card_fold(ui, t, "EQ", true);
+            widgets::card_fold(ui, t, title, true);
             ui.label(RichText::new(eq.summary()).font(fonts::ui(12.0)).color(t.dim));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if !eq.bands.is_empty() {
@@ -64,7 +70,7 @@ pub fn card_ui(ui: &mut Ui, t: &Theme, tr: &Track, color: Color32, sample_rate: 
                         }
                         out.push(c);
                     }
-                    if widgets::fl_button(ui, t, "On", Some(eq.on), if eq.on { crate::fl::Face::On } else { crate::fl::Face::Up }, 22.0).on_hover_text("Hear the track with or without its EQ").clicked() {
+                    if widgets::fl_button(ui, t, "On", Some(eq.on), if eq.on { crate::fl::Face::On } else { crate::fl::Face::Up }, 22.0).on_hover_text("Hear it with or without this EQ").clicked() {
                         let mut c = set(&name);
                         if let Command::SetEq { on, .. } = &mut c {
                             *on = Some(!eq.on);
@@ -149,7 +155,7 @@ pub fn card_ui(ui: &mut Ui, t: &Theme, tr: &Track, color: Color32, sample_rate: 
             }
             ui.vertical(|ui| {
                 ui.add_space(22.0);
-                if widgets::fl_button(ui, t, "Band on", Some(b.on), if b.on { crate::fl::Face::On } else { crate::fl::Face::Up }, 24.0).on_hover_text("Hear the track with or without this band").clicked() {
+                if widgets::fl_button(ui, t, "Band on", Some(b.on), if b.on { crate::fl::Face::On } else { crate::fl::Face::Up }, 24.0).on_hover_text("Hear it with or without this band").clicked() {
                     out.push(one(&|c| {
                         if let Command::SetEq { band_on, .. } = c {
                             *band_on = Some(!b.on);
@@ -165,7 +171,7 @@ pub fn card_ui(ui: &mut Ui, t: &Theme, tr: &Track, color: Color32, sample_rate: 
                 }
             });
         });
-        ui.label(RichText::new("Drag a point · wheel on it for width · double-click adds · right-click removes. Heard a moment after each move.").font(fonts::ui(11.0)).color(t.dim));
+        ui.label(RichText::new(format!("Drag a point · wheel on it for width · double-click adds · right-click removes. {heard}")).font(fonts::ui(11.0)).color(t.dim));
     });
     out
 }

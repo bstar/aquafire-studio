@@ -315,7 +315,6 @@ fn block_label(b: Block) -> &'static str {
         Block::Pedal => "Pedal",
         Block::Amp => "Amp",
         Block::Eq => "EQ",
-        Block::Tube => "Tube",
         Block::Cab => "Cab",
         Block::Echo => "Echo",
         Block::Room => "Room",

@@ -35,8 +35,6 @@ pub struct Tone {
     pub pedal: Capture,
     pub amp: Capture,
     pub eq: ToneEq,
-    /// A tube power stage after the EQ, before the cab.
-    pub tube: Tube,
     pub cab: Cab,
     pub spread: Spread,
     pub delay: Delay,
@@ -60,7 +58,6 @@ impl Default for Tone {
             pedal: Capture { on: false, ..Default::default() },
             amp: Capture::default(),
             eq: ToneEq::default(),
-            tube: Tube::default(),
             cab: Cab::default(),
             spread: Spread::default(),
             delay: Delay::default(),
@@ -149,84 +146,6 @@ pub struct Phaser {
 impl Default for Phaser {
     fn default() -> Phaser {
         Phaser { on: false, rate_hz: 0.5, depth: 0.8, feedback: 0.3, mix: 0.5 }
-    }
-}
-
-/// A tube power stage between the EQ and the cab: soft clipping with a bias, a supply that
-/// gives under hard playing (sag) and the low resonance of a speaker on a tube output (body).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Tube {
-    pub on: bool,
-    /// How hard the stage is pushed, dB (0..24). The level is made up, so this is thickness.
-    pub drive_db: f32,
-    /// 0 = even on both sides (smooth), 1 = lopsided (gritty, more second harmonic).
-    pub bias: f32,
-    /// How much the stage gives under hard picking before it recovers, 0..1.
-    pub sag: f32,
-    /// Low resonance (around 105 Hz; each kind of tube has its own), dB (0..12).
-    pub body_db: f32,
-    /// 0 = untouched, 1 = all through the stage.
-    pub mix: f32,
-    /// Which tube is in the socket: each has its own voice.
-    pub kind: TubeKind,
-}
-
-/// The tubes the stage can run on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub enum TubeKind {
-    /// A small glass preamp triode: tight, bright, lopsided even at low bias, hardly any sag.
-    #[serde(rename = "12ax7")]
-    Ax7,
-    /// A slim power pentode: pushes the mids and breaks up early with a hard edge.
-    #[serde(rename = "el34")]
-    El34,
-    /// A big beam tube: firm lows, open top, an even soft clip. The stage as it first was.
-    #[default]
-    #[serde(rename = "kt88")]
-    Kt88,
-    /// An old directly heated triode: the softest clip, rich in second harmonic, a rounded
-    /// top and the most sag.
-    #[serde(rename = "300b")]
-    B300,
-}
-
-impl TubeKind {
-    pub const ALL: [TubeKind; 4] = [TubeKind::Ax7, TubeKind::El34, TubeKind::Kt88, TubeKind::B300];
-
-    /// The name commands and files use.
-    pub fn id(self) -> &'static str {
-        match self {
-            TubeKind::Ax7 => "12ax7",
-            TubeKind::El34 => "el34",
-            TubeKind::Kt88 => "kt88",
-            TubeKind::B300 => "300b",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            TubeKind::Ax7 => "12AX7",
-            TubeKind::El34 => "EL34",
-            TubeKind::Kt88 => "KT88",
-            TubeKind::B300 => "300B",
-        }
-    }
-
-    /// Its voice in a line.
-    pub fn voice(self) -> &'static str {
-        match self {
-            TubeKind::Ax7 => "Small glass triode: tight lows, a bright edge, bite without much give.",
-            TubeKind::El34 => "Slim power pentode: mids pushed forward, quick to crunch.",
-            TubeKind::Kt88 => "Big beam tube: firm lows, open top, an even, thick clip.",
-            TubeKind::B300 => "Old triode: the softest clip, round top, the most give under the pick.",
-        }
-    }
-}
-
-impl Default for Tube {
-    fn default() -> Tube {
-        Tube { on: false, drive_db: 6.0, bias: 0.3, sag: 0.4, body_db: 2.0, mix: 1.0, kind: TubeKind::Kt88 }
     }
 }
 

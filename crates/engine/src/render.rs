@@ -14,6 +14,9 @@ pub struct RenderState {
     pub length_frames: u64,
     /// Linear master gain (applied after the tracks and the click).
     pub master_gain: f32,
+    /// The master section (EQ, limiter, loudness meter). Without it the master is the level
+    /// alone: single tracks, merges and tests.
+    pub master: Option<crate::master::Bus>,
     pub tracks: Vec<RenderTrack>,
     pub click: Option<ClickParams>,
     /// Practice: the track being learnt (index into `tracks`) and its level while practising
@@ -33,6 +36,42 @@ pub struct RenderState {
     /// Drum parts whose kit mix changed: their raw mics are mixed live until the part is
     /// rendered again.
     pub live_drums: Vec<crate::live::RenderDrums>,
+    /// Each track's volume rides, by its index (`owner`); a track past the end has none.
+    pub rides: Vec<Rides>,
+}
+
+/// A track's volume rides as the mixer reads them: (song frame, dB) in frame order.
+#[derive(Debug, Clone, Default)]
+pub struct Rides(pub Arc<Vec<(u64, f32)>>);
+
+impl Rides {
+    pub fn new(strip: &aquafire_studio_model::Strip, sample_rate: u32) -> Rides {
+        Rides(Arc::new(strip.rides.iter().map(|r| ((r.t_s.max(0.0) * sample_rate as f64).round() as u64, r.db)).collect()))
+    }
+
+    /// The ride's gain at `frame` (1 with no rides): a straight line in dB between points,
+    /// held outside them, silent at the bottom.
+    pub fn at(&self, frame: u64) -> f32 {
+        let r = &self.0;
+        let i = r.partition_point(|p| p.0 <= frame);
+        let db = match (i.checked_sub(1).map(|k| r[k]), r.get(i)) {
+            (None, None) => return 1.0,
+            (Some(a), None) => a.1,
+            (None, Some(b)) => b.1,
+            (Some(a), Some(b)) => a.1 + (b.1 - a.1) * ((frame - a.0) as f32 / (b.0 - a.0).max(1) as f32),
+        };
+        if db <= aquafire_studio_model::RIDE_OFF_DB { 0.0 } else { 10f32.powf(db / 20.0) }
+    }
+}
+
+impl RenderState {
+    /// Track `owner`'s ride over `n` frames from `p0`: its gain on the first and how much it
+    /// changes per frame. `None` without rides.
+    pub(crate) fn ride(&self, owner: usize, p0: u64, n: usize) -> Option<(f32, f32)> {
+        let r = self.rides.get(owner).filter(|r| !r.0.is_empty())?;
+        let (a, b) = (r.at(p0), r.at(p0 + n as u64));
+        Some((a, (b - a) / n.max(1) as f32))
+    }
 }
 
 /// A MIDI track as the audio thread plays it.
@@ -46,6 +85,9 @@ pub struct RenderMidi {
     /// (song frame, key, velocity), in frame order.
     pub notes: Arc<Vec<(u64, u8, u8)>>,
     pub kit: std::path::PathBuf,
+    /// A keyboard track: its synth and sound (`kit` is empty). Its notes are keys held for
+    /// their length, and it always plays live.
+    pub keys: Option<Arc<crate::instrument::KeysSpec>>,
     /// The live instrument (absent while rendering offline).
     pub player: Option<Arc<crate::instrument::Player>>,
     /// MIDI from the keyboard or pads plays this track.
@@ -57,6 +99,10 @@ pub struct RenderMidi {
     pub mix: crate::instrument::Mix,
     /// The track's EQ, for an offline render (played back, the part's render carries it).
     pub eq: aquafire_studio_model::Eq,
+    /// The track's tape machine, for an offline render.
+    pub tape: aquafire_studio_model::Tape,
+    /// Its compressor and reverb send, for an offline render.
+    pub post: crate::eq::Post,
 }
 
 impl RenderMidi {
@@ -83,6 +129,11 @@ fn play_midi(state: &RenderState, transport: &Transport, left: &mut [f32], right
             continue;
         }
         live.events.clear();
+        let keys = m.keys.is_some();
+        while let Ok((knob, v)) = live.tweaks.pop() {
+            live.inst.tweak(knob, v);
+        }
+        let mut moving = false;
         if let Some(ps) = positions {
             let mut i = 0;
             while i < n {
@@ -96,12 +147,24 @@ fn play_midi(state: &RenderState, transport: &Transport, left: &mut [f32], right
                 while j < n && ps[j] == p0 + (j - i) as u64 {
                     j += 1;
                 }
+                moving = true;
+                // The song jumped (a loop's end, a locate): the part's keys come up.
+                if keys && (p0 + 2 < live.next || p0 > live.next + 64) {
+                    release(live, i as u32);
+                }
+                live.next = p0 + (j - i) as u64;
                 for k in m.notes_in(p0, p0 + (j - i) as u64) {
                     let (f, key, vel) = m.notes[k];
                     if m.frozen {
                         // Heard from the render; still light the pad (a choke is no hit).
                         if vel > 0 {
                             player.mark(key, clock + i as u64 + f - p0);
+                        }
+                    } else if keys {
+                        if live.events.len() < crate::instrument::MAX_EVENTS {
+                            live.events.push(aquafire_studio_plugins::Event::key((i as u64 + f - p0) as u32, key, vel));
+                            let (w, b) = ((key >> 6) as usize & 1, 1u64 << (key & 63));
+                            if vel > 0 { live.held[w] |= b } else { live.held[w] &= !b }
                         }
                     } else if live.events.len() < crate::instrument::MAX_EVENTS {
                         live.events.push(aquafire_studio_plugins::Event::drum((i as u64 + f - p0) as u32, key, vel));
@@ -110,10 +173,16 @@ fn play_midi(state: &RenderState, transport: &Transport, left: &mut [f32], right
                 i = j;
             }
         }
+        if keys && !moving {
+            // Stopped: nothing of the part rings on.
+            release(live, 0);
+        }
         if m.input {
             for e in input {
-                if live.events.len() < crate::instrument::MAX_EVENTS {
-                    live.events.push(*e);
+                // The keyboard's notes come as drum hits, with a key coming up as velocity 0.
+                let up = e.data[2] == 0;
+                if live.events.len() < crate::instrument::MAX_EVENTS && (keys || !up) {
+                    live.events.push(if keys { aquafire_studio_plugins::Event::key(e.at, e.data[1], e.data[2]) } else { *e });
                 }
             }
         }
@@ -132,9 +201,26 @@ fn play_midi(state: &RenderState, transport: &Transport, left: &mut [f32], right
         live.inst.run(&live.events, l, r);
         if m.gain > 0.0 {
             let (gl, gr) = (m.gain * m.pan[0], m.gain * m.pan[1]);
+            // Its ride follows the song: where this block plays from, or the playhead.
+            let at = positions.and_then(|ps| ps.first().copied()).unwrap_or_else(|| transport.position());
+            let (r0, step) = state.ride(m.owner, at, if moving { n } else { 0 }).unwrap_or((1.0, 0.0));
             for i in 0..n {
-                left[i] += l[i] * gl;
-                right[i] += r[i] * gr;
+                let g = r0 + step * i as f32;
+                left[i] += l[i] * gl * g;
+                right[i] += r[i] * gr * g;
+            }
+        }
+    }
+}
+
+/// Lets go of every key of the part a keyboard track holds, at `at` in the block.
+fn release(live: &mut crate::instrument::Live, at: u32) {
+    for w in 0..2 {
+        while live.held[w] != 0 {
+            let b = live.held[w].trailing_zeros();
+            live.held[w] &= live.held[w] - 1;
+            if live.events.len() < crate::instrument::MAX_EVENTS {
+                live.events.push(aquafire_studio_plugins::Event::key(at, (w as u32 * 64 + b) as u8, 0));
             }
         }
     }
@@ -149,10 +235,14 @@ fn render_midi_offline(state: &RenderState, start: u64, end: u64, block: usize) 
         if m.gain == 0.0 {
             continue;
         }
-        let mut inst = match aquafire_studio_plugins::open_kit(&m.kit, state.sample_rate, block, true) {
+        let opened = match &m.keys {
+            Some(k) => aquafire_studio_plugins::keys::open(k.synth, &k.sound, &k.set, state.sample_rate, true),
+            None => aquafire_studio_plugins::open_kit(&m.kit, state.sample_rate, block, true),
+        };
+        let mut inst = match opened {
             Ok(i) => i,
             Err(e) => {
-                log::warn!("bounce: {}: {e}", m.kit.display());
+                log::warn!("bounce: {}: {e}", m.keys.as_ref().map_or_else(|| m.kit.display().to_string(), |k| k.synth.label().to_string()));
                 continue;
             }
         };
@@ -168,19 +258,39 @@ fn render_midi_offline(state: &RenderState, start: u64, end: u64, block: usize) 
             events.clear();
             for k in m.notes_in(p0, p0 + c as u64) {
                 let (f, key, vel) = m.notes[k];
-                events.push(aquafire_studio_plugins::Event::drum((f - p0) as u32, key, vel));
+                events.push(if m.keys.is_some() { aquafire_studio_plugins::Event::key((f - p0) as u32, key, vel) } else { aquafire_studio_plugins::Event::drum((f - p0) as u32, key, vel) });
             }
             inst.run(&events, &mut l[i..i + c], &mut r[i..i + c]);
             i += c;
+        }
+        if m.tape.active()
+            && let Err(e) = crate::tape::run(&m.tape, state.sample_rate, &mut l, &mut r)
+        {
+            log::warn!("bounce: tape: {e}");
         }
         if m.eq.active() {
             let coefs = aquafire_studio_devices::dsp::eq_coefs(&m.eq, state.sample_rate as f32);
             aquafire_studio_devices::dsp::eq_run(&coefs, &mut l);
             aquafire_studio_devices::dsp::eq_run(&coefs, &mut r);
         }
+        if m.post.active() {
+            let mut both = vec![std::mem::take(&mut l), std::mem::take(&mut r)];
+            m.post.run(state.sample_rate, &mut both);
+            r = both.pop().unwrap_or_default();
+            l = both.pop().unwrap_or_default();
+        }
         let (gl, gr) = (m.gain * m.pan[0], m.gain * m.pan[1]);
-        l.iter_mut().for_each(|v| *v *= gl);
-        r.iter_mut().for_each(|v| *v *= gr);
+        let rides = state.rides.get(m.owner).filter(|r| !r.0.is_empty());
+        for (k, (a, b)) in l.chunks_mut(256).zip(r.chunks_mut(256)).enumerate() {
+            let p = start + k as u64 * 256;
+            let (r0, r1) = rides.map_or((1.0, 1.0), |r| (r.at(p), r.at(p + a.len() as u64)));
+            let step = (r1 - r0) / a.len() as f32;
+            for (i, (x, y)) in a.iter_mut().zip(b.iter_mut()).enumerate() {
+                let g = r0 + step * i as f32;
+                *x *= gl * g;
+                *y *= gr * g;
+            }
+        }
         out.push((m.owner, l, r));
     }
     out
@@ -344,8 +454,12 @@ pub fn render_offline(state: &RenderState, start: u64, end: u64, limit: bool, pr
         let c = BLOCK.min(n - i);
         let (l, r) = (&mut left[i..i + c], &mut right[i..i + c]);
         mix_tracks(state, start + i as u64, l, r, None, Pick::All);
+        let stats = state.master.as_ref().and_then(|m| m.process(state.master_gain, state.sample_rate, l, r));
+        let g = if stats.is_some() { 1.0 } else { state.master_gain };
+        // The master's limiter already holds its ceiling: the safety limiter stays out of it.
+        let limit = limit && !stats.is_some_and(|s| s.limited);
         for (a, b) in l.iter_mut().zip(r.iter_mut()) {
-            let (x, y) = (*a * state.master_gain, *b * state.master_gain);
+            let (x, y) = (*a * g, *b * g);
             if x.abs() > 1.0 || y.abs() > 1.0 {
                 overs += 1;
             }
@@ -367,6 +481,7 @@ pub(crate) fn mix_tracks(state: &RenderState, p0: u64, left: &mut [f32], right: 
         }
         let ch = &t.audio.channels;
         let (l_src, r_src) = (&ch[0], ch.get(1).unwrap_or(&ch[0]));
+        let ride = state.ride(t.owner, p0, left.len());
         for c in &t.clips {
             let (a, b) = (p0.max(c.start), p1.min(c.start + c.len));
             if a >= b {
@@ -382,6 +497,9 @@ pub(crate) fn mix_tracks(state: &RenderState, p0: u64, left: &mut [f32], right: 
                     g *= (p.g0 + p.step * (f - p0) as f32).max(0.0);
                 }
                 g *= c.fade_gain(k);
+                if let Some((r0, step)) = ride {
+                    g *= r0 + step * (f - p0) as f32;
+                }
                 let s = (c.src + k) as usize;
                 let i = (f - p0) as usize;
                 if let Some(&x) = l_src.get(s) {
@@ -433,6 +551,12 @@ pub struct Transport {
     overs: AtomicU64,
     /// Peak of the master output since the UI last read it, in 1/10000ths of full scale.
     peak: AtomicU64,
+    /// The most the master's limiter turned the mix down since the UI last read it (f32 bits,
+    /// dB), and the loudness of the last 3 s (f32 bits, LUFS; 0 bits = not measured yet).
+    reduction: AtomicU32,
+    /// The same for the master's compressor.
+    squeeze: AtomicU32,
+    lufs: AtomicU32,
     /// App (listening) volume as f32 bits of its attenuation in dB, so the all-zero default is
     /// 0 dB. It is applied after the meter and the safety limiter: it changes what you hear and
     /// nothing else, never the mix, the meter or a bounce.
@@ -539,6 +663,21 @@ impl Transport {
     /// Master peak (0..1) since the last call; resets it.
     pub fn take_peak(&self) -> f32 {
         self.peak.swap(0, Ordering::Relaxed) as f32 / 10_000.0
+    }
+    /// The most the master's limiter turned the mix down since the last call, dB; resets it.
+    pub fn take_reduction_db(&self) -> f32 {
+        f32::from_bits(self.reduction.swap(0, Ordering::Relaxed))
+    }
+    /// The most the master's compressor turned the mix down since the last call, dB; resets it.
+    pub fn take_squeeze_db(&self) -> f32 {
+        f32::from_bits(self.squeeze.swap(0, Ordering::Relaxed))
+    }
+    /// Loudness of the last 3 s of the master's output, LUFS (None until something has played).
+    pub fn lufs(&self) -> Option<f32> {
+        match self.lufs.load(Ordering::Relaxed) {
+            0 => None,
+            b => Some(f32::from_bits(b)),
+        }
     }
     /// App volume in dB (0 = full, [`VOLUME_OFF_DB`] or lower = silent).
     pub fn volume_db(&self) -> f32 {
@@ -1058,12 +1197,24 @@ fn master(state: &RenderState, transport: &Transport, left: &mut [f32], right: &
     transport.volume_applied_cut.store((1.0 - target).to_bits(), Ordering::Relaxed);
     let mut overs = 0u64;
     let mut block_peak = 0.0f32;
+    let stats = state.master.as_ref().and_then(|m| m.process(state.master_gain, state.sample_rate, left, right));
+    let g = if stats.is_some() { 1.0 } else { state.master_gain };
+    let limited = stats.is_some_and(|s| s.limited);
+    if let Some(st) = stats {
+        transport.lufs.store(st.lufs.to_bits(), Ordering::Relaxed);
+        if st.squeeze_db > f32::from_bits(transport.squeeze.load(Ordering::Relaxed)) {
+            transport.squeeze.store(st.squeeze_db.to_bits(), Ordering::Relaxed);
+        }
+        if st.reduction_db > f32::from_bits(transport.reduction.load(Ordering::Relaxed)) {
+            transport.reduction.store(st.reduction_db.to_bits(), Ordering::Relaxed);
+        }
+    }
     for i in 0..n {
-        let (l, r) = (left[i] * state.master_gain, right[i] * state.master_gain);
+        let (l, r) = (left[i] * g, right[i] * g);
         if l.abs() > 1.0 || r.abs() > 1.0 {
             overs += 1;
         }
-        let (l, r) = (safety(l), safety(r));
+        let (l, r) = if limited { (l, r) } else { (safety(l), safety(r)) };
         block_peak = block_peak.max(l.abs()).max(r.abs());
         vol += vol_step;
         left[i] = l * vol;
@@ -1084,14 +1235,37 @@ mod tests {
 
     fn state(frames: usize) -> RenderState {
         let audio = Arc::new(Audio { sample_rate: 48_000, channels: vec![vec![0.5; frames], vec![0.25; frames]] });
-        RenderState { sample_rate: 48_000, length_frames: frames as u64, master_gain: 1.0, tracks: vec![RenderTrack { audio, gain: 0.5, clips: vec![RenderClip::whole(frames as u64)], owner: 0, pan: [1.0, 1.0] }], click: None, ..Default::default() }
+        RenderState { master: None, sample_rate: 48_000, length_frames: frames as u64, master_gain: 1.0, tracks: vec![RenderTrack { audio, gain: 0.5, clips: vec![RenderClip::whole(frames as u64)], owner: 0, pan: [1.0, 1.0] }], click: None, ..Default::default() }
     }
 
     /// A ramp, so where the read head is can be told from the sample values.
+    #[test]
+    fn a_ride_moves_a_tracks_level_through_the_song() {
+        let mut s = state(48_000);
+        // Full level to 0.25 s, down to −20 dB by 0.5 s, silent from 0.75 s.
+        let strip = aquafire_studio_model::Strip { rides: [(0.25, 0.0), (0.5, -20.0), (0.74, -20.0), (0.75, -60.0)].map(|(t_s, db)| aquafire_studio_model::Ride { t_s, db }).to_vec(), ..Default::default() };
+        s.rides = vec![Rides::new(&strip, 48_000)];
+        let plain = state(48_000);
+        let at = |s: &RenderState, f: u64| {
+            let (mut l, mut r) = ([0.0f32; 64], [0.0f32; 64]);
+            mix_tracks(s, f, &mut l, &mut r, None, Pick::All);
+            l.iter().map(|v| v.abs()).fold(0.0f32, f32::max)
+        };
+        assert_eq!(at(&s, 4_800), at(&plain, 4_800));
+        // Half way down in dB is −10 dB.
+        let mid = at(&s, 18_000 - 32) / at(&plain, 18_000);
+        assert!((mid - 0.316).abs() < 0.02, "{mid}");
+        let low = at(&s, 30_000) / at(&plain, 30_000);
+        assert!((low - 0.1).abs() < 0.005, "{low}");
+        assert_eq!(at(&s, 40_000), 0.0);
+        // A track without rides is not touched by another's.
+        assert_eq!(s.ride(1, 0, 64), None);
+    }
+
     fn ramp_state(frames: usize) -> RenderState {
         let ch: Vec<f32> = (0..frames).map(|i| i as f32 / frames as f32).collect();
         let audio = Arc::new(Audio { sample_rate: 48_000, channels: vec![ch.clone(), ch] });
-        RenderState { sample_rate: 48_000, length_frames: frames as u64, master_gain: 1.0, tracks: vec![RenderTrack { audio, gain: 1.0, clips: vec![RenderClip::whole(frames as u64)], owner: 0, pan: [1.0, 1.0] }], ..Default::default() }
+        RenderState { master: None, sample_rate: 48_000, length_frames: frames as u64, master_gain: 1.0, tracks: vec![RenderTrack { audio, gain: 1.0, clips: vec![RenderClip::whole(frames as u64)], owner: 0, pan: [1.0, 1.0] }], ..Default::default() }
     }
 
     #[test]
@@ -1145,7 +1319,7 @@ mod tests {
         let frames = 480_000;
         let ch: Vec<f32> = (0..frames).map(|i| (2.0 * std::f64::consts::PI * 440.0 * i as f64 / 48_000.0).sin() as f32 * 0.5).collect();
         let audio = Arc::new(Audio { sample_rate: 48_000, channels: vec![ch.clone(), ch] });
-        let s = RenderState { sample_rate: 48_000, length_frames: frames as u64, master_gain: 1.0, tracks: vec![RenderTrack { audio, gain: 1.0, clips: vec![RenderClip::whole(frames as u64)], owner: 0, pan: [1.0, 1.0] }], ..Default::default() };
+        let s = RenderState { master: None, sample_rate: 48_000, length_frames: frames as u64, master_gain: 1.0, tracks: vec![RenderTrack { audio, gain: 1.0, clips: vec![RenderClip::whole(frames as u64)], owner: 0, pan: [1.0, 1.0] }], ..Default::default() };
         // `every`: the UI sends a new playhead every that many blocks, the way a drag arrives
         // (one jump per screen frame, or per pixel when moving slowly).
         for (speed, dir, every) in [(0.6, 1i64, 1), (2.0, 1, 1), (1.0, -1, 1), (1.0, 1, 3), (0.5, 1, 6)] {
@@ -1325,7 +1499,7 @@ mod tests {
     fn safety_limiter_never_exceeds_full_scale_and_counts_overs() {
         let audio = Arc::new(Audio { sample_rate: 48_000, channels: vec![vec![0.9; 256], vec![-0.9; 256]] });
         // Two loud tracks: 1.8 before the limiter.
-        let s = RenderState { sample_rate: 48_000, length_frames: 256, master_gain: 1.0, tracks: vec![RenderTrack { audio: audio.clone(), gain: 1.0, clips: vec![RenderClip::whole(256)], owner: 0, pan: [1.0, 1.0] }, RenderTrack { audio, gain: 1.0, clips: vec![RenderClip::whole(256)], owner: 1, pan: [1.0, 1.0] }], click: None, ..Default::default() };
+        let s = RenderState { master: None, sample_rate: 48_000, length_frames: 256, master_gain: 1.0, tracks: vec![RenderTrack { audio: audio.clone(), gain: 1.0, clips: vec![RenderClip::whole(256)], owner: 0, pan: [1.0, 1.0] }, RenderTrack { audio, gain: 1.0, clips: vec![RenderClip::whole(256)], owner: 1, pan: [1.0, 1.0] }], click: None, ..Default::default() };
         let t = Transport::default();
         t.set_playing(true);
         let (mut l, mut r) = (vec![0.0; 64], vec![0.0; 64]);
@@ -1447,7 +1621,7 @@ mod tests {
         let ch: Vec<f32> = (0..frames).map(|i| (2.0 * std::f64::consts::PI * 440.0 * i as f64 / 48_000.0).sin() as f32 * 0.5).collect();
         let audio = Arc::new(Audio { sample_rate: 48_000, channels: vec![ch.clone(), ch] });
         for speed in [0.5, 0.75, 0.9] {
-            let s = RenderState { sample_rate: 48_000, length_frames: frames as u64, master_gain: 1.0, tracks: vec![RenderTrack { audio: audio.clone(), gain: 1.0, clips: vec![RenderClip::whole(frames as u64)], owner: 0, pan: [1.0, 1.0] }], speed, ..Default::default() };
+            let s = RenderState { master: None, sample_rate: 48_000, length_frames: frames as u64, master_gain: 1.0, tracks: vec![RenderTrack { audio: audio.clone(), gain: 1.0, clips: vec![RenderClip::whole(frames as u64)], owner: 0, pan: [1.0, 1.0] }], speed, ..Default::default() };
             let t = Transport::default();
             t.locate(100_000);
             t.set_playing(true);

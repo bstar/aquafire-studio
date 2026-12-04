@@ -7,6 +7,10 @@
 pub mod drumgizmo;
 pub mod drummix;
 pub mod kit;
+pub mod keys;
+pub mod synth;
+pub mod vitrum;
+pub mod tape;
 pub mod window;
 
 pub use drumgizmo::DrumGizmo;
@@ -30,6 +34,11 @@ impl Event {
         Event { at, data: if vel == 0 { [0xa9, key & 0x7f, 127] } else { [0x99, key & 0x7f, vel.min(127)] } }
     }
 
+    /// A keyboard note as the engine keeps it: down at `vel` 1–127, up at `vel` 0.
+    pub fn key(at: u32, key: u8, vel: u8) -> Event {
+        Event { at, data: if vel == 0 { [0x80, key & 0x7f, 0] } else { [0x90, key & 0x7f, vel.min(127)] } }
+    }
+
     /// Whether this stops a drum instead of hitting it.
     pub fn is_choke(&self) -> bool {
         self.data[0] & 0xf0 == 0xa0
@@ -47,6 +56,10 @@ pub trait Instrument: Send {
     fn mix_control(&self) -> Option<std::sync::Arc<drummix::Control>> {
         None
     }
+
+    /// Moves one of a keyboard's controls ([`keys::knobs`], by index) from the next block on.
+    /// Realtime-safe.
+    fn tweak(&mut self, _knob: u16, _value: f32) {}
 
     /// What its own window needs, if it has one (see [`window`]).
     fn ui(&self) -> Option<UiTarget> {

@@ -221,7 +221,7 @@ pub fn import_zip(zip_path: &Path, album_dir: &Path) -> Result<(PathBuf, Song), 
             midi: None,
             tab: None,
             tone: None,
-            eq: Default::default(),
+            eq: Default::default(), tape: Default::default(), strip: Default::default(),
         });
     }
     tracks.sort_by_key(|t| (t.role.order(), t.name.clone()));
@@ -245,9 +245,11 @@ pub fn import_zip(zip_path: &Path, album_dir: &Path) -> Result<(PathBuf, Song), 
         click: Click::default(),
         notes: Vec::new(),
         master_db: -6.0,
+        master: Default::default(),
         practice: Default::default(),
         groups: Vec::new(),
         tempo_sections: Vec::new(),
+            reverb: Default::default(),
     };
     song.save(&song_dir)?;
     Ok((song_dir, song))

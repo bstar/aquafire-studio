@@ -22,6 +22,69 @@ pub const NONE: u64 = u64::MAX;
 /// the bits are the song frame it stands for, just before where the pass starts.
 pub const LEAD: u64 = 1 << 62;
 
+/// Where the notes played on a MIDI track belong in the song, including the ones played a
+/// little before the pass starts (coming in early on the first beat): those are kept, not
+/// dropped. A note in the take's lead-in lands just before the start, where it was played; one
+/// played in the last moments of a count-in that has no room before it (the pass starts at the
+/// top of the song) lands on the start.
+pub struct MidiPlacer {
+    clock: u64,
+    /// Notes played with no song position yet: (clock, key, velocity).
+    waiting: [(u64, u8, u8); 16],
+    n: usize,
+    /// How long before the start still counts as coming in early, in frames.
+    window: u64,
+}
+
+impl MidiPlacer {
+    pub fn new(sample_rate: u32) -> MidiPlacer {
+        MidiPlacer { clock: 0, waiting: [(0, 0, 0); 16], n: 0, window: sample_rate as u64 / 4 }
+    }
+
+    /// Not recording: nothing waits for the next take.
+    pub fn idle(&mut self) {
+        self.n = 0;
+    }
+
+    /// One block: `positions` per frame (see [`LEAD`], [`NONE`]), the notes played in it as
+    /// (frame in the block, key, velocity; 0 is a key coming up), and the round trip to take
+    /// off. `emit` gets (song frame, key, velocity). Allocates nothing.
+    pub fn block(&mut self, positions: &[u64], events: impl Iterator<Item = (usize, u8, u8)>, latency: u64, mut emit: impl FnMut(u64, u8, u8)) {
+        let first = positions.iter().position(|p| *p < LEAD);
+        for (at, key, vel) in events {
+            let p = positions.get(at).copied().unwrap_or(NONE);
+            if p != NONE {
+                emit((p & !LEAD).saturating_sub(latency), key, vel);
+            } else if first.is_some_and(|f| f < at) {
+                // The song stopped or wrapped inside this block: not a note of the take.
+            } else if vel > 0 && self.n < self.waiting.len() {
+                self.waiting[self.n] = (self.clock + at as u64, key, vel);
+                self.n += 1;
+            } else if vel == 0 {
+                // Let go before the start: it was not coming in early.
+                let mut kept = 0;
+                for i in 0..self.n {
+                    if self.waiting[i].1 != key {
+                        self.waiting[kept] = self.waiting[i];
+                        kept += 1;
+                    }
+                }
+                self.n = kept;
+            }
+        }
+        if let Some(f) = first {
+            let now = self.clock + f as u64;
+            for (t, key, vel) in &self.waiting[..self.n] {
+                if now - t <= self.window {
+                    emit(positions[f], *key, *vel);
+                }
+            }
+            self.n = 0;
+        }
+        self.clock += positions.len() as u64;
+    }
+}
+
 /// Passes shorter than this are dropped (a stop just after a loop wrap).
 const MIN_TAKE_S: f64 = 0.5;
 
@@ -397,5 +460,25 @@ mod tests {
             assert_eq!(t.audio.channels[0][200], 500.0);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_note_played_just_before_the_start_is_kept() {
+        let mut out = Vec::new();
+        // A lead-in before frame 1000: the note is where it was played, before the start.
+        let mut m = MidiPlacer::new(48_000);
+        let ps: Vec<u64> = (900..1000u64).map(|p| p | LEAD).chain(1000..1100).collect();
+        m.block(&ps, [(50, 60, 100), (150, 62, 90), (160, 60, 0)].into_iter(), 10, |f, k, v| out.push((f, k, v)));
+        assert_eq!(out, [(940, 60, 100), (1040, 62, 90), (1050, 60, 0)]);
+        // No room before the start (the top of the song): early notes land on it; a note
+        // played long before, or let go before the start, does not.
+        let mut m = MidiPlacer::new(48_000);
+        out.clear();
+        m.block(&[NONE; 48_000], [(100, 40, 100), (200, 41, 100), (300, 41, 0)].into_iter(), 10, |f, k, v| out.push((f, k, v)));
+        m.block(&[NONE; 480], [(100, 64, 100), (200, 65, 80)].into_iter(), 10, |f, k, v| out.push((f, k, v)));
+        assert!(out.is_empty());
+        let ps: Vec<u64> = [NONE; 100].into_iter().chain(0..380).collect();
+        m.block(&ps, [(50, 67, 70), (300, 64, 0)].into_iter(), 10, |f, k, v| out.push((f, k, v)));
+        assert_eq!(out, [(190, 64, 0), (0, 64, 100), (0, 65, 80), (0, 67, 70)]);
     }
 }

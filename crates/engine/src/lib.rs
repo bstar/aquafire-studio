@@ -10,6 +10,8 @@
 
 pub mod bounce;
 mod eq;
+pub mod master;
+pub mod tape;
 pub mod focus;
 pub mod instrument;
 pub mod live;
@@ -62,6 +64,13 @@ pub enum Who {
 pub enum Pos {
     Bar(f64),
     At(String),
+}
+
+/// One point of a volume ride: where, and the level there in dB on top of the fader.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RidePoint {
+    pub at: Pos,
+    pub db: f32,
 }
 
 impl From<f64> for Pos {
@@ -203,8 +212,9 @@ pub struct NoteIn {
     pub vel: u8,
     #[serde(default)]
     pub nudge_ms: f32,
-    /// Seconds after the hit that a hand stops the drum; 0 lets it ring.
-    #[serde(default)]
+    /// Seconds after the hit that a hand stops the drum; 0 lets it ring. On a keyboard track:
+    /// how long the key is held (0: half a beat).
+    #[serde(default, alias = "len_s")]
     pub stop_s: f64,
 }
 
@@ -258,6 +268,64 @@ pub enum Command {
     NudgeBar1 { ms: f64 },
     /// Set a track's level in dB (0 is unity).
     SetGain { track: String, db: f32 },
+    /// A track's volume rides (automation): its level changing through the song, on top of its
+    /// fader. `points` replaces all of them (none: no rides). Between two points the level
+    /// moves in a straight line; before the first and after the last it holds. −60 dB is
+    /// silence, +12 the most. `stroke`: edits with the same number join into one undo step.
+    SetRides {
+        track: String,
+        points: Vec<RidePoint>,
+        #[serde(default)]
+        stroke: Option<u64>,
+    },
+    /// One ride on a stretch of a track, leaving the rest as it was: from `from_db` (left out:
+    /// the level it has there) to `to_db`. A fade out is `to_db` −60; a part pulled down for a
+    /// section is the same level at both ends.
+    RideVolume {
+        track: String,
+        from: Pos,
+        to: Pos,
+        #[serde(default)]
+        from_db: Option<f32>,
+        to_db: f32,
+    },
+    /// A track's compressor, after its EQ and before its fader: evens out loud and soft.
+    SetCompressor {
+        track: String,
+        #[serde(default)]
+        on: Option<bool>,
+        #[serde(default)]
+        threshold_db: Option<f32>,
+        #[serde(default)]
+        ratio: Option<f32>,
+        #[serde(default)]
+        attack_ms: Option<f32>,
+        #[serde(default)]
+        release_ms: Option<f32>,
+        #[serde(default)]
+        makeup_db: Option<f32>,
+    },
+    /// How much of a track goes to the song's reverb, dB (−40 to +6); `db` left out: none.
+    SetSend {
+        track: String,
+        #[serde(default)]
+        db: Option<f32>,
+    },
+    /// The song's reverb, which every track's send feeds: `kind` room, plate, hall, chamber or
+    /// gated; `decay_s` 0.2–8; `predelay_ms` 0–120; `tone` 0 dark … 1 bright; `level_db` its
+    /// return level.
+    SetReverb {
+        #[serde(default)]
+        kind: Option<String>,
+        #[serde(default)]
+        decay_s: Option<f32>,
+        #[serde(default)]
+        predelay_ms: Option<f32>,
+        #[serde(default)]
+        tone: Option<f32>,
+        #[serde(default)]
+        level_db: Option<f32>,
+    },
     /// Set a track's left/right position: −1 hard left, 0 centre, +1 hard right.
     SetPan { track: String, pan: f32 },
     /// A track's parametric EQ (any kind of track), after everything else the track does and
@@ -288,6 +356,40 @@ pub enum Command {
         #[serde(default)]
         clear: bool,
     },
+    /// A track's tape machine (any kind of track): the track printed to analogue tape, before
+    /// its EQ. `on` switches it. `drive` 0–1 (how hard the track hits the tape), `saturation`
+    /// 0–1, `bias` 0–1 (low is gritty, high is clean), `speed_ips` 7.5, 15 or 30 (slower is
+    /// darker and fuller), `warmth` 0–1 (how much top the tape takes away), `wow` and `flutter`
+    /// 0–1 (pitch drift and shimmer), `hiss` 0–1 (tape noise: 0 none, 0.5 about −57 dB, 1 about
+    /// −36 dB), `mix` 0–1, `level_db` ±12. The level is matched to what
+    /// went in, so only `level_db` changes loudness. `reset` puts every knob back first.
+    SetTape {
+        track: String,
+        #[serde(default)]
+        on: Option<bool>,
+        #[serde(default)]
+        drive: Option<f32>,
+        #[serde(default)]
+        saturation: Option<f32>,
+        #[serde(default)]
+        bias: Option<f32>,
+        #[serde(default)]
+        speed_ips: Option<f32>,
+        #[serde(default)]
+        warmth: Option<f32>,
+        #[serde(default)]
+        wow: Option<f32>,
+        #[serde(default)]
+        flutter: Option<f32>,
+        #[serde(default)]
+        hiss: Option<f32>,
+        #[serde(default)]
+        mix: Option<f32>,
+        #[serde(default)]
+        level_db: Option<f32>,
+        #[serde(default)]
+        reset: bool,
+    },
     SetMute { track: String, on: bool },
     SetSolo { track: String, on: bool },
     /// Replace all sections. Bars are 1-based; `end_bar` is exclusive; sections must not overlap.
@@ -310,6 +412,36 @@ pub enum Command {
     DeleteSection { name: String, #[serde(default)] then: SectionGap },
     /// Set the master level in dB (default -6 for headroom; the master has a safety limiter).
     SetMasterGain { db: f32 },
+    /// The master's compressor, after the master EQ (`set_eq` with track "master") and before
+    /// the master level and the limiter: `on`, `threshold_db` −40–0, `ratio` 1–10, `attack_ms`
+    /// 1–100, `release_ms` 50–1000, `makeup_db` 0–12. Only what is given changes.
+    /// (The limiter:) `on`, `push_db` 0–18 (turns the mix up into the ceiling: louder), `ceiling_db`
+    /// −6–0 (the loudest the output gets), `release_ms` 20–1000. Only what is given changes.
+    SetMasterCompressor {
+        #[serde(default)]
+        on: Option<bool>,
+        #[serde(default)]
+        threshold_db: Option<f32>,
+        #[serde(default)]
+        ratio: Option<f32>,
+        #[serde(default)]
+        attack_ms: Option<f32>,
+        #[serde(default)]
+        release_ms: Option<f32>,
+        #[serde(default)]
+        makeup_db: Option<f32>,
+    },
+    /// The master's limiter, last in the master section: see `SetMasterCompressor` for the order.
+    SetMasterLimiter {
+        #[serde(default)]
+        on: Option<bool>,
+        #[serde(default)]
+        push_db: Option<f32>,
+        #[serde(default)]
+        ceiling_db: Option<f32>,
+        #[serde(default)]
+        release_ms: Option<f32>,
+    },
     /// Turn the click on or off.
     SetClick { on: bool },
     SetClickGain { db: f32 },
@@ -409,6 +541,18 @@ pub enum Command {
     /// Record: adds an empty track at the right and arms it. `kind` is guitar (default), bass,
     /// vocal or drums (a MIDI track played by a DrumGizmo kit).
     AddTrack { name: String, #[serde(default)] kind: Option<String> },
+    /// A copy of a track, placed right after it (in the same group). Whole: everything it has
+    /// (its clips and file, its takes, whose files are copied so the two stay independent,
+    /// its notes, and every setting). With `settings_only`: an empty track of the same kind
+    /// with the same level, pan, tone, tape, EQ and instrument, and nothing recorded. `name`
+    /// is the new track's name ("<name> 2" when left out). One undo step.
+    DuplicateTrack {
+        track: String,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        settings_only: bool,
+    },
     /// Rename a track.
     RenameTrack { track: String, name: String },
     /// Remove a track from the song (its files stay on disk, so undo brings it back).
@@ -457,6 +601,31 @@ pub enum Command {
     /// Drums: the kit a drum track plays, by name ("CrocellKit") or drumkit XML path. Kits live
     /// in ~/Music/Aquafire Studio/kits.
     SetKit { track: String, kit: String },
+    /// Keys: what a keyboard track plays. `synth` is organ (a tonewheel organ with a rotary
+    /// speaker), obxf (an analogue polysynth) or surge (a big hybrid synth); `sound` is one of
+    /// that synth's sounds by name (part of a name finds it); `set` moves its controls, by id
+    /// ({"upper.drawbar8": 6, "rotary.speed-preset": 2}); `reset` puts every control back to
+    /// the sound's own. A new synth or sound drops the controls set before. List sounds and
+    /// controls with the keys_sounds and keys_controls commands.
+    SetKeys {
+        track: String,
+        #[serde(default)]
+        synth: Option<String>,
+        #[serde(default)]
+        sound: Option<String>,
+        #[serde(default)]
+        set: Option<std::collections::BTreeMap<String, f32>>,
+        #[serde(default)]
+        reset: bool,
+    },
+    /// Keys: save what a keyboard track plays (its synth, sound and every control moved) as a
+    /// keyboard preset called `name`, shared by the album's songs. A name already saved is
+    /// overwritten. Surge XT and Odin 2 keep their settings in their own window: not for them.
+    SaveKeysPreset { track: String, name: String },
+    /// Keys: a saved keyboard preset onto a keyboard track (one undo step).
+    OpenKeysPreset { track: String, name: String },
+    /// Keys: remove a saved keyboard preset (tracks that play it keep their sound).
+    DeleteKeysPreset { name: String },
     /// Drums: save a drum track's kit (with its version) and mix as a kit profile called
     /// `name`, shared by the album's songs. A name already saved is overwritten.
     SaveKitProfile { track: String, name: String },
@@ -681,6 +850,29 @@ pub enum Command {
         #[serde(default)]
         stroke: Option<u32>,
     },
+    /// Quantize: the notes of a drum or keyboard track moved onto the grid for real (unlike
+    /// `Straighten`, which keeps them sounding where they were). `grid` 1/4, 1/8, 1/16
+    /// (default), 1/32, 1/8T, 1/16T; `strength` 0–1 (default 1: all the way); `lengths`: held
+    /// notes also get a whole number of steps; no bars: the whole track.
+    Quantize {
+        track: String,
+        #[serde(default)]
+        grid: Option<String>,
+        #[serde(default)]
+        strength: Option<f32>,
+        #[serde(default)]
+        lengths: Option<bool>,
+        #[serde(default)]
+        from_bar: Option<f64>,
+        #[serde(default)]
+        to_bar: Option<f64>,
+    },
+    /// How long keys are held, in beats, for the notes named (a keyboard track).
+    SetNoteLength {
+        track: String,
+        notes: Vec<NoteAt>,
+        beats: f64,
+    },
     /// Drums: how hard hits are played. `vel` sets it (1–127); `by` adds to it.
     SetVelocity {
         track: String,
@@ -849,8 +1041,6 @@ pub enum Command {
     /// `boost.on|level_db|tight_hz|mid_db`, `phaser.on|rate_hz|depth|feedback|mix`,
     /// `pedal.on|input_db|output_db|level`, `amp.on|input_db|output_db|level` (level is
     /// `raw`, `normalized` or `calibrated`), `eq.on|low_cut_hz|bass_db|mid_db|mid_hz|treble_db|high_cut_hz`,
-    /// `tube.on|drive_db|bias|sag|body_db|mix|kind` (the tube power stage after the EQ: drive 0..24 dB,
-    /// bias 0 smooth..1 gritty, sag 0..1, body 0..12 dB of low resonance, mix 0..1),
     /// `cab.on|blend` (0 = IR A, 1 = IR B), `spread.on|width|time_ms|drift|tone_hz` (the analog
     /// spreader: width 0..1, time 5..40 ms, drift 0..1), `delay.on|beats|feedback|mix|high_cut_hz` (beats:
     /// 0.75 is a dotted eighth), `reverb.on|size|damping|mix`, `favourite`, `notes`. Tone
@@ -1021,12 +1211,16 @@ pub struct Engine {
     takes: HashMap<(u32, u32), Arc<Audio>>,
     /// The track Record records onto.
     armed: Option<u32>,
+    /// The track picked in the app: a MIDI keyboard plays it when it is a MIDI track.
+    picked: Option<u32>,
     /// The track whose tone is in use ([`Command::TrackTone`]).
     tone_track: Option<u32>,
     /// Takes played through their track's tone ([`reamp`]).
     reamp: reamp::Reamp,
     /// Tracks' audio through their EQ.
     eq: std::sync::Mutex<eq::EqCache>,
+    /// The master's filters, limiter and meter as they run during playback.
+    master_run: Arc<std::sync::Mutex<master::Chain>>,
     recorder: Option<record::Recorder>,
     rec: Option<Recording>,
     /// Record mode is showing: the count-in applies there too.
@@ -1150,9 +1344,11 @@ impl Engine {
             comparing: false,
             takes: HashMap::new(),
             armed: None,
+            picked: None,
             tone_track: None,
             reamp: reamp::Reamp::new(),
             eq: Default::default(),
+            master_run: Default::default(),
             recorder: None,
             rec: None,
             record_mode: false,
@@ -1211,6 +1407,12 @@ impl Engine {
 
     /// The audio thread's side of MIDI recording: it pushes (song frame, key, velocity) for
     /// each note played while recording.
+    /// The notes played so far in the take being recorded on a MIDI track (a key still held
+    /// has no length yet); empty when not recording.
+    pub fn recording_notes(&self) -> &[Note] {
+        if self.rec.is_some() { &self.midi_take } else { &[] }
+    }
+
     pub fn midi_capture(&mut self) -> rtrb::Producer<(u64, u8, u8)> {
         let (tx, rx) = rtrb::RingBuffer::new(4096);
         self.midi_in = Some(rx);
@@ -1232,7 +1434,7 @@ impl Engine {
     /// The kit a drum track plays.
     pub fn kit_of(&self, track: u32) -> Option<aquafire_studio_plugins::Kit> {
         let t = self.song.as_ref()?.track(track)?;
-        let aquafire_studio_model::Instrument::DrumGizmo { kit } = &t.midi.as_ref()?.instrument;
+        let kit = t.midi.as_ref()?.instrument.kit()?;
         let folder = kit.parent()?;
         aquafire_studio_plugins::kit::kits_in(folder).into_iter().find(|k| &k.file == kit)
     }
@@ -1241,18 +1443,40 @@ impl Engine {
     fn drum_track(&self, track: &str) -> Result<u32, Error> {
         let s = self.song.as_ref().ok_or(Error::NoSong)?;
         let id = Self::find_track(s, track)?;
-        if !s.track(id).is_some_and(|t| t.is_midi()) {
+        if !s.track(id).is_some_and(|t| t.is_drums()) {
             return Err(Error::Invalid(format!("{} is not a drum track", self.track_name(id))));
         }
         Ok(id)
     }
 
+    /// The drum or keyboard track called `track`, by id: one whose part is notes.
+    fn note_track(&self, track: &str) -> Result<u32, Error> {
+        let s = self.song.as_ref().ok_or(Error::NoSong)?;
+        let id = Self::find_track(s, track)?;
+        if !s.track(id).is_some_and(|t| t.is_midi()) {
+            return Err(Error::Invalid(format!("{} is not a drum or keyboard track", self.track_name(id))));
+        }
+        Ok(id)
+    }
+
+    /// The keyboard track called `track`, by id.
+    fn keys_track(&self, track: &str) -> Result<u32, Error> {
+        let s = self.song.as_ref().ok_or(Error::NoSong)?;
+        let id = Self::find_track(s, track)?;
+        if !s.track(id).is_some_and(|t| t.is_keys()) {
+            return Err(Error::Invalid(format!("{} is not a keyboard track (add one with add_track kind keys)", self.track_name(id))));
+        }
+        Ok(id)
+    }
+
+    /// The sound a new keyboard track starts on: the synth's first.
+    fn first_sound(k: aquafire_studio_model::KeysSynth) -> String {
+        aquafire_studio_plugins::keys::sounds(k).first().map(|s| s.id.clone()).unwrap_or_default()
+    }
+
     /// The mic channels of the kit a drum track plays, in order.
     fn kit_mics(&self, id: u32) -> Vec<String> {
-        let file = self.song.as_ref().and_then(|s| s.track(id)).and_then(|t| t.midi.as_ref()).map(|m| {
-            let aquafire_studio_model::Instrument::DrumGizmo { kit } = &m.instrument;
-            kit.clone()
-        });
+        let file = self.song.as_ref().and_then(|s| s.track(id)).and_then(|t| t.midi.as_ref()).and_then(|m| m.instrument.kit().cloned());
         file.and_then(|f| aquafire_studio_plugins::find_kits(&aquafire_studio_plugins::kits_dir()).into_iter().find(|k| k.file == f)).map(|k| k.channels.into_iter().take(aquafire_studio_model::KIT_MICS).collect()).unwrap_or_default()
     }
 
@@ -1543,7 +1767,7 @@ impl Engine {
             return publish;
         };
         self.focus_clips.retain(|id, (kit, _)| self.players.get(id).is_some_and(|p| p.kit == *kit));
-        let missing: Vec<(u32, PathBuf)> = self.players.iter().filter(|(id, p)| p.status() == instrument::Status::Ready && !self.focus_clips.contains_key(id)).map(|(id, p)| (*id, p.kit.clone())).collect();
+        let missing: Vec<(u32, PathBuf)> = self.players.iter().filter(|(_, p)| p.keys.is_none()).filter(|(id, p)| p.status() == instrument::Status::Ready && !self.focus_clips.contains_key(id)).map(|(id, p)| (*id, p.kit.clone())).collect();
         for (id, file) in missing {
             let folder = file.parent().map(Path::to_path_buf).unwrap_or_default();
             let kit = aquafire_studio_plugins::kit::kits_in(&folder).into_iter().find(|k| k.file == file).map(Ok).unwrap_or_else(|| aquafire_studio_plugins::read_kit(&file, None));
@@ -1673,10 +1897,18 @@ impl Engine {
         }
         if let Some(rx) = self.midi_in.as_mut() {
             let sr = self.song.as_ref().map_or(48_000.0, |s| s.sample_rate as f64);
-            let midi_rec = self.rec.is_some_and(|r| self.song.as_ref().and_then(|s| s.track(r.track)).is_some_and(|t| t.is_midi()));
+            let rec_track = self.rec.and_then(|r| self.song.as_ref().and_then(|s| s.track(r.track)));
+            let (midi_rec, keys_rec) = (rec_track.is_some_and(|t| t.is_midi()), rec_track.is_some_and(|t| t.is_keys()));
             while let Ok((f, key, vel)) = rx.pop() {
-                if midi_rec {
-                    self.midi_take.push(Note { t_s: f as f64 / sr, key, vel, len_s: 0.0, nudge_ms: 0.0 });
+                if !midi_rec {
+                    continue;
+                }
+                let t = f as f64 / sr;
+                if vel > 0 {
+                    self.midi_take.push(Note { t_s: t, key, vel, len_s: 0.0, nudge_ms: 0.0 });
+                } else if keys_rec && let Some(n) = self.midi_take.iter_mut().rev().find(|n| n.key == key && n.len_s == 0.0) {
+                    // A key coming up: how long it was held (drums take no notice of it).
+                    n.len_s = (t - n.t_s).max(0.02);
                 }
             }
         }
@@ -1888,6 +2120,10 @@ impl Engine {
                         let gain_of = match &cmd {
                             Command::SetGain { track, .. } => Some(format!("gain:{}", track.to_lowercase())),
                             Command::SetPan { track, .. } => Some(format!("pan:{}", track.to_lowercase())),
+                            Command::SetMasterGain { .. } => Some("master:gain".to_string()),
+                            Command::SetMasterCompressor { on: None, threshold_db, ratio, attack_ms, release_ms, makeup_db } => Some(format!("master:comp:{}{}{}{}{}", threshold_db.is_some(), ratio.is_some(), attack_ms.is_some(), release_ms.is_some(), makeup_db.is_some())),
+                            Command::SetMasterLimiter { on: None, push_db, ceiling_db, release_ms } => Some(format!("master:lim:{}{}{}", push_db.is_some(), ceiling_db.is_some(), release_ms.is_some())),
+                            Command::SetTape { track, on: None, drive, saturation, bias, speed_ips: None, warmth, wow, flutter, hiss, mix, level_db, reset: false } => Some(format!("tape:{}:{}{}{}{}{}{}{}{}{}", track.to_lowercase(), drive.is_some(), saturation.is_some(), bias.is_some(), warmth.is_some(), wow.is_some(), flutter.is_some(), hiss.is_some(), mix.is_some(), level_db.is_some())),
                             Command::SetEq { track, on: None, bands: None, band: Some(b), kind: None, band_on: None, remove: false, clear: false, .. } => Some(format!("eq:{}:{b}", track.to_lowercase())),
                             Command::SetDrumReverb { track, kind: None, amount, decay_s, predelay_ms, tone } => Some(format!("dverb:{}:{}{}{}{}", track.to_lowercase(), amount.is_some(), decay_s.is_some(), predelay_ms.is_some(), tone.is_some())),
                             Command::SetDrumShape { track, part, attack, sustain, ring_hz, ring_db, send, gate, squeeze } => Some(format!("dshape:{}:{}:{}{}{}{}{}{}{}", track.to_lowercase(), part.to_lowercase(), attack.is_some(), sustain.is_some(), ring_hz.is_some(), ring_db.is_some(), send.is_some(), gate.is_some(), squeeze.is_some())),
@@ -1895,8 +2131,15 @@ impl Engine {
                             Command::SetKitMic { track, mic, level: None, mute: None, solo: None, flip: None, pan: None, model: None, distance, position } if distance.is_some() || position.is_some() => Some(format!("dmic:{}:{}:place", track.to_lowercase(), mic.to_lowercase())),
                             Command::SetKitBus { track, drive, smash, room_m, width, room_size: None } => Some(format!("dbus:{}:{}{}{}{}", track.to_lowercase(), drive.is_some(), smash.is_some(), room_m.is_some(), width.is_some())),
                             Command::SetDrumMix { track, part, level, low, mid, high } => Some(format!("dmix:{}:{}:{}{}{}{}", track.to_lowercase(), part.to_lowercase(), level.is_some(), low.is_some(), mid.is_some(), high.is_some())),
+                            Command::SetClickGain { .. } => Some("click:db".to_string()),
+                            Command::SetRides { track, stroke: Some(k), .. } => Some(format!("rides:{}:{k}", track.to_lowercase())),
+                            Command::SetCompressor { track, on: None, threshold_db, ratio, attack_ms, release_ms, makeup_db } => Some(format!("comp:{}:{}{}{}{}{}", track.to_lowercase(), threshold_db.is_some(), ratio.is_some(), attack_ms.is_some(), release_ms.is_some(), makeup_db.is_some())),
+                            Command::SetSend { track, db: Some(_) } => Some(format!("send:{}", track.to_lowercase())),
+                            Command::SetReverb { kind: None, decay_s, predelay_ms, tone, level_db } => Some(format!("verb:{}{}{}{}", decay_s.is_some(), predelay_ms.is_some(), tone.is_some(), level_db.is_some())),
                             Command::EditNotes { track, stroke: Some(k), .. } => Some(format!("notes:{}:{k}", track.to_lowercase())),
                             Command::SetVelocity { track, .. } => Some(format!("vel:{}", track.to_lowercase())),
+                            Command::SetNoteLength { track, .. } => Some(format!("len:{}", track.to_lowercase())),
+                            Command::SetKeys { track, synth: None, sound: None, set: Some(m), reset: false } if m.len() == 1 => Some(format!("keys:{}:{}", track.to_lowercase(), m.keys().next().cloned().unwrap_or_default())),
                             Command::SetFeel { track, preset: None, .. } => Some(format!("feel:{}", track.to_lowercase())),
                             Command::SetGroup { group, db: Some(_), name: None, pan: None, mute: None, solo: None, folded: None } => Some(format!("gdb:{}", group.to_lowercase())),
                             Command::SetGroup { group, pan: Some(_), name: None, db: None, mute: None, solo: None, folded: None } => Some(format!("gpan:{}", group.to_lowercase())),
@@ -2157,35 +2400,42 @@ impl Engine {
                     return Err(Error::Invalid(format!("an EQ has at most {MAX_BANDS} bands")));
                 }
                 let (name, text) = self.edit(|s| {
-                    let id = Self::find_track(s, track)?;
-                    let t = s.track_mut(id).unwrap();
+                    // "master" is the mix's own EQ (unless a track has that name).
+                    let (eq, name) = match Self::find_track(s, track) {
+                        Err(_) if track.trim().eq_ignore_ascii_case("master") => (&mut s.master.eq, "Master".to_string()),
+                        r => {
+                            let t = s.track_mut(r?).unwrap();
+                            let name = t.name.clone();
+                            (&mut t.eq, name)
+                        }
+                    };
                     if *clear {
-                        t.eq.bands.clear();
+                        eq.bands.clear();
                     }
                     if let Some(b) = bands {
-                        t.eq.bands = b.iter().map(|b| b.clamped()).collect();
+                        eq.bands = b.iter().map(|b| b.clamped()).collect();
                     }
                     if let Some(v) = on {
-                        t.eq.on = *v;
+                        eq.on = *v;
                     }
                     if let Some(n) = band {
                         let n = *n;
-                        if n == 0 || n > t.eq.bands.len() + 1 {
-                            return Err(Error::Invalid(format!("{} has {} EQ bands: band is 1 to {}", t.name, t.eq.bands.len(), (t.eq.bands.len() + 1).min(MAX_BANDS))));
+                        if n == 0 || n > eq.bands.len() + 1 {
+                            return Err(Error::Invalid(format!("{} has {} EQ bands: band is 1 to {}", name, eq.bands.len(), (eq.bands.len() + 1).min(MAX_BANDS))));
                         }
                         if *remove {
-                            if n > t.eq.bands.len() {
-                                return Err(Error::Invalid(format!("{} has no EQ band {n}", t.name)));
+                            if n > eq.bands.len() {
+                                return Err(Error::Invalid(format!("{} has no EQ band {n}", name)));
                             }
-                            t.eq.bands.remove(n - 1);
+                            eq.bands.remove(n - 1);
                         } else {
-                            if n > t.eq.bands.len() {
+                            if n > eq.bands.len() {
                                 if n > MAX_BANDS {
                                     return Err(Error::Invalid(format!("an EQ has at most {MAX_BANDS} bands")));
                                 }
-                                t.eq.bands.push(EqBand::new(kind.unwrap_or_default(), hz.unwrap_or(1000.0), 0.0));
+                                eq.bands.push(EqBand::new(kind.unwrap_or_default(), hz.unwrap_or(1000.0), 0.0));
                             }
-                            let b = &mut t.eq.bands[n - 1];
+                            let b = &mut eq.bands[n - 1];
                             if let Some(k) = kind {
                                 b.kind = k;
                             }
@@ -2206,9 +2456,27 @@ impl Engine {
                     } else if kind.is_some() || hz.is_some() || db.is_some() || q.is_some() || band_on.is_some() || *remove {
                         return Err(Error::Invalid("which band? give band (1 is the first; one past the last adds a band)".into()));
                     }
-                    Ok((t.name.clone(), t.eq.summary()))
+                    Ok((name, eq.summary()))
                 })?;
                 format!("{name} EQ: {text}")
+            }
+            Command::SetTape { track, on, drive, saturation, bias, speed_ips, warmth, wow, flutter, hiss, mix, level_db, reset } => {
+                let (name, text) = self.edit(|s| {
+                    let id = Self::find_track(s, track)?;
+                    let t = s.track_mut(id).unwrap();
+                    let mut tape = if *reset { aquafire_studio_model::Tape { on: t.tape.on, ..Default::default() } } else { t.tape.clone() };
+                    if let Some(v) = on {
+                        tape.on = *v;
+                    }
+                    for (knob, v) in [(&mut tape.drive, drive), (&mut tape.saturation, saturation), (&mut tape.bias, bias), (&mut tape.speed_ips, speed_ips), (&mut tape.warmth, warmth), (&mut tape.wow, wow), (&mut tape.flutter, flutter), (&mut tape.hiss, hiss), (&mut tape.mix, mix), (&mut tape.level_db, level_db)] {
+                        if let Some(v) = v.filter(|v| v.is_finite()) {
+                            *knob = v;
+                        }
+                    }
+                    t.tape = tape.clamped();
+                    Ok((t.name.clone(), t.tape.summary()))
+                })?;
+                format!("{name} tape: {text}")
             }
             Command::SetPan { track, pan } => {
                 let (name, p) = self.edit(|s| {
@@ -2438,6 +2706,126 @@ impl Engine {
                     }
                 }
             }
+            Command::SetMasterCompressor { on, threshold_db, ratio, attack_ms, release_ms, makeup_db } => {
+                let c = self.edit(|s| {
+                    let c = &mut s.master.compressor;
+                    if let Some(v) = on {
+                        c.on = *v;
+                    }
+                    for (to, v) in [(&mut c.threshold_db, threshold_db), (&mut c.ratio, ratio), (&mut c.attack_ms, attack_ms), (&mut c.release_ms, release_ms), (&mut c.makeup_db, makeup_db)] {
+                        if let Some(v) = v.filter(|v| v.is_finite()) {
+                            *to = v;
+                        }
+                    }
+                    *c = c.clamped();
+                    Ok(*c)
+                })?;
+                format!("Master compressor: {}", c.summary())
+            }
+            Command::SetRides { track, points, .. } => {
+                let (name, text) = self.edit(|s| {
+                    let id = Self::find_track(s, track)?;
+                    let mut rides = Vec::with_capacity(points.len());
+                    for p in points {
+                        let t_s = resolve_pos(s, &p.at).map_err(Error::Invalid)?;
+                        rides.push(aquafire_studio_model::Ride { t_s: t_s.min(s.length_s), db: p.db });
+                    }
+                    let t = s.track_mut(id).unwrap();
+                    t.strip.rides = rides;
+                    t.strip.tidy();
+                    Ok((t.name.clone(), t.strip.summary()))
+                })?;
+                format!("{name} volume: {text}")
+            }
+            Command::RideVolume { track, from, to, from_db, to_db } => {
+                let (name, a, b) = self.edit(|s| {
+                    let id = Self::find_track(s, track)?;
+                    let (a, b) = (resolve_pos(s, from).map_err(Error::Invalid)?, resolve_pos(s, to).map_err(Error::Invalid)?);
+                    if b <= a {
+                        return Err(Error::Invalid("the ride's end has to be after its start".into()));
+                    }
+                    if !to_db.is_finite() || from_db.is_some_and(|v| !v.is_finite()) {
+                        return Err(Error::Invalid("the ride's levels have to be numbers (dB)".into()));
+                    }
+                    let clamp = |v: f32| v.clamp(aquafire_studio_model::RIDE_OFF_DB, aquafire_studio_model::RIDE_MAX_DB);
+                    let t = s.track_mut(id).unwrap();
+                    let a_db = clamp(from_db.unwrap_or_else(|| t.strip.ride_db(a)));
+                    t.strip.ride(aquafire_studio_model::Ride { t_s: a, db: a_db }, aquafire_studio_model::Ride { t_s: b, db: clamp(*to_db) });
+                    Ok((t.name.clone(), a_db, clamp(*to_db)))
+                })?;
+                let say = |v: f32| if v <= aquafire_studio_model::RIDE_OFF_DB { "silence".to_string() } else { format!("{v:+.1} dB") };
+                format!("{name} volume rides from {} to {}", say(a), say(b))
+            }
+            Command::SetCompressor { track, on, threshold_db, ratio, attack_ms, release_ms, makeup_db } => {
+                let (name, c) = self.edit(|s| {
+                    let id = Self::find_track(s, track)?;
+                    let t = s.track_mut(id).unwrap();
+                    let c = &mut t.strip.comp;
+                    if let Some(v) = on {
+                        c.on = *v;
+                    }
+                    for (to, v) in [(&mut c.threshold_db, threshold_db), (&mut c.ratio, ratio), (&mut c.attack_ms, attack_ms), (&mut c.release_ms, release_ms), (&mut c.makeup_db, makeup_db)] {
+                        if let Some(v) = v.filter(|v| v.is_finite()) {
+                            *to = v;
+                        }
+                    }
+                    *c = c.clamped();
+                    Ok((t.name.clone(), *c))
+                })?;
+                format!("{name} compressor: {}", c.summary())
+            }
+            Command::SetSend { track, db } => {
+                let (name, v) = self.edit(|s| {
+                    let id = Self::find_track(s, track)?;
+                    let t = s.track_mut(id).unwrap();
+                    t.strip.send_db = *db;
+                    t.strip.tidy();
+                    Ok((t.name.clone(), t.strip.send_db))
+                })?;
+                match v {
+                    Some(v) => format!("{name} reverb send {v:+.1} dB"),
+                    None => format!("{name} reverb send off"),
+                }
+            }
+            Command::SetReverb { kind, decay_s, predelay_ms, tone, level_db } => {
+                let r = self.edit(|s| {
+                    let r = &mut s.reverb;
+                    if let Some(k) = kind {
+                        let k = aquafire_studio_model::ReverbKind::parse(k).ok_or_else(|| Error::Invalid(format!("no reverb called \"{k}\": room, plate, hall, chamber or gated")))?;
+                        if k != r.kind {
+                            (r.kind, (r.decay_s, r.predelay_ms)) = (k, k.defaults());
+                        }
+                    }
+                    for (to, v) in [(&mut r.decay_s, decay_s), (&mut r.predelay_ms, predelay_ms), (&mut r.tone, tone), (&mut r.level_db, level_db)] {
+                        if let Some(v) = v.filter(|v| v.is_finite()) {
+                            *to = v;
+                        }
+                    }
+                    *r = r.clamped();
+                    Ok(*r)
+                })?;
+                format!("Reverb: {}", r.summary())
+            }
+            Command::SetMasterLimiter { on, push_db, ceiling_db, release_ms } => {
+                let l = self.edit(|s| {
+                    let l = &mut s.master.limiter;
+                    if let Some(v) = on {
+                        l.on = *v;
+                    }
+                    if let Some(v) = push_db.filter(|v| v.is_finite()) {
+                        l.push_db = v;
+                    }
+                    if let Some(v) = ceiling_db.filter(|v| v.is_finite()) {
+                        l.ceiling_db = v;
+                    }
+                    if let Some(v) = release_ms.filter(|v| v.is_finite()) {
+                        l.release_ms = v;
+                    }
+                    *l = l.clamped();
+                    Ok(*l)
+                })?;
+                format!("Master limiter: {}", l.summary())
+            }
             Command::SetMasterGain { db } => {
                 self.edit(|s| {
                     s.master_db = db.clamp(-60.0, 6.0);
@@ -2644,7 +3032,7 @@ impl Engine {
                 let s = self.song.clone().ok_or(Error::NoSong)?;
                 let id = match track {
                     Some(t) => self.drum_track(t)?,
-                    None => s.tracks.iter().find(|t| t.is_midi()).map(|t| t.id).ok_or_else(|| Error::Invalid("this song has no drum track".into()))?,
+                    None => s.tracks.iter().find(|t| t.is_drums()).map(|t| t.id).ok_or_else(|| Error::Invalid("this song has no drum track".into()))?,
                 };
                 if self.transport.playing() {
                     return Err(Error::Invalid("stop the song first: Focus plays one drum alone".into()));
@@ -2716,7 +3104,7 @@ impl Engine {
                 let s = self.song.as_ref().ok_or(Error::NoSong)?;
                 let ids: Vec<u32> = match &self.focus {
                     Some(f) => vec![f.track],
-                    None => s.tracks.iter().filter(|t| t.is_midi()).map(|t| t.id).collect(),
+                    None => s.tracks.iter().filter(|t| t.is_drums()).map(|t| t.id).collect(),
                 };
                 if ids.is_empty() {
                     return Err(Error::Invalid("this song has no drum track".into()));
@@ -3020,11 +3408,25 @@ impl Engine {
                     Some("bass") => Role::Bass,
                     Some("vocal") | Some("vocals") | Some("voice") => Role::LeadVocal,
                     Some("drums") | Some("drum") | Some("kit") | Some("midi drums") => Role::Drums,
-                    Some(k) => return Err(Error::Invalid(format!("kind is guitar, bass, vocal or drums, not {k}"))),
+                    Some("keys") | Some("keyboard") | Some("keyboards") | Some("organ") | Some("piano") => Role::Keys,
+                    Some("synth") | Some("obxf") | Some("ob-xf") | Some("surge") | Some("odin") | Some("vitrum") | Some("glass") => Role::Synth,
+                    Some(k) => return Err(Error::Invalid(format!("kind is guitar, bass, vocal, drums, keys (an organ) or synth, not {k}"))),
                 };
-                let midi = if role == Role::Drums { Some(Midi { instrument: aquafire_studio_model::Instrument::DrumGizmo { kit: Self::find_kit(None)?.file }, notes: Vec::new(), mix: Default::default(), profile: None, feel: Default::default() }) } else { None };
+                let synth = match kind.as_deref().map(|k| k.trim().to_lowercase()).as_deref() {
+                    Some("surge") => aquafire_studio_model::KeysSynth::Surge,
+                    Some("odin") => aquafire_studio_model::KeysSynth::Odin,
+                    Some("vitrum") | Some("glass") => aquafire_studio_model::KeysSynth::Vitrum,
+                    _ if role == Role::Synth => aquafire_studio_model::KeysSynth::Obxf,
+                    _ => aquafire_studio_model::KeysSynth::Organ,
+                };
+                let instrument = match role {
+                    Role::Drums => Some(aquafire_studio_model::Instrument::DrumGizmo { kit: Self::find_kit(None)?.file }),
+                    Role::Keys | Role::Synth => Some(aquafire_studio_model::Instrument::Keys { synth, sound: Self::first_sound(synth), set: Default::default() }),
+                    _ => None,
+                };
+                let midi = instrument.map(|instrument| Midi { instrument, notes: Vec::new(), mix: Default::default(), profile: None, feel: Default::default() });
                 let id = s.tracks.iter().map(|t| t.id).max().map_or(0, |m| m + 1);
-                let track = Track { id, name: name.to_string(), role, source: Source::Recorded, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(Vec::new()), takes: Vec::new(), group_id: None, midi, tab: None, tone: None, eq: Default::default() };
+                let track = Track { id, name: name.to_string(), role, source: Source::Recorded, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(Vec::new()), takes: Vec::new(), group_id: None, midi, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default() };
                 self.edit(|song| {
                     song.tracks.push(track);
                     Ok(())
@@ -3034,8 +3436,69 @@ impl Engine {
                     Role::Bass => "bass",
                     Role::LeadVocal => "vocal",
                     Role::Drums => "drums, DrumGizmo",
+                    Role::Keys | Role::Synth => synth.label(),
                     _ => "guitar",
                 })
+            }
+            Command::DuplicateTrack { track, name, settings_only } => {
+                let s = self.song.clone().ok_or(Error::NoSong)?;
+                let from = Self::find_track(&s, track)?;
+                let src = s.track(from).ok_or_else(|| Error::NoTrack(track.clone()))?.clone();
+                let taken = |n: &str| s.tracks.iter().any(|t| t.name.eq_ignore_ascii_case(n));
+                let name = match name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+                    Some(n) if taken(n) => return Err(Error::Invalid(format!("there is already a track called {n}"))),
+                    Some(n) => n.to_string(),
+                    None => (2u32..).map(|k| format!("{} {k}", src.name)).find(|n| !taken(n)).unwrap_or_default(),
+                };
+                let id = s.tracks.iter().map(|t| t.id).max().map_or(0, |m| m + 1);
+                let mut copy = Track { id, name: name.clone(), solo: false, ..src.clone() };
+                let mut take_audio = Vec::new();
+                if *settings_only {
+                    copy.source = Source::Recorded;
+                    copy.file = PathBuf::new();
+                    copy.clips = Some(Vec::new());
+                    copy.takes = Vec::new();
+                    copy.tab = None;
+                    copy.mute = false;
+                    if let Some(m) = &mut copy.midi {
+                        m.notes = Vec::new();
+                    }
+                } else if !copy.takes.is_empty() {
+                    // Each take's files are copied into the new track's own folder: a take keeps
+                    // one rendered sound beside its file, and two tracks with two tones would
+                    // fight over it.
+                    let dir = self.song_dir.clone().ok_or(Error::NoSong)?;
+                    let folder: String = name.chars().map(|c| if c == '/' || c == '\\' || c.is_control() { '-' } else { c }).collect();
+                    let rel = PathBuf::from(aquafire_studio_model::AUDIO_DIR).join(folder.trim());
+                    std::fs::create_dir_all(dir.join(&rel)).map_err(|e| Error::Invalid(format!("{}: {e}", dir.join(&rel).display())))?;
+                    for k in &mut copy.takes {
+                        let put = |f: &PathBuf| -> Result<PathBuf, Error> {
+                            let base = f.file_name().map(PathBuf::from).unwrap_or_else(|| PathBuf::from("take.wav"));
+                            let (stem, ext) = (base.file_stem().and_then(|x| x.to_str()).unwrap_or("take").to_string(), base.extension().and_then(|x| x.to_str()).unwrap_or("wav").to_string());
+                            let to = (1u32..).map(|n| rel.join(if n == 1 { format!("{stem}.{ext}") } else { format!("{stem} ({n}).{ext}") })).find(|p| !dir.join(p).exists()).unwrap_or_default();
+                            std::fs::copy(dir.join(f), dir.join(&to)).map_err(|e| Error::Invalid(format!("copying {}: {e}", f.display())))?;
+                            Ok(to)
+                        };
+                        k.file = put(&k.file)?;
+                        if let Some(di) = &k.di {
+                            k.di = Some(put(di)?);
+                        }
+                        match project::read_wav(&dir.join(&k.file)) {
+                            Ok(a) => take_audio.push(((id, k.id), Arc::new(a))),
+                            Err(e) => log::warn!("{name} take {}: {e}", k.number),
+                        }
+                    }
+                }
+                if !*settings_only && let Some(a) = self.audio.get(&from).cloned() {
+                    self.audio.insert(id, a);
+                }
+                self.takes.extend(take_audio);
+                self.edit(|song| {
+                    let at = song.tracks.iter().position(|t| t.id == from).map_or(song.tracks.len(), |i| i + 1);
+                    song.tracks.insert(at, copy);
+                    Ok(())
+                })?;
+                if *settings_only { format!("Added {name} with {}'s settings", src.name) } else { format!("Duplicated {} as {name}", src.name) }
             }
             Command::RenameTrack { track, name } => {
                 let name = name.trim();
@@ -3224,7 +3687,7 @@ impl Engine {
             Command::SetKit { track, kit } => {
                 let s = self.song.as_ref().ok_or(Error::NoSong)?;
                 let id = Self::find_track(s, track)?;
-                if !s.track(id).is_some_and(|t| t.is_midi()) {
+                if !s.track(id).is_some_and(|t| t.is_drums()) {
                     return Err(Error::Invalid(format!("{} is not a drum track", self.track_name(id))));
                 }
                 let k = Self::find_kit(Some(kit))?;
@@ -3236,6 +3699,107 @@ impl Engine {
                 })?;
                 format!("{} plays {}", self.track_name(id), k.name)
             }
+            Command::SetKeys { track, synth, sound, set, reset } => {
+                use aquafire_studio_plugins::keys;
+                let id = self.keys_track(track)?;
+                let s = self.song.as_ref().ok_or(Error::NoSong)?;
+                let Some(aquafire_studio_model::Instrument::Keys { synth: k0, sound: sound0, set: set0 }) = s.track(id).and_then(|t| t.midi.as_ref()).map(|m| m.instrument.clone()) else { return Err(Error::NoSong) };
+                let (mut k, mut snd, mut vals) = (k0, sound0, set0);
+                let mut said = Vec::new();
+                if let Some(name) = synth {
+                    let n = aquafire_studio_model::KeysSynth::find(name).ok_or_else(|| Error::Invalid(format!("synth is organ, obxf, surge, odin or vitrum, not {name}")))?;
+                    if n != k {
+                        k = n;
+                        snd = Self::first_sound(k);
+                        vals.clear();
+                    }
+                    said.push(k.label().to_string());
+                }
+                if let Some(name) = sound {
+                    let f = keys::find_sound(k, name).ok_or_else(|| Error::Invalid(format!("{} has no sound like {name} (list them: keys_sounds)", k.label())))?;
+                    snd = f.id.clone();
+                    vals.clear();
+                    said.push(format!("“{}”", f.name));
+                }
+                if *reset {
+                    vals.clear();
+                    said.push("controls back to the sound's own".into());
+                }
+                if let Some(set) = set {
+                    let knobs = keys::knobs(k);
+                    for (id, v) in set {
+                        let kn = knobs.iter().find(|x| x.id.eq_ignore_ascii_case(id)).or_else(|| knobs.iter().find(|x| x.name.eq_ignore_ascii_case(id))).ok_or_else(|| Error::Invalid(format!("{} has no control called {id} (list them: keys_controls)", k.label())))?;
+                        if !v.is_finite() {
+                            return Err(Error::Invalid(format!("{id} needs a number")));
+                        }
+                        let v = kn.clamp(*v);
+                        vals.insert(kn.id.clone(), v);
+                        said.push(match kn.positions.get(v.round() as usize) {
+                            Some(p) => format!("{} {p}", kn.name),
+                            None => format!("{} {}", kn.name, (v * 100.0).round() / 100.0),
+                        });
+                    }
+                }
+                if said.is_empty() {
+                    return Err(Error::Invalid("give synth, sound, set or reset".into()));
+                }
+                keys::values(k, &snd, &vals).map_err(Error::Invalid)?;
+                self.edit(|song| {
+                    if let Some(m) = song.track_mut(id).and_then(|t| t.midi.as_mut()) {
+                        m.instrument = aquafire_studio_model::Instrument::Keys { synth: k, sound: snd.clone(), set: vals.clone() };
+                    }
+                    Ok(())
+                })?;
+                if said.len() > 4 {
+                    said = vec![format!("{} controls", said.len())];
+                }
+                format!("{}: {}", self.track_name(id), said.join(", "))
+            }
+            Command::SaveKeysPreset { track, name } => {
+                let id = self.keys_track(track)?;
+                let name = name.trim().to_string();
+                if name.is_empty() {
+                    return Err(Error::Invalid("a keyboard preset needs a name".into()));
+                }
+                let s = self.song.as_ref().ok_or(Error::NoSong)?;
+                let m = s.track(id).and_then(|t| t.midi.as_ref()).ok_or(Error::NoSong)?;
+                let aquafire_studio_model::Instrument::Keys { synth, sound, set } = m.instrument.clone() else { return Err(Error::NoSong) };
+                if aquafire_studio_plugins::keys::knobs(synth).is_empty() {
+                    return Err(Error::Invalid(format!("{}'s settings are in its own window and cannot be saved as a preset here; save a patch there instead", synth.label())));
+                }
+                aquafire_studio_model::KeysPreset { name: name.clone(), synth, sound, set }.save(&self.album_dir).map_err(|e| Error::Invalid(e.to_string()))?;
+                if m.profile.as_deref() != Some(name.as_str()) {
+                    self.edit(|song| {
+                        if let Some(m) = song.track_mut(id).and_then(|t| t.midi.as_mut()) {
+                            m.profile = Some(name.clone());
+                        }
+                        Ok(())
+                    })?;
+                }
+                format!("Keyboard preset “{name}” saved")
+            }
+            Command::OpenKeysPreset { track, name } => {
+                let id = self.keys_track(track)?;
+                let p = aquafire_studio_model::KeysPreset::find(&self.album_dir, name).ok_or_else(|| {
+                    let all: Vec<String> = aquafire_studio_model::KeysPreset::list(&self.album_dir).into_iter().map(|p| p.name).collect();
+                    Error::Invalid(format!("no keyboard preset called {name} (saved: {})", if all.is_empty() { "none yet".into() } else { all.join(", ") }))
+                })?;
+                aquafire_studio_plugins::keys::values(p.synth, &p.sound, &p.set).map_err(Error::Invalid)?;
+                self.edit(|song| {
+                    if let Some(m) = song.track_mut(id).and_then(|t| t.midi.as_mut()) {
+                        m.instrument = aquafire_studio_model::Instrument::Keys { synth: p.synth, sound: p.sound.clone(), set: p.set.clone() };
+                        m.profile = Some(p.name.clone());
+                    }
+                    Ok(())
+                })?;
+                format!("{} plays keyboard preset “{}” ({})", self.track_name(id), p.name, p.synth.label())
+            }
+            Command::DeleteKeysPreset { name } => {
+                let p = aquafire_studio_model::KeysPreset::find(&self.album_dir, name).ok_or_else(|| Error::Invalid(format!("no keyboard preset called {name}")))?;
+                let path = aquafire_studio_model::KeysPreset::path_in(&self.album_dir, &p.name);
+                std::fs::remove_file(&path).map_err(|e| Error::Invalid(format!("{}: {e}", path.display())))?;
+                format!("Keyboard preset “{}” removed", p.name)
+            }
             Command::SaveKitProfile { track, name } => {
                 let id = self.drum_track(track)?;
                 let name = name.trim().to_string();
@@ -3244,7 +3808,7 @@ impl Engine {
                 }
                 let s = self.song.as_ref().ok_or(Error::NoSong)?;
                 let m = s.track(id).and_then(|t| t.midi.as_ref()).ok_or(Error::NoSong)?;
-                let aquafire_studio_model::Instrument::DrumGizmo { kit } = &m.instrument;
+                let kit = m.instrument.kit().ok_or(Error::NoSong)?;
                 let p = aquafire_studio_model::KitProfile { name: name.clone(), kit: kit.clone(), mix: m.mix };
                 p.save(&self.album_dir).map_err(|e| Error::Invalid(e.to_string()))?;
                 if m.profile.as_deref() != Some(name.as_str()) {
@@ -3411,7 +3975,7 @@ impl Engine {
             Command::SetDrumMix { track, part, level, low, mid, high } => {
                 let s = self.song.as_ref().ok_or(Error::NoSong)?;
                 let id = Self::find_track(s, track)?;
-                if !s.track(id).is_some_and(|t| t.is_midi()) {
+                if !s.track(id).is_some_and(|t| t.is_drums()) {
                     return Err(Error::Invalid(format!("{} is not a drum track", self.track_name(id))));
                 }
                 let i = aquafire_studio_model::KitMix::part_index(part).ok_or_else(|| Error::Invalid(format!("there is no drum called {part} (try {})", aquafire_studio_model::KIT_PARTS.join(", ").to_lowercase())))?;
@@ -3435,7 +3999,7 @@ impl Engine {
                 };
                 let s = self.song.as_ref().ok_or(Error::NoSong)?;
                 let id = Self::find_track(s, track)?;
-                if !s.track(id).is_some_and(|t| t.is_midi()) {
+                if !s.track(id).is_some_and(|t| t.is_drums()) {
                     return Err(Error::Invalid(format!("{} is not a drum track", self.track_name(id))));
                 }
                 let fix = |v: &Option<f32>, lo: f32, hi: f32| v.filter(|x| x.is_finite()).map(|x| x.clamp(lo, hi));
@@ -3459,7 +4023,7 @@ impl Engine {
                 let s = self.song.clone().ok_or(Error::NoSong)?;
                 let id = Self::find_track(&s, track)?;
                 if !s.track(id).is_some_and(|t| t.is_midi()) {
-                    return Err(Error::Invalid(format!("{} is not a drum track (add one with kind drums)", self.track_name(id))));
+                    return Err(Error::Invalid(format!("{} has no notes: it is not a drum or keyboard track (add one with kind drums or keys)", self.track_name(id))));
                 }
                 let mut p = PathBuf::from(path.trim());
                 if p.is_relative() && let Some(d) = &self.song_dir {
@@ -3472,7 +4036,9 @@ impl Engine {
                 let bar = at_bar.unwrap_or(1.0);
                 let t0 = s.bar_to_s(bar);
                 let beat = s.beat_s();
-                let notes: Vec<Note> = file.iter().map(|n| Note { t_s: t0 + n.beat * beat, key: n.key, vel: n.vel, len_s: 0.0, nudge_ms: 0.0 }).filter(|n| n.t_s >= 0.0 && n.t_s < s.length_s).collect();
+                // A keyboard holds each note as long as the file does; a drum is only hit.
+                let held = s.track(id).is_some_and(|t| t.is_keys());
+                let notes: Vec<Note> = file.iter().map(|n| Note { t_s: t0 + n.beat * beat, key: n.key, vel: n.vel, len_s: if held { n.len * beat } else { 0.0 }, nudge_ms: 0.0 }).filter(|n| n.t_s >= 0.0 && n.t_s < s.length_s).collect();
                 let (a, b) = (notes.first().map_or(t0, |n| n.t_s), notes.last().map_or(t0, |n| n.t_s));
                 let span_end = t0 + (file.last().map_or(0.0, |n| n.beat).floor() + 1.0) * beat;
                 let count = notes.len();
@@ -3553,7 +4119,7 @@ impl Engine {
                 }
                 let (tr, rec_tr) = (s.track(id).unwrap(), s.track(src).unwrap());
                 let m = tr.midi.as_ref().unwrap();
-                let aquafire_studio_model::Instrument::DrumGizmo { kit } = &m.instrument;
+                let kit = m.instrument.kit().ok_or(Error::NoSong)?;
                 let sr = s.sample_rate;
                 let notes = Arc::new(m.feel.place(&m.notes, s.bar1_offset_s, s.beat_s(), sr as f64));
                 if notes.is_empty() {
@@ -3589,7 +4155,7 @@ impl Engine {
                 let s = self.song.clone().ok_or(Error::NoSong)?;
                 let id = Self::find_track(&s, track)?;
                 if !s.track(id).is_some_and(|t| t.is_midi()) {
-                    return Err(Error::Invalid(format!("{} is not a drum track", self.track_name(id))));
+                    return Err(Error::Invalid(format!("{} is not a drum or keyboard track", self.track_name(id))));
                 }
                 let a = from_bar.map_or(f64::NEG_INFINITY, |b| s.bar_to_s(b));
                 let b = to_bar.map_or(f64::INFINITY, |b| s.bar_to_s(b));
@@ -3683,7 +4249,7 @@ impl Engine {
                 format!("{}: tab removed", self.track_name(id))
             }
             Command::EditNotes { track, remove, add, .. } => {
-                let id = self.drum_track(track)?;
+                let id = self.note_track(track)?;
                 let s = self.song.clone().ok_or(Error::NoSong)?;
                 for n in add {
                     let t = s.bar_to_s(n.bar);
@@ -3732,7 +4298,7 @@ impl Engine {
                 format!("{}: {what} (bar {})", self.track_name(id), fmt_bar((at * 100.0).round() / 100.0))
             }
             Command::SetVelocity { track, notes, vel, by } => {
-                let id = self.drum_track(track)?;
+                let id = self.note_track(track)?;
                 let s = self.song.clone().ok_or(Error::NoSong)?;
                 if vel.is_none() && by.is_none() {
                     return Err(Error::Invalid("give vel or by".into()));
@@ -3756,7 +4322,7 @@ impl Engine {
                 if n_set == 1 { format!("{}: hit strength {last}", self.track_name(id)) } else { format!("{}: strength of {n_set} hits", self.track_name(id)) }
             }
             Command::Straighten { track, grid, from_bar, to_bar } => {
-                let id = self.drum_track(track)?;
+                let id = self.note_track(track)?;
                 let s = self.song.clone().ok_or(Error::NoSong)?;
                 let g = aquafire_studio_model::Grid::parse(grid.as_deref().unwrap_or("auto")).ok_or_else(|| Error::Invalid("grid is auto, 1/8, 1/16 or 1/32".into()))?;
                 let a = from_bar.map_or(f64::NEG_INFINITY, |b| s.bar_to_s(b));
@@ -3770,8 +4336,44 @@ impl Engine {
                 })?;
                 format!("{}: {moved} notes straightened onto the grid (they sound the same; clear nudges to make them exact)", self.track_name(id))
             }
+            Command::Quantize { track, grid, strength, lengths, from_bar, to_bar } => {
+                let id = self.note_track(track)?;
+                let s = self.song.clone().ok_or(Error::NoSong)?;
+                let name = grid.as_deref().unwrap_or("1/16");
+                let step = aquafire_studio_model::feel::step_beats(name).ok_or_else(|| Error::Invalid("grid is 1/4, 1/8, 1/16, 1/32, 1/8T or 1/16T".into()))?;
+                let a = from_bar.map_or(f64::NEG_INFINITY, |b| s.bar_to_s(b));
+                let b = to_bar.map_or(f64::INFINITY, |b| s.bar_to_s(b));
+                let mut n = 0;
+                self.edit(|song| {
+                    let m = song.track_mut(id).and_then(|t| t.midi.as_mut()).unwrap();
+                    n = aquafire_studio_model::feel::quantize(&mut m.notes, step, strength.unwrap_or(1.0) as f64, lengths.unwrap_or(false), s.bar1_offset_s, s.beat_s(), a, b);
+                    if n == 0 { Err(Error::Invalid("those notes are already on the grid".into())) } else { Ok(()) }
+                })?;
+                self.drum_mix_at = Some(std::time::Instant::now());
+                format!("{}: {n} note{} quantized to {name}", self.track_name(id), if n == 1 { "" } else { "s" })
+            }
+            Command::SetNoteLength { track, notes, beats } => {
+                let id = self.keys_track(track)?;
+                let s = self.song.clone().ok_or(Error::NoSong)?;
+                if !(*beats > 0.0 && *beats <= 64.0) {
+                    return Err(Error::Invalid("beats is how long the key is held: more than 0, up to 64".into()));
+                }
+                let mut n_set = 0;
+                self.edit(|song| {
+                    let m = song.track_mut(id).and_then(|t| t.midi.as_mut()).unwrap();
+                    for r in notes {
+                        let t = s.bar_to_s(r.bar);
+                        if let Some(n) = m.notes.iter_mut().filter(|n| n.key == r.key && (n.t_s - t).abs() < SAME_NOTE_S).min_by(|a, b| (a.t_s - t).abs().total_cmp(&(b.t_s - t).abs())) {
+                            n.len_s = beats * s.beat_s();
+                            n_set += 1;
+                        }
+                    }
+                    if n_set == 0 { Err(Error::Invalid("no such note".into())) } else { Ok(()) }
+                })?;
+                format!("{}: {n_set} note{} held for {beats:.2} beat{}", self.track_name(id), if n_set == 1 { "" } else { "s" }, if *beats == 1.0 { "" } else { "s" })
+            }
             Command::ClearNudges { track, from_bar, to_bar } => {
-                let id = self.drum_track(track)?;
+                let id = self.note_track(track)?;
                 let s = self.song.clone().ok_or(Error::NoSong)?;
                 let a = from_bar.map_or(f64::NEG_INFINITY, |b| s.bar_to_s(b));
                 let b = to_bar.map_or(f64::INFINITY, |b| s.bar_to_s(b));
@@ -3784,7 +4386,7 @@ impl Engine {
                 format!("{}: {n} nudges cleared", self.track_name(id))
             }
             Command::SetFeel { track, preset, amount, swing, swing_on, wander_ms, loose_ms, dynamics, kick_ms, snare_ms, hats_ms, toms_ms, cymbals_ms, seed } => {
-                let id = self.drum_track(track)?;
+                let id = self.note_track(track)?;
                 let base = match preset {
                     Some(p) => Some(aquafire_studio_model::Feel::preset(p).ok_or_else(|| Error::Invalid(format!("no feel called {p}: machine, tight, live, laid_back, shuffle")))?),
                     None => None,
@@ -3831,7 +4433,7 @@ impl Engine {
                 }
             }
             Command::SavePattern { track, name, from_bar, bars } => {
-                let id = self.drum_track(track)?;
+                let id = self.note_track(track)?;
                 let s = self.song.as_ref().ok_or(Error::NoSong)?;
                 if name.trim().is_empty() || *bars == 0 {
                     return Err(Error::Invalid("a pattern needs a name and at least one bar".into()));
@@ -3845,7 +4447,7 @@ impl Engine {
                 format!("Pattern {} saved: {} bars, {} hits", p.name, p.bars, p.notes.len())
             }
             Command::StampPattern { track, name, at_bar, times, replace } => {
-                let id = self.drum_track(track)?;
+                let id = self.note_track(track)?;
                 let s = self.song.clone().ok_or(Error::NoSong)?;
                 let p = aquafire_studio_model::Pattern::find(&self.album_dir, name).ok_or_else(|| Error::Invalid(format!("no pattern called {name}")))?;
                 let times = times.unwrap_or(1).max(1);
@@ -3875,7 +4477,7 @@ impl Engine {
                 format!("Pattern {} deleted", name.trim())
             }
             Command::ExportMidi { track, path, from_bar, to_bar } => {
-                let id = self.drum_track(track)?;
+                let id = self.note_track(track)?;
                 let s = self.song.as_ref().ok_or(Error::NoSong)?;
                 let a = from_bar.map_or(s.bar_to_s(1.0).min(0.0), |b| s.bar_to_s(b));
                 let b = to_bar.map_or(f64::INFINITY, |b| s.bar_to_s(b));
@@ -4342,7 +4944,8 @@ impl Engine {
             .enumerate()
             .filter_map(|(owner, t)| {
                 let m = t.midi.as_ref()?;
-                let aquafire_studio_model::Instrument::DrumGizmo { kit } = &m.instrument;
+                let keys = instrument::KeysSpec::of(&m.instrument).map(Arc::new);
+                let kit = m.instrument.kit().cloned().unwrap_or_default();
                 let group = s.group_of(t);
                 let gain = if s.audible(t) { db_to_gain(t.gain_db + group.map_or(0.0, |g| g.gain_db)) } else { 0.0 };
                 let mut pan = render::pan_gains(t.pan, false);
@@ -4350,29 +4953,50 @@ impl Engine {
                     let b = render::pan_gains(g.pan, false);
                     pan = [pan[0] * b[0], pan[1] * b[1]];
                 }
-                let notes = Arc::new(m.feel.place(&m.notes, s.bar1_offset_s, s.beat_s(), sr));
+                let notes = if keys.is_some() {
+                    // A key with no length written is held for half a beat.
+                    let held: Vec<Note> = m.notes.iter().map(|n| Note { len_s: if n.len_s > 0.0 { n.len_s } else { s.beat_s() * 0.5 }, ..*n }).collect();
+                    Arc::new(m.feel.place(&held, s.bar1_offset_s, s.beat_s(), sr))
+                } else {
+                    Arc::new(m.feel.place(&m.notes, s.bar1_offset_s, s.beat_s(), sr))
+                };
                 let player = if live { self.players.get(&t.id).cloned() } else { None };
-                Some(render::RenderMidi { owner, gain, pan, notes, kit: kit.clone(), player, input: input == Some(t.id), frozen: false, mix: instrument::mix_of(&m.mix), eq: t.eq.clone() })
+                Some(render::RenderMidi { owner, gain, pan, notes, kit, keys, player, input: input == Some(t.id), frozen: false, mix: instrument::mix_of(&m.mix), eq: t.eq.clone(), tape: t.tape.clone(), post: eq::Post::of(s, t) })
             })
             .collect()
     }
 
-    /// The MIDI track a keyboard plays: the armed one if it is MIDI, else the first.
+    /// The MIDI track a keyboard plays: the picked one if it is MIDI (while recording, the
+    /// armed one, since that is where the notes go), else the armed one, else the first.
     fn midi_input_track(&self, s: &Song) -> Option<u32> {
-        self.armed.filter(|id| s.track(*id).is_some_and(|t| t.is_midi())).or_else(|| s.tracks.iter().find(|t| t.is_midi()).map(|t| t.id))
+        let midi = |id: &u32| s.track(*id).is_some_and(|t| t.is_midi());
+        let (first, second) = if self.rec.is_some() { (self.armed, self.picked) } else { (self.picked, self.armed) };
+        first.filter(midi).or_else(|| second.filter(midi)).or_else(|| s.tracks.iter().find(|t| t.is_midi()).map(|t| t.id))
+    }
+
+    /// Tells the engine which track is picked in the app, so the MIDI keyboard follows it.
+    pub fn set_picked_track(&mut self, id: Option<u32>) {
+        if self.picked == id {
+            return;
+        }
+        let before = self.song.as_ref().and_then(|s| self.midi_input_track(s));
+        self.picked = id;
+        if self.song.as_ref().and_then(|s| self.midi_input_track(s)) != before {
+            self.publish();
+        }
     }
 
     /// Starts loading instruments for new MIDI tracks (or a changed kit) and lets go of those
     /// no longer needed.
     fn sync_players(&mut self) {
         let block = self.transport.block();
-        let wanted: Vec<(u32, PathBuf)> = self
-            .song
-            .as_ref()
-            .map(|s| s.tracks.iter().filter_map(|t| t.midi.as_ref().map(|m| (t.id, m.instrument.clone()))).map(|(id, aquafire_studio_model::Instrument::DrumGizmo { kit })| (id, kit)).collect())
-            .unwrap_or_default();
+        let wanted: Vec<(u32, aquafire_studio_model::Instrument)> = self.song.as_ref().map(|s| s.tracks.iter().filter_map(|t| t.midi.as_ref().map(|m| (t.id, m.instrument.clone()))).collect()).unwrap_or_default();
+        let same = |i: &aquafire_studio_model::Instrument, p: &instrument::Player| match instrument::KeysSpec::of(i) {
+            Some(k) => p.keys.as_ref() == Some(&k.identity()),
+            None => p.keys.is_none() && i.kit() == Some(&p.kit),
+        };
         self.players.retain(|id, p| {
-            let keep = wanted.iter().any(|(w, k)| w == id && *k == p.kit) && (block == 0 || p.block == block);
+            let keep = wanted.iter().any(|(w, i)| w == id && same(i, p)) && (block == 0 || p.block == block);
             if !keep {
                 p.retire();
             }
@@ -4380,8 +5004,14 @@ impl Engine {
         });
         let sr = self.song.as_ref().map_or(48_000, |s| s.sample_rate);
         let block = if block == 0 { 64 } else { block };
-        for (id, kit) in wanted {
-            self.players.entry(id).or_insert_with(|| instrument::Player::load(&kit, sr, block));
+        for (id, i) in wanted {
+            let p = self.players.entry(id).or_insert_with(|| match (instrument::KeysSpec::of(&i), i.kit()) {
+                (Some(k), _) => instrument::Player::load_keys(&k, sr, block),
+                (None, kit) => instrument::Player::load(kit.map(PathBuf::as_path).unwrap_or(Path::new("")), sr, block),
+            });
+            if let Some(k) = instrument::KeysSpec::of(&i) {
+                p.set_keys(&k);
+            }
         }
     }
 
@@ -4429,7 +5059,7 @@ impl Engine {
         }
         let sr = s.sample_rate as f64;
         let length = (s.length_s * sr) as u64;
-        let state = RenderState { live_tones: Vec::new(), live_drums: Vec::new(), sample_rate: s.sample_rate, length_frames: length, master_gain: 1.0, tracks: self.eq_now(&heard, self.mix_tracks(&heard, None).into_iter().filter(|t| t.gain > 0.0).collect()), click: None, part: None, speed: 1.0, count_in: None, midi: self.midi_tracks(&heard, false).into_iter().filter(|m| m.gain > 0.0).collect(), focus: None };
+        let state = RenderState { rides: Vec::new(), master: None, live_tones: Vec::new(), live_drums: Vec::new(), sample_rate: s.sample_rate, length_frames: length, master_gain: 1.0, tracks: self.eq_now(&heard, self.mix_tracks(&heard, None).into_iter().filter(|t| t.gain > 0.0).collect()), click: None, part: None, speed: 1.0, count_in: None, midi: self.midi_tracks(&heard, false).into_iter().filter(|m| m.gain > 0.0).collect(), focus: None };
         if state.tracks.is_empty() {
             return Err(Error::Invalid("those tracks have no audio to merge".into()));
         }
@@ -4448,7 +5078,7 @@ impl Engine {
         // The new track takes the first one's place, so it keeps its role (and colour).
         let role = roles[0];
         let id = s.tracks.iter().map(|t| t.id).max().map_or(0, |m| m + 1);
-        let track = Track { id, name: name.to_string(), role, source: Source::Stem, file: rel.clone(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::whole(audio.seconds())]), takes: Vec::new(), group_id: join, midi: None, tab: None, tone: None, eq: Default::default() };
+        let track = Track { id, name: name.to_string(), role, source: Source::Stem, file: rel.clone(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::whole(audio.seconds())]), takes: Vec::new(), group_id: join, midi: None, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default() };
         self.audio.insert(id, audio);
         let merged: Vec<String> = s.tracks.iter().filter(|t| ids.contains(&t.id)).map(|t| t.name.clone()).collect();
         self.edit(|song| {
@@ -4516,7 +5146,9 @@ impl Engine {
         }
         let tracks = self.eq_now(s, self.mix_tracks(s, None));
         let midi = self.midi_tracks(s, false);
-        let state = |tracks: Vec<RenderTrack>, midi: Vec<render::RenderMidi>| RenderState { live_tones: Vec::new(), live_drums: Vec::new(), sample_rate: s.sample_rate, length_frames: length, master_gain: db_to_gain(s.master_db), tracks, click: None, part: None, speed: 1.0, count_in: None, midi, focus: None };
+        // The master section shapes the whole mix only: single tracks and stems go out as they are.
+        let whole = !(o.stems && only.is_none()) && only.is_none();
+        let state = |tracks: Vec<RenderTrack>, midi: Vec<render::RenderMidi>| RenderState { rides: s.tracks.iter().map(|t| render::Rides::new(&t.strip, s.sample_rate)).collect(), master: whole.then(|| master::Bus::fresh(&s.master, s.sample_rate)), live_tones: Vec::new(), live_drums: Vec::new(), sample_rate: s.sample_rate, length_frames: length, master_gain: db_to_gain(s.master_db), tracks, click: None, part: None, speed: 1.0, count_in: None, midi, focus: None };
         let stems = o.stems && only.is_none();
         let parts = if stems {
             s.tracks
@@ -4595,7 +5227,8 @@ impl Engine {
         for m in &mut midi {
             let id = ids[m.owner];
             keep.push(id);
-            if m.notes.is_empty() {
+            if m.notes.is_empty() || m.keys.is_some() {
+                // A keyboard always plays live: its controls are heard as they move.
                 self.frozen.remove(&id);
                 continue;
             }
@@ -4675,12 +5308,15 @@ impl Engine {
         });
         self.render.store(Arc::new(RenderState {
             focus,
+            // An audition plays its own tracks at their own levels.
+            rides: if self.audition.is_none() { s.tracks.iter().map(|t| render::Rides::new(&t.strip, s.sample_rate)).collect() } else { Vec::new() },
             live_tones,
             live_drums,
             midi,
             sample_rate: s.sample_rate,
             length_frames: (s.length_s * sr) as u64,
             master_gain: db_to_gain(s.master_db),
+            master: Some(master::Bus::new(&s.master, s.sample_rate, self.master_run.clone())),
             tracks,
             click: s.click.enabled.then_some(grid),
             part: part.filter(|_| on).map(|i| (i, part_gain)),
@@ -4767,7 +5403,7 @@ impl Engine {
             bpm: s.bpm,
             bar1_offset_s: s.bar1_offset_s,
             bars: s.bar_count(),
-            tracks: s.tracks.iter().map(|t| format!("{} ({:?}, {:+.1} dB{}{}{})", t.name, t.role, t.gain_db, if t.mute { ", muted" } else { "" }, if t.solo { ", solo" } else { "" }, s.group_of(t).map(|g| format!(", in group {}", g.name)).unwrap_or_default()) + &t.midi.as_ref().map(|m| format!(", MIDI drums playing {}{}, {} notes{}", m.instrument.label(), m.profile.as_ref().map(|p| format!(" (kit profile {p})")).unwrap_or_default(), m.notes.len(), drum_mix_text(&m.mix))).unwrap_or_default() + &if t.eq.bands.is_empty() { String::new() } else { format!(", EQ {}", t.eq.describe()) }).collect(),
+            tracks: s.tracks.iter().map(|t| format!("{} ({:?}, {:+.1} dB{}{}{})", t.name, t.role, t.gain_db, if t.mute { ", muted" } else { "" }, if t.solo { ", solo" } else { "" }, s.group_of(t).map(|g| format!(", in group {}", g.name)).unwrap_or_default()) + &t.midi.as_ref().map(|m| format!(", MIDI drums playing {}{}, {} notes{}", m.instrument.label(), m.profile.as_ref().map(|p| format!(" (kit profile {p})")).unwrap_or_default(), m.notes.len(), drum_mix_text(&m.mix))).unwrap_or_default() + &if t.eq.bands.is_empty() { String::new() } else { format!(", EQ {}", t.eq.describe()) } + &if t.tape.on { format!(", tape {}", t.tape.describe()) } else { String::new() } + &if t.strip.comp.on { format!(", compressor {:.0} dB {:.1}:1", t.strip.comp.threshold_db, t.strip.comp.ratio) } else { String::new() } + &t.strip.send_db.map(|d| format!(", reverb send {d:+.1} dB")).unwrap_or_default() + &if t.strip.rides.is_empty() { String::new() } else { format!(", {}", t.strip.summary()) }).collect(),
             sections: s.sections.clone(),
             sync: s.sync.clone(),
             clips: s.tracks.iter().filter_map(|t| describe_clips(s, t, self.file_len(t.id)).map(|d| format!("{}: {d}", t.name))).collect(),
@@ -5070,9 +5706,11 @@ mod tests {
             click: Default::default(),
             notes: vec![],
             master_db: -6.0,
+            master: Default::default(),
             practice: Default::default(),
             groups: Vec::new(),
             tempo_sections: Vec::new(),
+            reverb: Default::default(),
         }
     }
 
@@ -5142,7 +5780,7 @@ mod tests {
         e.set_autosave(false);
         let mut song = empty_song();
         let midi = Midi { instrument: aquafire_studio_model::Instrument::DrumGizmo { kit: "/no/such/kit.xml".into() }, notes: vec![], mix: Default::default(), profile: None, feel: Default::default() };
-        song.tracks = vec![Track { id: 0, name: "Kit".into(), role: Role::Drums, source: Source::Stem, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: None, takes: vec![], group_id: None, midi: Some(midi), tab: None, tone: None, eq: Default::default() }];
+        song.tracks = vec![Track { id: 0, name: "Kit".into(), role: Role::Drums, source: Source::Stem, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: None, takes: vec![], group_id: None, midi: Some(midi), tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default() }];
         e.song = Some(Arc::new(song));
         e.song_dir = Some(dir.clone());
         (e, dir)
@@ -5151,6 +5789,45 @@ mod tests {
     fn hits(e: &Engine) -> Vec<(f64, u8, u8)> {
         let s = e.song().unwrap();
         s.tracks[0].notes().iter().map(|n| (s.s_to_bar(n.t_s), n.key, n.vel)).collect()
+    }
+
+    #[test]
+    fn a_track_is_duplicated_whole_or_as_its_settings_only() {
+        let (mut e, dir) = drum_engine("dup");
+        e.execute(Command::AddTrack { name: "Gtr".into(), kind: None }, Who::You).unwrap();
+        let x = vec![0.25f32; 4_800];
+        std::fs::create_dir_all(dir.join("audio/Gtr")).unwrap();
+        project::write_wav(&dir.join("audio/Gtr/take-1.wav"), &Audio { sample_rate: 48_000, channels: vec![x.clone()] }).unwrap();
+        project::write_wav(&dir.join("audio/Gtr/take-1-di.wav"), &Audio { sample_rate: 48_000, channels: vec![x] }).unwrap();
+        let take = Take { id: 1, number: 1, group: 1, file: "audio/Gtr/take-1.wav".into(), di: Some("audio/Gtr/take-1-di.wav".into()), start_s: 0.0, len_s: 0.1, tone: String::new(), tone_key: None, level_db: Some(0.0), peak_db: 0.0 };
+        e.edit(|s| {
+            let t = s.tracks.iter_mut().find(|t| t.name == "Gtr").unwrap();
+            t.clips = Some(vec![Clip::of_take(&take)]);
+            t.takes = vec![take.clone()];
+            t.gain_db = -4.0;
+            t.pan = 0.5;
+            t.tape.on = true;
+            Ok(())
+        })
+        .unwrap();
+        let n = e.history().len();
+        e.execute(Command::DuplicateTrack { track: "Gtr".into(), name: None, settings_only: false }, Who::You).unwrap();
+        e.execute(Command::DuplicateTrack { track: "Gtr".into(), name: Some("Gtr L".into()), settings_only: true }, Who::You).unwrap();
+        assert!(e.execute(Command::DuplicateTrack { track: "Gtr".into(), name: Some("kit".into()), settings_only: true }, Who::You).is_err(), "a name in use");
+        let s = e.song().unwrap().clone();
+        assert_eq!(s.tracks.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Kit", "Gtr", "Gtr L", "Gtr 2"], "each copy right after its track");
+        let (gtr, whole, bare) = (&s.tracks[1], &s.tracks[3], &s.tracks[2]);
+        assert_eq!((whole.gain_db, whole.pan, whole.tape.on, whole.clips().len(), whole.takes.len()), (-4.0, 0.5, true, 1, 1));
+        assert_ne!(whole.takes[0].file, gtr.takes[0].file, "its own copy of the take");
+        assert!(dir.join(&whole.takes[0].file).is_file() && dir.join(whole.takes[0].di.as_ref().unwrap()).is_file());
+        assert!(e.take_audio(whole.id, 1).is_some());
+        assert_eq!((bare.gain_db, bare.pan, bare.tape.on, bare.role), (-4.0, 0.5, true, gtr.role));
+        assert!(bare.clips().is_empty() && bare.takes.is_empty());
+        e.undo();
+        e.undo();
+        assert_eq!(e.history().len(), n);
+        assert_eq!(e.song().unwrap().tracks.len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -5208,6 +5885,75 @@ mod tests {
         let s = e.song().unwrap();
         let first = s.tracks[1].notes()[0].t_s;
         assert!((first - (bar1 + 0.5)).abs() < 0.01, "{first}");
+    }
+
+    #[test]
+    fn a_keyboard_preset_saved_on_one_track_opens_on_another() {
+        use aquafire_studio_model::{Instrument, KeysSynth};
+        let (mut e, _dir) = drum_engine("keyspreset");
+        let run = |e: &mut Engine, json: &str| e.execute(serde_json::from_str(json).unwrap(), Who::You);
+        run(&mut e, r#"{"cmd":"add_track","name":"Glass","kind":"vitrum"}"#).unwrap();
+        run(&mut e, r#"{"cmd":"add_track","name":"Pad","kind":"keys"}"#).unwrap();
+        run(&mut e, r#"{"cmd":"set_keys","track":"Glass","sound":"velvet","set":{"tape":0.7,"beating":0.2}}"#).unwrap();
+        assert!(run(&mut e, r#"{"cmd":"save_keys_preset","track":"Glass","name":" "}"#).is_err());
+        run(&mut e, r#"{"cmd":"save_keys_preset","track":"Glass","name":"Soft glass"}"#).unwrap();
+        let of = |e: &Engine, name: &str| e.song().unwrap().tracks.iter().find(|t| t.name == name).unwrap().midi.clone().unwrap();
+        assert_eq!(of(&e, "Glass").profile.as_deref(), Some("Soft glass"));
+        // It is the album's: the other track (any song's) takes the synth, sound and controls.
+        run(&mut e, r#"{"cmd":"open_keys_preset","track":"Pad","name":"soft GLASS"}"#).unwrap();
+        let m = of(&e, "Pad");
+        assert_eq!(m.instrument, Instrument::Keys { synth: KeysSynth::Vitrum, sound: "Velvet Glass".into(), set: [("beating".to_string(), 0.2), ("tape".to_string(), 0.7)].into() });
+        assert_eq!(m.profile.as_deref(), Some("Soft glass"));
+        e.undo().unwrap();
+        assert!(matches!(of(&e, "Pad").instrument, Instrument::Keys { synth: KeysSynth::Organ, .. }));
+        assert!(run(&mut e, r#"{"cmd":"open_keys_preset","track":"Pad","name":"nothing"}"#).is_err());
+        assert!(run(&mut e, r#"{"cmd":"open_keys_preset","track":"Kit","name":"Soft glass"}"#).is_err(), "a drum track has no keys");
+        run(&mut e, r#"{"cmd":"delete_keys_preset","name":"Soft glass"}"#).unwrap();
+        assert!(run(&mut e, r#"{"cmd":"open_keys_preset","track":"Pad","name":"Soft glass"}"#).is_err());
+    }
+
+    #[test]
+    fn a_keyboard_track_keeps_its_synth_sound_controls_and_note_lengths() {
+        use aquafire_studio_model::{Instrument, KeysSynth};
+        let (mut e, dir) = drum_engine("keys");
+        let run = |e: &mut Engine, json: &str| e.execute(serde_json::from_str(json).unwrap(), Who::You);
+        run(&mut e, r#"{"cmd":"add_track","name":"Organ","kind":"keys"}"#).unwrap();
+        let keys = |e: &Engine| match &e.song().unwrap().tracks[1].midi.as_ref().unwrap().instrument {
+            Instrument::Keys { synth, sound, set } => (*synth, sound.clone(), set.clone()),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(keys(&e).0, KeysSynth::Organ);
+        // Controls are checked by id and kept in range.
+        run(&mut e, r#"{"cmd":"set_keys","track":"Organ","set":{"upper.drawbar8":12,"rotary.speed-preset":2}}"#).unwrap();
+        assert_eq!(keys(&e).2.get("upper.drawbar8"), Some(&8.0));
+        assert_eq!(keys(&e).2.get("rotary.speed-preset"), Some(&2.0));
+        assert!(run(&mut e, r#"{"cmd":"set_keys","track":"Organ","set":{"no.such":1}}"#).is_err());
+        assert!(run(&mut e, r#"{"cmd":"set_keys","track":"Kit","set":{"upper.drawbar8":1}}"#).is_err(), "a drum track has no keys");
+        // Another synth starts from its own first sound with nothing changed.
+        run(&mut e, r#"{"cmd":"set_keys","track":"Organ","synth":"obxf"}"#).unwrap();
+        let (k, sound, set) = keys(&e);
+        assert_eq!(k, KeysSynth::Obxf);
+        assert!(set.is_empty() && !sound.is_empty(), "{sound:?} {set:?}");
+        e.undo().unwrap();
+        assert_eq!(keys(&e).0, KeysSynth::Organ);
+        assert_eq!(keys(&e).2.len(), 2);
+        run(&mut e, r#"{"cmd":"set_keys","track":"Organ","reset":true}"#).unwrap();
+        assert!(keys(&e).2.is_empty());
+        // A written note keeps its length.
+        run(&mut e, r#"{"cmd":"edit_notes","track":"Organ","add":[{"bar":1,"key":60,"stop_s":1.5},{"bar":2,"key":64}]}"#).unwrap();
+        let s = e.song().unwrap();
+        let notes = s.tracks[1].notes();
+        assert_eq!(notes.iter().map(|n| (n.key, n.len_s)).collect::<Vec<_>>(), [(60, 1.5), (64, 0.0)]);
+        // A note played a little late is quantized onto the grid, and its length set in beats.
+        run(&mut e, r#"{"cmd":"edit_notes","track":"Organ","add":[{"bar":3.02,"key":67,"len_s":0.4}]}"#).unwrap();
+        assert!(run(&mut e, r#"{"cmd":"quantize","track":"Organ","grid":"1/7"}"#).is_err());
+        run(&mut e, r#"{"cmd":"quantize","track":"Organ","from_bar":3,"to_bar":4}"#).unwrap();
+        run(&mut e, r#"{"cmd":"set_note_length","track":"Organ","notes":[{"bar":3,"key":67}],"beats":2}"#).unwrap();
+        let s = e.song().unwrap();
+        let n = s.tracks[1].notes().iter().find(|n| n.key == 67).copied().unwrap();
+        assert!((s.s_to_bar(n.t_s) - 3.0).abs() < 1e-6 && (n.len_s - 2.0 * s.beat_s()).abs() < 1e-9);
+        assert!(run(&mut e, r#"{"cmd":"quantize","track":"Organ","from_bar":3,"to_bar":4}"#).is_err());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -5279,7 +6025,7 @@ mod tests {
         e.set_autosave(false);
         let mut song = empty_song();
         song.length_s = 1.0;
-        let stem = |id: u32, name: &str, pan: f32, mute: bool| Track { id, name: name.into(), role: Role::Guitar, source: Source::Stem, file: PathBuf::new(), gain_db: -6.0, pan, mute, solo: false, clips: Some(vec![Clip::whole(1.0)]), takes: vec![], group_id: None, midi: None, tab: None, tone: None, eq: Default::default() };
+        let stem = |id: u32, name: &str, pan: f32, mute: bool| Track { id, name: name.into(), role: Role::Guitar, source: Source::Stem, file: PathBuf::new(), gain_db: -6.0, pan, mute, solo: false, clips: Some(vec![Clip::whole(1.0)]), takes: vec![], group_id: None, midi: None, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default() };
         song.tracks = vec![stem(0, "Drums", 0.0, false), stem(1, "Gtr L", -1.0, false), stem(2, "Gtr R", 1.0, true)];
         song.tracks[0].role = Role::Drums;
         e.song = Some(Arc::new(song));
@@ -5309,7 +6055,7 @@ mod tests {
         e.set_autosave(false);
         let mut song = empty_song();
         song.length_s = 1.0;
-        song.tracks = vec![Track { id: 0, name: "Bass".into(), role: Role::Bass, source: Source::Stem, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::whole(1.0)]), takes: vec![], group_id: None, midi: None, tab: None, tone: None, eq: Default::default() }];
+        song.tracks = vec![Track { id: 0, name: "Bass".into(), role: Role::Bass, source: Source::Stem, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::whole(1.0)]), takes: vec![], group_id: None, midi: None, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default() }];
         e.song = Some(Arc::new(song));
         e.song_dir = Some(dir);
         let tone: Vec<f32> = (0..48_000).map(|i| (i as f32 * 100.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5).collect();
@@ -5345,11 +6091,95 @@ mod tests {
     }
 
     #[test]
+    fn a_tracks_tape_is_heard_in_playback_and_bounces_and_switches_off() {
+        if !aquafire_studio_plugins::tape::installed() {
+            eprintln!("skipped: the tape plugin is not on LV2_PATH");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("aquafire-studio-tape-{}", std::process::id()));
+        let mut e = Engine::new(dir.clone());
+        e.set_autosave(false);
+        let mut song = empty_song();
+        song.length_s = 1.0;
+        song.tracks = vec![Track { id: 0, name: "Vox".into(), role: Role::Guitar, source: Source::Stem, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::whole(1.0)]), takes: vec![], group_id: None, midi: None, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default() }];
+        e.song = Some(Arc::new(song));
+        e.song_dir = Some(dir);
+        let tone: Vec<f32> = (0..48_000).map(|i| (i as f32 * 220.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5).collect();
+        let src = Arc::new(project::Audio { sample_rate: 48_000, channels: vec![tone] });
+        e.audio.insert(0, src.clone());
+        let rms = |a: &Audio| (a.channels[0][24_000..].iter().map(|v| v * v).sum::<f32>() / 24_000.0).sqrt();
+        let set = |on: Option<bool>, drive: Option<f32>| Command::SetTape { track: "vox".into(), on, drive, saturation: None, bias: None, speed_ips: None, warmth: None, wow: None, flutter: None, hiss: None, mix: None, level_db: None, reset: false };
+        // Knobs alone change nothing that is heard: the machine is off.
+        e.execute(set(None, Some(0.8)), Who::You).unwrap();
+        assert!(Arc::ptr_eq(&e.render.load().tracks[0].audio, &src));
+        assert_eq!(e.execute(set(Some(true), None), Who::You).unwrap(), "Vox tape: 15 ips · drive 80%");
+        // A bounce waits for it: still one channel, as loud as before, no longer a pure tone.
+        let s = e.song().unwrap().clone();
+        let now = e.eq_now(&s, e.mix_tracks(&s, None));
+        assert_eq!(now[0].audio.channels.len(), 1);
+        assert!((rms(&now[0].audio) / rms(&src) - 1.0).abs() < 0.05, "{} of {}", rms(&now[0].audio), rms(&src));
+        assert_ne!(now[0].audio.channels[0][24_000..24_100], src.channels[0][24_000..24_100]);
+        // Off: the track's own audio again.
+        e.execute(set(Some(false), None), Who::You).unwrap();
+        assert!(Arc::ptr_eq(&e.render.load().tracks[0].audio, &src));
+        assert_eq!(e.song().unwrap().tracks[0].tape.drive, 0.8, "off keeps the knobs");
+    }
+
+    #[test]
+    fn rides_a_compressor_and_a_reverb_send_are_set_played_and_undone() {
+        let mut e = Engine::new(std::env::temp_dir().join("aquafire-studio-no-album"));
+        e.set_autosave(false);
+        let mut song = empty_song();
+        song.length_s = 10.0;
+        song.tracks = vec![Track { id: 0, name: "Vox".into(), role: Role::Guitar, source: Source::Stem, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::whole(10.0)]), takes: vec![], group_id: None, midi: None, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default() }];
+        e.song = Some(Arc::new(song));
+        e.song_dir = Some(std::env::temp_dir());
+        let src = Arc::new(project::Audio { sample_rate: 48_000, channels: vec![(0..480_000).map(|i| (i as f32 * 0.05).sin() * 0.25).collect()] });
+        e.audio.insert(0, src.clone());
+        e.publish();
+
+        // A fade out over the last two seconds; then a dip in the middle that leaves it alone.
+        let ride = |from: &str, to: &str, from_db, to_db| Command::RideVolume { track: "vox".into(), from: Pos::At(from.into()), to: Pos::At(to.into()), from_db, to_db };
+        assert_eq!(e.execute(ride("8s", "10s", None, -60.0), Who::You).unwrap(), "Vox volume rides from +0.0 dB to silence");
+        e.execute(ride("2s", "4s", Some(-6.0), -6.0), Who::You).unwrap();
+        let strip = e.song().unwrap().tracks[0].strip.clone();
+        assert_eq!((strip.ride_db(1.0), strip.ride_db(3.0), strip.ride_db(6.0), strip.ride_db(10.0)), (0.0, -6.0, 0.0, -60.0));
+        let st = e.render.load();
+        assert!((st.rides[0].at(144_000) - 0.501).abs() < 0.002);
+        assert_eq!(st.rides[0].at(480_000), 0.0);
+        // All of them replaced, and undone.
+        let n = e.history().len();
+        e.execute(Command::SetRides { track: "Vox".into(), points: vec![RidePoint { at: Pos::At("1s".into()), db: -3.0 }], stroke: Some(1) }, Who::You).unwrap();
+        e.execute(Command::SetRides { track: "Vox".into(), points: vec![RidePoint { at: Pos::At("1s".into()), db: -4.0 }], stroke: Some(1) }, Who::You).unwrap();
+        assert_eq!(e.history().len(), n + 1, "one drag is one undo step");
+        assert_eq!(e.song().unwrap().tracks[0].strip.ride_db(5.0), -4.0);
+        e.undo().unwrap();
+        assert_eq!(e.song().unwrap().tracks[0].strip, strip);
+        e.execute(Command::SetRides { track: "Vox".into(), points: vec![], stroke: None }, Who::You).unwrap();
+        assert!(e.render.load().rides[0].0.is_empty());
+
+        // The compressor and the send change what the track plays: a stereo copy with a tail.
+        assert!(Arc::ptr_eq(&e.render.load().tracks[0].audio, &src));
+        assert_eq!(e.execute(Command::SetSend { track: "Vox".into(), db: Some(-12.0) }, Who::You).unwrap(), "Vox reverb send -12.0 dB");
+        e.execute(Command::SetCompressor { track: "Vox".into(), on: Some(true), threshold_db: Some(-30.0), ratio: Some(4.0), attack_ms: None, release_ms: None, makeup_db: None }, Who::You).unwrap();
+        assert!(e.execute(Command::SetReverb { kind: Some("plate".into()), decay_s: Some(2.0), predelay_ms: None, tone: None, level_db: None }, Who::You).unwrap().starts_with("Reverb: Plate, 2.0 s"));
+        let s = e.song().unwrap().clone();
+        let now = e.eq_now(&s, e.mix_tracks(&s, None));
+        assert_eq!(now[0].audio.channels.len(), 2);
+        let rms = |a: &Audio| (a.channels[0][24_000..48_000].iter().map(|v| v * v).sum::<f32>() / 24_000.0).sqrt();
+        assert!(rms(&now[0].audio) < rms(&src) * 0.7);
+        e.execute(Command::SetSend { track: "Vox".into(), db: None }, Who::You).unwrap();
+        e.execute(Command::SetCompressor { track: "Vox".into(), on: Some(false), threshold_db: None, ratio: None, attack_ms: None, release_ms: None, makeup_db: None }, Who::You).unwrap();
+        assert!(Arc::ptr_eq(&e.render.load().tracks[0].audio, &src));
+        assert!(e.execute(Command::SetReverb { kind: Some("cave".into()), decay_s: None, predelay_ms: None, tone: None, level_db: None }, Who::You).is_err());
+    }
+
+    #[test]
     fn groups_keep_their_tracks_together_and_act_on_them() {
         let mut e = Engine::new(std::env::temp_dir().join("aquafire-studio-no-album"));
         e.set_autosave(false);
         let mut song = empty_song();
-        let tr = |id: u32, name: &str| Track { id, name: name.into(), role: Role::Guitar, source: Source::Stem, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::whole(1.0)]), takes: vec![], group_id: None, midi: None, tab: None, tone: None, eq: Default::default() };
+        let tr = |id: u32, name: &str| Track { id, name: name.into(), role: Role::Guitar, source: Source::Stem, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::whole(1.0)]), takes: vec![], group_id: None, midi: None, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default() };
         song.tracks = vec![tr(0, "Gtr L"), tr(1, "Drums"), tr(2, "Gtr R"), tr(3, "Bass")];
         e.song = Some(Arc::new(song));
         e.song_dir = Some(std::env::temp_dir());
@@ -5408,9 +6238,11 @@ mod tests {
             click: Default::default(),
             notes: vec![],
             master_db: -6.0,
+            master: Default::default(),
             practice: Default::default(),
             groups: Vec::new(),
             tempo_sections: Vec::new(),
+            reverb: Default::default(),
         }));
         e.song_dir = Some(std::env::temp_dir());
         e.execute(Command::AddTrack { name: "Gtr".into(), kind: None }, Who::You).unwrap();
@@ -5511,9 +6343,11 @@ mod tests {
             click: Click::default(),
             notes: vec![],
             master_db: -6.0,
+            master: Default::default(),
             practice: Default::default(),
             groups: Vec::new(),
             tempo_sections: Vec::new(),
+            reverb: Default::default(),
         };
         let at = |t: &str| resolve_pos(&s, &Pos::At(t.into())).unwrap();
         assert_eq!(resolve_pos(&s, &Pos::Bar(2.5)).unwrap(), 4.0);
@@ -5554,7 +6388,7 @@ mod tests {
         tone.gate.on = false;
         let take = Take { id: 1, number: 1, group: 1, file: "audio/gtr/take-1.wav".into(), di: Some("audio/gtr/take-1-di.wav".into()), start_s: 0.0, len_s: 0.5, tone: String::new(), tone_key: None, level_db: Some(0.0), peak_db: 0.0 };
         let mut song = empty_song();
-        song.tracks = vec![Track { eq: Default::default(), id: 1, name: "Gtr".into(), role: Role::Guitar, source: Source::Recorded, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(Vec::new()), takes: vec![take], group_id: None, midi: None, tab: None, tone: Some(tone) }];
+        song.tracks = vec![Track { eq: Default::default(), tape: Default::default(), strip: Default::default(), id: 1, name: "Gtr".into(), role: Role::Guitar, source: Source::Recorded, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(Vec::new()), takes: vec![take], group_id: None, midi: None, tab: None, tone: Some(tone) }];
         e.song = Some(Arc::new(song));
         e.song_dir = Some(dir.clone());
         e.takes.insert((1, 1), Arc::new(silent));
@@ -5604,7 +6438,7 @@ mod tests {
         let take = Take { id: 1, number: 1, group: 1, file: "audio/gtr/take-1.wav".into(), di: Some("audio/gtr/take-1-di.wav".into()), start_s: 0.0, len_s: 0.5, tone: String::new(), tone_key: None, level_db: Some(-6.0), peak_db: 0.0 };
         let mut song = empty_song();
         song.click.enabled = false;
-        song.tracks = vec![Track { eq: Default::default(), id: 1, name: "Gtr".into(), role: Role::Guitar, source: Source::Recorded, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::of_take(&take)]), takes: vec![take], group_id: None, midi: None, tab: None, tone: Some(tone.clone()) }];
+        song.tracks = vec![Track { eq: Default::default(), tape: Default::default(), strip: Default::default(), id: 1, name: "Gtr".into(), role: Role::Guitar, source: Source::Recorded, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::of_take(&take)]), takes: vec![take], group_id: None, midi: None, tab: None, tone: Some(tone.clone()) }];
         e.song = Some(Arc::new(song));
         e.song_dir = Some(dir.clone());
         e.takes.insert((1, 1), Arc::new(silent));
@@ -5655,7 +6489,7 @@ mod tests {
         let mut e = Engine::new(std::env::temp_dir().join("aquafire-studio-no-album"));
         e.set_autosave(false);
         let mut song = empty_song();
-        let tr = |id: u32, name: &str, source| Track { id, name: name.into(), role: Role::Guitar, source, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(Vec::new()), takes: vec![], group_id: None, midi: None, tab: None, tone: None, eq: Default::default() };
+        let tr = |id: u32, name: &str, source| Track { id, name: name.into(), role: Role::Guitar, source, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(Vec::new()), takes: vec![], group_id: None, midi: None, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default() };
         song.tracks = vec![tr(0, "Stem", Source::Stem), tr(1, "Rhythm L", Source::Recorded), tr(2, "Rhythm R", Source::Recorded)];
         e.song = Some(Arc::new(song));
         e.song_dir = Some(std::env::temp_dir());
@@ -5695,7 +6529,7 @@ mod tests {
         let mut e = Engine::new(std::env::temp_dir().join("aquafire-studio-no-album"));
         e.set_autosave(false);
         let mut song = empty_song();
-        let tr = |id: u32, name: &str| Track { id, name: name.into(), role: Role::Guitar, source: Source::Stem, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::whole(1.0)]), takes: vec![], group_id: None, midi: None, tab: None, tone: None, eq: Default::default() };
+        let tr = |id: u32, name: &str| Track { id, name: name.into(), role: Role::Guitar, source: Source::Stem, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::whole(1.0)]), takes: vec![], group_id: None, midi: None, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default() };
         song.tracks = vec![tr(0, "Drums"), tr(1, "Gtr L"), tr(2, "Gtr R"), tr(3, "Bass"), tr(4, "Vox")];
         e.song = Some(Arc::new(song));
         e.song_dir = Some(std::env::temp_dir());
@@ -5744,9 +6578,11 @@ mod tests {
             click: Default::default(),
             notes: vec![],
             master_db: -6.0,
+            master: Default::default(),
             practice: Default::default(),
             groups: Vec::new(),
             tempo_sections: Vec::new(),
+            reverb: Default::default(),
         }));
         let run = |e: &mut Engine, json: &str| e.execute(serde_json::from_str(json).unwrap(), Who::You);
         // Backwards is the same loop, and the section between is inside it.
@@ -5780,9 +6616,11 @@ mod tests {
             click: Default::default(),
             notes: vec![],
             master_db: -6.0,
+            master: Default::default(),
             practice: Default::default(),
             groups: Vec::new(),
             tempo_sections: Vec::new(),
+            reverb: Default::default(),
         }));
         e.song_dir = Some(std::env::temp_dir());
         e.execute(Command::AddTrack { name: "Gtr".into(), kind: None }, Who::You).unwrap();

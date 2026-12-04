@@ -1,0 +1,206 @@
+//! What a track's channel strip does besides its fader, pan, tape and EQ: volume rides (the
+//! level changing through the song), a compressor, and how much of the track goes to the
+//! song's reverb.
+
+use crate::{Compressor, ReverbKind};
+use serde::{Deserialize, Serialize};
+
+/// A ride at or under this is silence.
+pub const RIDE_OFF_DB: f32 = -60.0;
+pub const RIDE_MAX_DB: f32 = 12.0;
+
+/// One point of a volume ride: the level at a time, on top of the track's fader. Between two
+/// points the level moves in a straight line (in dB); before the first and after the last it
+/// stays where that point puts it.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Ride {
+    pub t_s: f64,
+    pub db: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct Strip {
+    /// In time order, no two at the same time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rides: Vec<Ride>,
+    /// After the EQ, before the fader.
+    #[serde(default, skip_serializing_if = "comp_unset")]
+    pub comp: Compressor,
+    /// How much of the track (after its compressor) goes to the song's reverb, dB; `None`
+    /// is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_db: Option<f32>,
+}
+
+fn comp_unset(c: &Compressor) -> bool {
+    *c == Compressor::default()
+}
+
+impl Strip {
+    pub fn is_unset(&self) -> bool {
+        *self == Strip::default()
+    }
+
+    /// Puts the rides in order, in range and one to a time.
+    pub fn tidy(&mut self) {
+        self.rides.retain(|r| r.t_s.is_finite() && r.db.is_finite());
+        for r in &mut self.rides {
+            r.t_s = r.t_s.max(0.0);
+            r.db = r.db.clamp(RIDE_OFF_DB, RIDE_MAX_DB);
+        }
+        self.rides.sort_by(|a, b| a.t_s.total_cmp(&b.t_s));
+        // Of two at one time the later written wins.
+        let mut out: Vec<Ride> = Vec::with_capacity(self.rides.len());
+        for r in self.rides.drain(..) {
+            match out.last_mut() {
+                Some(l) if (l.t_s - r.t_s).abs() < 1e-4 => *l = r,
+                _ => out.push(r),
+            }
+        }
+        self.rides = out;
+        self.send_db = self.send_db.filter(|v| v.is_finite()).map(|v| v.clamp(-40.0, 6.0));
+    }
+
+    /// The ride's level at `t_s`, dB (0 with no rides).
+    pub fn ride_db(&self, t_s: f64) -> f32 {
+        let r = &self.rides;
+        let i = r.partition_point(|p| p.t_s <= t_s);
+        match (i.checked_sub(1).map(|k| r[k]), r.get(i)) {
+            (None, None) => 0.0,
+            (Some(a), None) => a.db,
+            (None, Some(b)) => b.db,
+            (Some(a), Some(b)) => a.db + (b.db - a.db) * ((t_s - a.t_s) / (b.t_s - a.t_s).max(1e-9)) as f32,
+        }
+    }
+
+    /// Puts a straight ride from `a` to `b` (seconds, dB) in place of what was between them,
+    /// keeping the level outside as it was.
+    pub fn ride(&mut self, a: Ride, b: Ride) {
+        let (before, after) = (self.ride_db(a.t_s), self.ride_db(b.t_s));
+        let had = !self.rides.is_empty();
+        self.rides.retain(|r| r.t_s < a.t_s - 1e-4 || r.t_s > b.t_s + 1e-4);
+        // Hold the level there was just outside, so only the stretch between changes.
+        const EDGE: f64 = 0.002;
+        if a.t_s > EDGE && (had || before != a.db) && (before - a.db).abs() > 0.01 {
+            self.rides.push(Ride { t_s: a.t_s - EDGE, db: before });
+        }
+        self.rides.push(a);
+        self.rides.push(b);
+        if had && (after - b.db).abs() > 0.01 {
+            self.rides.push(Ride { t_s: b.t_s + EDGE, db: after });
+        }
+        self.tidy();
+    }
+
+    /// Time `len_s` put in at `at_s`: later points move later.
+    pub fn insert_time(&mut self, at_s: f64, len_s: f64) {
+        self.rides.iter_mut().filter(|r| r.t_s >= at_s - 1e-6).for_each(|r| r.t_s += len_s);
+    }
+
+    /// `a..b` taken out: points inside go, later ones move earlier.
+    pub fn remove_time(&mut self, a: f64, b: f64) {
+        self.rides.retain(|r| !(r.t_s >= a - 1e-6 && r.t_s < b - 1e-6));
+        self.rides.iter_mut().filter(|r| r.t_s >= b - 1e-6).for_each(|r| r.t_s -= b - a);
+        self.tidy();
+    }
+
+    pub fn summary(&self) -> String {
+        match self.rides.len() {
+            0 => "no rides".into(),
+            n => format!("{n} ride point{}", if n == 1 { "" } else { "s" }),
+        }
+    }
+}
+
+/// The song's one reverb: every track sends to it by its own amount, so they sit in the same
+/// space. The same reverb the drum kit has.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Reverb {
+    pub kind: ReverbKind,
+    /// How long the tail rings, seconds (0.2 to 8; Gated: how long the gate stays open).
+    pub decay_s: f32,
+    /// The gap before the reverb starts, ms (0 to 120): more keeps the track up front.
+    pub predelay_ms: f32,
+    /// 0 dark … 1 bright.
+    pub tone: f32,
+    /// The whole reverb's level, dB (−24 to +12).
+    pub level_db: f32,
+}
+
+impl Default for Reverb {
+    fn default() -> Reverb {
+        Reverb { kind: ReverbKind::Hall, decay_s: 2.2, predelay_ms: 25.0, tone: 0.5, level_db: 0.0 }
+    }
+}
+
+impl Reverb {
+    pub fn is_unset(&self) -> bool {
+        *self == Reverb::default()
+    }
+
+    pub fn clamped(mut self) -> Reverb {
+        let d = Reverb::default();
+        let ok = |v: f32, d: f32| if v.is_finite() { v } else { d };
+        self.decay_s = ok(self.decay_s, d.decay_s).clamp(0.2, 8.0);
+        self.predelay_ms = ok(self.predelay_ms, d.predelay_ms).clamp(0.0, 120.0);
+        self.tone = ok(self.tone, d.tone).clamp(0.0, 1.0);
+        self.level_db = ok(self.level_db, 0.0).clamp(-24.0, 12.0);
+        self
+    }
+
+    /// A number that changes whenever the reverb's sound does.
+    pub fn sound_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.kind.index().hash(&mut h);
+        for v in [self.decay_s, self.predelay_ms, self.tone, self.level_db] {
+            v.to_bits().hash(&mut h);
+        }
+        h.finish()
+    }
+
+    pub fn summary(&self) -> String {
+        format!("{}, {:.1} s, pre-delay {:.0} ms, tone {:.0}%, {:+.1} dB", self.kind.label(), self.decay_s, self.predelay_ms, self.tone * 100.0, self.level_db)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_ride_moves_in_a_straight_line_between_its_points_and_holds_outside() {
+        let mut s = Strip::default();
+        assert_eq!(s.ride_db(3.0), 0.0);
+        s.rides = vec![Ride { t_s: 10.0, db: 0.0 }, Ride { t_s: 20.0, db: -12.0 }];
+        assert_eq!((s.ride_db(0.0), s.ride_db(10.0), s.ride_db(15.0), s.ride_db(20.0), s.ride_db(99.0)), (0.0, 0.0, -6.0, -12.0, -12.0));
+    }
+
+    #[test]
+    fn a_ride_put_on_part_of_a_track_leaves_the_rest_as_it_was() {
+        let mut s = Strip::default();
+        // A dip in the middle: the track is back at its level after it.
+        s.ride(Ride { t_s: 10.0, db: -6.0 }, Ride { t_s: 20.0, db: -6.0 });
+        assert_eq!(s.ride_db(5.0), 0.0);
+        assert_eq!(s.ride_db(15.0), -6.0);
+        // The first ride of a track holds to the end (a fade out stays out).
+        assert_eq!(s.ride_db(30.0), -6.0);
+        let mut s = Strip { rides: vec![Ride { t_s: 0.0, db: -3.0 }], ..Default::default() };
+        s.ride(Ride { t_s: 10.0, db: 0.0 }, Ride { t_s: 20.0, db: 0.0 });
+        assert_eq!((s.ride_db(5.0), s.ride_db(15.0), s.ride_db(25.0)), (-3.0, 0.0, -3.0));
+        assert!(s.rides.windows(2).all(|w| w[0].t_s < w[1].t_s));
+    }
+
+    #[test]
+    fn rides_move_with_time_put_in_and_taken_out() {
+        let mut s = Strip { rides: vec![Ride { t_s: 5.0, db: 0.0 }, Ride { t_s: 12.0, db: -3.0 }, Ride { t_s: 30.0, db: -9.0 }], ..Default::default() };
+        s.insert_time(10.0, 4.0);
+        assert_eq!(s.rides.iter().map(|r| r.t_s).collect::<Vec<_>>(), [5.0, 16.0, 34.0]);
+        s.remove_time(10.0, 20.0);
+        assert_eq!(s.rides.iter().map(|r| r.t_s).collect::<Vec<_>>(), [5.0, 24.0]);
+        s.rides.push(Ride { t_s: 1.0, db: 99.0 });
+        s.tidy();
+        assert_eq!((s.rides[0].t_s, s.rides[0].db), (1.0, RIDE_MAX_DB));
+    }
+}
