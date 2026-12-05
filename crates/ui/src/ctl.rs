@@ -10,7 +10,7 @@ use aquafire_studio_control::ui::COMMANDS;
 use aquafire_studio_engine::{Command, Pos};
 use std::time::Instant;
 
-/// A tab's name for the CLI: its label in lower case, but the Selected Track tab stays "tone".
+/// A tab's name for the CLI: its label in lower case, but the Sound tab stays "tone".
 fn mode_key(label: &str, mode: crate::Mode) -> String {
     if mode == crate::Mode::Tone { "tone".to_string() } else { label.to_lowercase() }
 }
@@ -39,7 +39,6 @@ pub(crate) enum UiCmd {
     Songs { open: Option<bool>, album: Option<String>, find: Option<String>, add: Option<bool> },
     AddTrackForm { open: bool },
     SongWidth { px: f32 },
-    CardsHeight { px: Option<f32> },
     Snap { to: aquafire_studio_model::Snap },
     Play,
     Stop,
@@ -219,7 +218,7 @@ impl App {
         let ctx = self.repaint.lock().ok().and_then(|g| g.clone());
         match cmd {
             UiCmd::Mode { mode } => {
-                let i = MODES.iter().position(|(n, m)| n.eq_ignore_ascii_case(mode.trim()) || mode_key(n, *m).eq_ignore_ascii_case(mode.trim())).ok_or_else(|| format!("no mode called {mode:?}: tone (the Selected Track tab), arrange, practice, record or mix"))?;
+                let i = MODES.iter().position(|(n, m)| n.eq_ignore_ascii_case(mode.trim()) || mode_key(n, *m).eq_ignore_ascii_case(mode.trim()) || (*m == crate::Mode::Tone && mode.trim().eq_ignore_ascii_case("selected track"))).ok_or_else(|| format!("no mode called {mode:?}: tone (the Sound tab), arrange, practice, record, mix or chat"))?;
                 self.mode = MODES[i].1;
             }
             UiCmd::SelectTrack { track } => {
@@ -386,10 +385,6 @@ impl App {
                 self.saved.song_w = Some(px);
                 self.saved.store();
             }
-            UiCmd::CardsHeight { px } => {
-                self.saved.cards_h = px.map(|p| p.max(0.0));
-                self.saved.store();
-            }
             UiCmd::Snap { to } => {
                 self.saved.snap = to;
                 self.saved.store();
@@ -501,7 +496,7 @@ impl App {
             }
             UiCmd::ChatStop => self.stop_chat(),
             UiCmd::AssistantModel { model } => self.set_ai_model(&model)?,
-            UiCmd::ChatOpen { open } => self.chat_open = open,
+            UiCmd::ChatOpen { open } => self.show_chat(open),
             UiCmd::ChatNew => {
                 if self.chat_busy() {
                     return Err("the assistant is still working; chat_stop first".into());
@@ -662,7 +657,6 @@ impl App {
                 }),
                 "add_track_form": self.add_track.is_some(),
                 "song_width": self.saved.song_w,
-                "cards_height": self.saved.cards_h,
                 "snap": self.saved.snap,
             },
             "tone_page": {
@@ -721,7 +715,7 @@ impl App {
                 "queued": self.chat_queue.iter().collect::<Vec<_>>(),
                 "model": self.ai.model,
                 "models": aquafire_studio_ai::MODELS.iter().map(|m| m.0).collect::<Vec<_>>(),
-                "open": self.chat_open,
+                "open": self.mode == crate::Mode::Chat,
                 "turns": chat_turns,
                 "last_request": last.map(|t| t.request.clone()),
                 "last_state": last.map(|t| match &t.state { chat::State::Running => "running".to_string(), chat::State::Done => "done".into(), chat::State::Stopped => "stopped".into(), chat::State::Failed(e) => format!("failed: {e}") }),

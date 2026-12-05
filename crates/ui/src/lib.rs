@@ -64,12 +64,6 @@ const SONG_W: f32 = 1028.0;
 /// the inspector keeps enough room for its cards.
 const SONG_W_MIN: f32 = 420.0;
 const INSPECTOR_W_MIN: f32 = 380.0;
-/// The assistant panel's smallest height, the cards' smallest height above it, and the gap.
-const CHAT_H_MIN: f32 = 160.0;
-const CARDS_H_MIN: f32 = 160.0;
-/// How close the cards/assistant border must come to a card's bottom edge to click onto it.
-const SNAP_PX: f32 = 18.0;
-const CHAT_GAP: f32 = 8.0;
 const DIVIDER_HIT_W: f32 = 14.0;
 /// Padding inside the inspector column; also the gap between the lanes and the status bar.
 const INSPECTOR_PAD: f32 = 10.0;
@@ -102,19 +96,25 @@ enum Mode {
     Tone,
     Record,
     Mix,
+    /// The assistant's conversation, and nothing else.
+    Chat,
 }
 
 /// The mode tabs at the top of the right-hand column.
 const TABS_H: f32 = 30.0;
 const TABS_GAP: f32 = 8.0;
 
-const MODES: [(&str, Mode); 5] = [
+/// Each tab has one job, and a card shows in one tab only: Sound is what the picked track sounds
+/// like, Arrange what is played and when, Practice learning the part, Record getting a take down,
+/// Mix how loud and where, Chat the assistant.
+const MODES: [(&str, Mode); 6] = [
     // The picked track's sound: a guitar's tone, a drum track's kit. Still "tone" to the CLI.
-    ("Selected Track", Mode::Tone),
+    ("Sound", Mode::Tone),
     ("Arrange", Mode::Arrange),
     ("Practice", Mode::Practice),
     ("Record", Mode::Record),
     ("Mix", Mode::Mix),
+    ("Chat", Mode::Chat),
 ];
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
@@ -138,10 +138,6 @@ struct Saved {
     repeat: bool,
     /// Width of the song area, set by dragging the divider (logical px).
     song_w: Option<f32>,
-    /// Most height the cards above the assistant may take (logical px); the border snaps to the
-    /// nearest card edge below it. `None`: 45% of the column.
-    #[serde(default)]
-    cards_h: Option<f32>,
     /// What dragged section borders and splits snap to (default: the beat).
     #[serde(default)]
     snap: aquafire_studio_model::Snap,
@@ -450,8 +446,8 @@ pub struct App {
     ai: aquafire_studio_ai::Settings,
     /// The open song's conversation with the assistant, and the song it belongs to.
     chat: chat::Chat,
-    /// The conversation is showing over the cards (it opens when a question is asked).
-    chat_open: bool,
+    /// The tab to go back to when the Chat tab is hidden.
+    chat_back: Mode,
     chat_for: Option<PathBuf>,
     chat_input: String,
     /// Requests sent while the assistant was working: asked one after another as it finishes.
@@ -621,7 +617,7 @@ impl App {
                 ai
             },
             chat: chat::Chat::default(),
-            chat_open: false,
+            chat_back: Mode::Arrange,
             chat_for: None,
             chat_input: String::new(),
             chat_queue: Default::default(),
@@ -1309,8 +1305,17 @@ impl App {
         self.chat = chat::Chat::load(self.chat_for.as_deref());
     }
 
+    /// Shows the Chat tab, or goes back to the tab it was opened from.
+    fn show_chat(&mut self, open: bool) {
+        if open && self.mode != Mode::Chat {
+            self.chat_back = self.mode;
+            self.mode = Mode::Chat;
+        } else if !open && self.mode == Mode::Chat {
+            self.mode = self.chat_back;
+        }
+    }
+
     fn ask(&mut self, request: String) {
-        self.chat_open = true;
         let request = request.trim().to_string();
         if request.is_empty() {
             return;
@@ -2130,6 +2135,7 @@ impl App {
         }
         // "/" or Ctrl+K: talk to the assistant.
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Slash) || i.consume_key(egui::Modifiers::COMMAND, Key::K)) {
+            self.show_chat(true);
             ctx.memory_mut(|m| m.request_focus(chat::input_id()));
             return;
         }
@@ -2619,7 +2625,7 @@ impl App {
             // Low latency only where you play in; playback gets headroom.
             let (rec, play) = (self.rec_frames(), self.play_frames());
             for (label, tip, now, playback) in [
-                ("Record & Selected Track", "Used in the Record and Selected Track tabs, while you play in: lower is less delay, but less headroom.", rec, false),
+                ("Record & Sound", "Used in the Record and Sound tabs, while you play in: lower is less delay, but less headroom.", rec, false),
                 ("Playback", "Used everywhere else: higher gives the drums, stems and tone room, so nothing glitches.", play, true),
             ] {
                 ui.label(RichText::new(label).color(t.text)).on_hover_text(tip);
@@ -2867,60 +2873,19 @@ impl App {
         ui.scope_builder(egui::UiBuilder::new().max_rect(tabs), |ui| {
             let sel = MODES.iter().position(|(_, m)| *m == self.mode).unwrap_or(0);
             if let Some(i) = widgets::tabs(ui, &t, &MODES.map(|m| m.0), sel, TABS_H) {
-                self.mode = MODES[i].1;
+                if MODES[i].1 == Mode::Chat {
+                    self.show_chat(true);
+                } else {
+                    self.mode = MODES[i].1;
+                }
             }
         });
         let area = Rect::from_min_max(Pos2::new(area.left(), tabs.bottom() + TABS_GAP), area.max);
         let layout_id = ui.make_persistent_id("cards_layout");
         // Last frame's cards: content height and each card's bottom, from the content's top.
         let (content_h, bottoms): (f32, Vec<f32>) = ui.data(|d| d.get_temp(layout_id)).unwrap_or((f32::INFINITY, Vec::new()));
-        let max_cards = (area.height() - CHAT_H_MIN - CHAT_GAP).max(CARDS_H_MIN);
-        // Closed, the assistant is an input bar docked under the cards. Open, it covers the
-        // cards from the bottom up to `cards_h` (by default 35% of the column stays showing; a
-        // height the musician dragged to is kept), snapping to a card's bottom edge nearby.
-        let _ = content_h;
-        let want = self.saved.cards_h.unwrap_or(area.height() * 0.35);
-        let mut cards_h = want.min(max_cards).max(CARDS_H_MIN.min(max_cards));
-        if cards_h < content_h - 0.5
-            && let Some(b) = bottoms.iter().copied().filter(|b| (*b - cards_h).abs() <= SNAP_PX && *b >= CARDS_H_MIN * 0.5 && *b <= max_cards).min_by(|a, b| (a - cards_h).abs().total_cmp(&(b - cards_h).abs()))
-        {
-            cards_h = b;
-        }
-        let bar = Rect::from_min_max(Pos2::new(area.left(), area.bottom() - chat::BAR_H), area.max);
-        let cards_rect = Rect::from_min_max(area.min, Pos2::new(area.right(), bar.top() - CHAT_GAP));
-        let chat_rect = if self.chat_open { Rect::from_min_max(Pos2::new(area.left(), area.top() + cards_h + CHAT_GAP), area.max) } else { bar };
-        let chat_layer = egui::Area::new(ui.make_persistent_id("chat_overlay")).order(egui::Order::Middle).fixed_pos(chat_rect.min - Vec2::new(0.0, CHAT_GAP)).constrain(false).show(ui.ctx(), |ui| {
-        // The open conversation blocks clicks to the cards under it.
-        ui.allocate_exact_size(chat_rect.size() + Vec2::new(0.0, CHAT_GAP), egui::Sense::click());
-        let handle = Rect::from_min_max(Pos2::new(area.left(), chat_rect.top() - CHAT_GAP), Pos2::new(area.right(), chat_rect.top()));
-        let r = if self.chat_open {
-            ui.interact(handle, ui.make_persistent_id("chat_divider"), egui::Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::ResizeVertical)
-        } else {
-            ui.interact(handle, ui.make_persistent_id("chat_divider"), egui::Sense::hover())
-        };
-        let raw_id = ui.make_persistent_id("cards_h_raw");
-        if r.drag_started() {
-            ui.data_mut(|d| d.insert_temp(raw_id, cards_h));
-        }
-        if r.dragged() {
-            // Follow the hand.
-            let raw: f32 = ui.data(|d| d.get_temp(raw_id)).unwrap_or(cards_h) + r.drag_delta().y;
-            ui.data_mut(|d| d.insert_temp(raw_id, raw));
-            self.saved.cards_h = Some(raw.clamp(CARDS_H_MIN, max_cards));
-            ui.ctx().request_repaint();
-        }
-        if r.drag_stopped() {
-            self.saved.cards_h = Some(cards_h);
-            self.saved.store();
-        }
-        if r.double_clicked() {
-            self.saved.cards_h = None;
-            self.saved.store();
-        }
-        if r.hovered() || r.dragged() {
-            let y = handle.center().y;
-            ui.painter().line_segment([Pos2::new(area.left() + 40.0, y), Pos2::new(area.right() - 40.0, y)], Stroke::new(2.0, t.accent));
-        }
+        // The Chat tab is the conversation over the whole column; no other tab shows it.
+        if self.mode == Mode::Chat {
         let suggestions: &[&str] = if self.snap.song.is_none() { &["Import a song", "What can you do?"] } else { &["Name the sections", "What's in the chorus?", "Loop the solo"] };
         let backend = match self.ai.backend {
             aquafire_studio_ai::Backend::Claude => format!("Claude · {}", self.ai.model.as_deref().map(aquafire_studio_ai::model_name).unwrap_or("default")),
@@ -2928,7 +2893,7 @@ impl App {
         };
         let queued: Vec<String> = self.chat_queue.iter().cloned().collect();
         let view = chat::View { t: &t, chat: &self.chat, busy: self.chat_busy(), queued: &queued, can_undo_last: self.can_undo_last_turn(), suggestions, backend: &backend, model: (self.ai.backend == aquafire_studio_ai::Backend::Claude).then(|| self.ai.model.as_deref().unwrap_or_default()) };
-        let chat_acts = chat::panel(ui, chat_rect, &view, &mut self.chat_input, self.chat_open);
+        let chat_acts = chat::panel(ui, area, &view, &mut self.chat_input, true);
         for a in chat_acts {
             match a {
                 chat::Action::Send(q) => self.ask(q),
@@ -2941,14 +2906,19 @@ impl App {
                 }
                 chat::Action::UndoLast => self.undo_last_turn(),
                 chat::Action::Copy(text) => copy_to_clipboard(ui.ctx(), text),
-                chat::Action::Open(o) => self.chat_open = o,
+                chat::Action::Open(o) => self.show_chat(o),
                 chat::Action::Model(m) => {
                     let _ = self.set_ai_model(&m);
                 }
             }
         }
-        });
-        let _ = chat_layer;
+            if self.kit_was_showing && self.kit_cmp.focus.is_some() {
+                self.quick(Command::KitFocus { track: None, part: None, mic: None, on: false, solo: None });
+            }
+            self.kit_was_showing = false;
+            return;
+        }
+        let cards_rect = area;
         ui.ctx().data_mut(|d| d.remove::<Vec<Rect>>(widgets::card_rects_id()));
         // The Kit view's COMPARE bar stays put above the scrolling column.
         let mut cards_rect = cards_rect;
@@ -2967,8 +2937,12 @@ impl App {
             egui::ScrollArea::vertical().id_salt("inspector_cards").auto_shrink([false, false]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible).show(ui, |ui| {
                 content_top = ui.min_rect().top();
                 let o = self.bounce_opts();
+                // One job per tab: a card shows in one tab only.
+                let mode = self.mode;
+                let (in_sound, arrange, mix) = (mode == Mode::Tone, mode == Mode::Arrange, mode == Mode::Mix);
                 if let Some(song) = self.snap.song.as_deref()
                     && let Some(tr) = self.selected_track.and_then(|id| song.track(id))
+                    && mode != Mode::Practice
                 {
                     let file = self.engine.try_lock().ok().and_then(|e| e.audio(tr.id).map(|a| track::FileInfo { seconds: a.seconds(), channels: a.channels.len(), sample_rate: a.sample_rate }));
                     let tv = track::View {
@@ -3027,9 +3001,11 @@ impl App {
                             notes_open: self.roll.open == Some(tr.id),
                             album: &self.snap.tone.album,
                         };
-                        keys_acts = plugin_scope(ui, |ui| keys::card_ui(ui, &kv, &mut d.keys_ui));
+                        if in_sound || arrange {
+                            keys_acts = plugin_scope(ui, |ui| keys::card_ui(ui, &kv, &mut d.keys_ui, in_sound));
+                            ui.add_space(CARD_GAP);
+                        }
                         drum_player = player;
-                        ui.add_space(CARD_GAP);
                     } else if let Some(m) = &tr.midi {
                         let d = &mut self.drums;
                         if d.scanned.is_none_or(|at| at.elapsed().as_secs() >= 10) {
@@ -3080,11 +3056,14 @@ impl App {
                             kit_open: kit_shows,
                             notes_open: self.roll.open == Some(tr.id),
                         };
-                        drum_acts = drums::card_ui(ui, &dv, &mut d.ui);
+                        if in_sound || arrange {
+                            drum_acts = drums::card_ui(ui, &dv, &mut d.ui, in_sound);
+                            ui.add_space(CARD_GAP);
+                        }
                         drum_player = player;
-                        ui.add_space(CARD_GAP);
                     }
                     // Every kind of track has a tape machine and an EQ, in the order they are heard.
+                    if in_sound {
                     let play_s = self.play_s();
                     let stem = self.engine.try_lock().ok().and_then(|e| e.audio(tr.id).cloned());
                     let src = tr.clips().iter().find(|c| !c.mute && play_s >= c.start_s && play_s < c.start_s + c.len_s).map(|c| tape::Src {
@@ -3105,24 +3084,30 @@ impl App {
                         track_acts.push(track::Action::Run(cmd));
                     }
                     ui.add_space(CARD_GAP);
-                    // Then the compressor, the reverb send and the volume line.
+                    }
+                    // Then the compressor (Sound), or the level, the reverb send and the volume line (Mix).
+                    if in_sound || mix {
                     let range = self.selection.filter(|x| x.track == tr.id && x.is_range()).map(|x| (x.a_s, x.b_s)).or_else(|| self.snap.loop_bars.map(|(a, b)| (song.bar_to_s(a).max(0.0), song.bar_to_s(b).min(song.length_s))));
                     let sv = strip::View { t: &t, song, track: tr, color: lanes::track_color(&t, tr), editing: self.rides_edit, range };
-                    for a in strip::cards(ui, &sv) {
+                    for a in strip::cards(ui, &sv, in_sound) {
                         match a {
                             strip::Action::Run(cmd) => track_acts.push(track::Action::Run(cmd)),
                             strip::Action::Edit(on) => self.rides_edit = on,
                         }
                     }
                     ui.add_space(CARD_GAP);
+                    }
                 } else if let Some(song) = self.snap.song.as_deref()
                     && let Some(g) = self.selected_group.and_then(|id| song.group(id))
+                    && mix
                 {
                     let color = song.members(g.id).next().map(|tr| lanes::track_color(&t, tr)).unwrap_or(t.accent);
                     track_acts = track::group_card_ui(ui, &track::GroupView { t: &t, song, group: g, color }, &mut self.group_ui);
                     ui.add_space(CARD_GAP);
                 }
-                if let (Some(sel), Some(song)) = (self.selection, self.snap.song.as_deref()) {
+                if let (Some(sel), Some(song)) = (self.selection, self.snap.song.as_deref())
+                    && arrange
+                {
                     clip_actions = inspector::clip_card(ui, &t, song, sel, self.range_all_tracks);
                     ui.add_space(CARD_GAP);
                 }
@@ -3158,7 +3143,9 @@ impl App {
                     Mode::Tone if kit_shows => plugin_scope(ui, |ui| self.kit_workbench(ui, false)),
                     // A keyboard track's sound is its Keys card above: no guitar tone.
                     Mode::Tone if keys_shows => {}
-                    Mode::Tone => {
+                    Mode::Tone => plugin_scope(ui, |ui| self.tone_workbench(ui)),
+                    Mode::Record => {
+                        // The guitar's way in: its port, meters and monitoring.
                         let pt = theme::FL;
                         let rig = self.snap.tone.rig.clone();
                         let port = self.audio.guitar_port().map(str::to_string);
@@ -3172,15 +3159,8 @@ impl App {
                             in_hold_db: self.tone_hold_db,
                             gate_open: self.meters.gate_open(),
                         };
-                        let cmds = plugin_scope(ui, |ui| {
-                            let cmds = tone::input_card(ui, &iv);
-                            ui.add_space(CARD_GAP);
-                            self.tone_workbench(ui);
-                            cmds
-                        });
-                        tone_cmds = cmds;
-                    }
-                    Mode::Record => {
+                        tone_cmds = plugin_scope(ui, |ui| tone::input_card(ui, &iv));
+                        ui.add_space(CARD_GAP);
                         if let Some(song) = self.snap.song.as_deref() {
                             let st = self.audio.status();
                             let l = aquafire_studio_audio::Latency::for_buffer(st.buffer);
@@ -3206,6 +3186,7 @@ impl App {
                             inspector::later(ui, &t, "Record", "M3", "Import or open a song first.");
                         }
                     }
+                    Mode::Chat => {}
                     Mode::Mix => {
                         let opts = self.bounce_opts();
                         if let Some(song) = self.snap.song.as_deref() {

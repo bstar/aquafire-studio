@@ -338,7 +338,7 @@ fn tone_card(ui: &mut Ui, v: &View, out: &mut Vec<Action>) {
             if widgets::toggle(ui, t, "Monitoring", m, t.ok).on_hover_text("Hear the guitar through the tone (M)").clicked() {
                 out.push(Action::Run(Command::SetMonitor { on: Some(!m), db: None }));
             }
-            if widgets::fl_button(ui, t, "Edit the tone", None, crate::fl::Face::Up, 26.0).on_hover_text("Open the Selected Track tab").clicked() {
+            if widgets::fl_button(ui, t, "Edit the tone", None, crate::fl::Face::Up, 26.0).on_hover_text("Open the Sound tab").clicked() {
                 out.push(Action::ToTone);
             }
         });

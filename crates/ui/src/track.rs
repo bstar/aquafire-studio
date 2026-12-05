@@ -119,7 +119,8 @@ pub fn card_ui(ui: &mut Ui, v: &View, st: &mut State) -> Vec<Action> {
     card(ui, t, |ui| {
         // Title: colour, name, what it is, close.
         ui.horizontal(|ui| {
-            crate::widgets::card_fold(ui, t, "Track", true);
+            // Folded (as it starts) it is one line: what is picked and its switches. Open, the rarer jobs.
+            crate::widgets::card_fold(ui, t, "Track", false);
             let (r, _) = ui.allocate_exact_size(Vec2::new(10.0, 10.0), egui::Sense::hover());
             ui.painter().rect_filled(r, egui::CornerRadius::same(2), v.color);
             ui.label(RichText::new(&tr.name).font(fonts::bold(13.0)).color(t.bright));
@@ -128,14 +129,15 @@ pub fn card_ui(ui: &mut Ui, v: &View, st: &mut State) -> Vec<Action> {
                 if widgets::pill_small(ui, t, "✕").on_hover_text("Close (Esc)").clicked() {
                     out.push(Action::Close);
                 }
-                if v.armed {
-                    badge(ui, "ARMED", t.raised, t.rec);
+                ui.spacing_mut().item_spacing.x = 3.0;
+                if widgets::fl_button(ui, t, "Arm", None, if v.armed { Face::Tint(t.rec) } else { Face::Up }, 16.0).on_hover_text("Record onto this track").clicked() {
+                    out.push(Action::Run(Command::Arm { track: if v.armed { None } else { Some(name.clone()) } }));
                 }
-                if tr.solo {
-                    badge(ui, "SOLO", t.ok, t.ink);
+                if widgets::fl_button(ui, t, "Solo", None, if tr.solo { Face::Tint(t.ok) } else { Face::Up }, 16.0).clicked() {
+                    out.push(Action::Run(Command::SetSolo { track: name.clone(), on: !tr.solo }));
                 }
-                if tr.mute {
-                    badge(ui, "MUTED", t.raised, t.orange);
+                if widgets::fl_button(ui, t, "Mute", None, if tr.mute { Face::Tint(t.orange) } else { Face::Up }, 16.0).clicked() {
+                    out.push(Action::Run(Command::SetMute { track: name.clone(), on: !tr.mute }));
                 }
             });
         });
@@ -143,7 +145,7 @@ pub fn card_ui(ui: &mut Ui, v: &View, st: &mut State) -> Vec<Action> {
             return;
         }
 
-        // One row: the name, then what is switched on, then level and pan.
+        // One row: the name (level and pan are in the Mix tab).
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             let r = ui.add(egui::TextEdit::singleline(&mut st.rename).desired_width(200.0)).on_hover_text("The track's name: type and press Enter");
@@ -153,25 +155,8 @@ pub fn card_ui(ui: &mut Ui, v: &View, st: &mut State) -> Vec<Action> {
                 out.push(Action::Run(Command::RenameTrack { track: name.clone(), name: st.rename.trim().to_string() }));
             }
             ui.add_space(8.0);
-            if widgets::fl_button(ui, t, "Mute", None, if tr.mute { Face::Tint(t.orange) } else { Face::Up }, 24.0).clicked() {
-                out.push(Action::Run(Command::SetMute { track: name.clone(), on: !tr.mute }));
-            }
-            if widgets::fl_button(ui, t, "Solo", None, if tr.solo { Face::Tint(t.ok) } else { Face::Up }, 24.0).clicked() {
-                out.push(Action::Run(Command::SetSolo { track: name.clone(), on: !tr.solo }));
-            }
-            if widgets::fl_button(ui, t, "Arm", None, if v.armed { Face::Tint(t.rec) } else { Face::Up }, 24.0).on_hover_text("Record onto this track").clicked() {
-                out.push(Action::Run(Command::Arm { track: if v.armed { None } else { Some(name.clone()) } }));
-            }
             if tr.role == aquafire_studio_model::Role::Guitar && !tr.is_midi() && btn(ui, if tr.tab.is_some() { "Tab" } else { "Tab (none yet)" }, v.tab_open).clicked() {
                 out.push(Action::Tab(if v.tab_open { None } else { Some(tr.id) }));
-            }
-            ui.add_space(8.0);
-            let level = format!("{:+.1} dB", tr.gain_db).replace('-', "−");
-            if btn(ui, &level, false).on_hover_text("Level (the fader on the track). Click: back to 0 dB").clicked() && tr.gain_db != 0.0 {
-                out.push(Action::Run(Command::SetGain { track: name.clone(), db: 0.0 }));
-            }
-            if btn(ui, &format!("pan {}", aquafire_studio_model::pan_label(tr.pan)), false).on_hover_text("Pan. Click: back to the centre").clicked() && tr.pan != 0.0 {
-                out.push(Action::Run(Command::SetPan { track: name.clone(), pan: 0.0 }));
             }
         });
 

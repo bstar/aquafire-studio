@@ -25,14 +25,14 @@ const fn s(group: &'static str, name: &'static str, args: &'static [&'static str
 
 pub const COMMANDS: &[Spec] = &[
     // Layout
-    s("Layout", "mode", &["mode"], "Switch the right-hand column's tab: tone (the Selected Track tab), arrange, practice, record or mix.", r#"{"cmd":"mode","mode":"tone"}"#),
+    s("Layout", "mode", &["mode"], "Switch the right-hand column's tab: tone (the Sound tab), arrange, practice, record, mix or chat.", r#"{"cmd":"mode","mode":"tone"}"#),
     s("Layout", "select_track", &["track?"], "Open a track's card (name or id); no track closes it. Same as clicking the track's name.", r#"{"cmd":"select_track","track":"Guitar"}"#),
     s("Layout", "select_group", &["group?"], "Open a group's card (name or id); no group closes it.", r#"{"cmd":"select_group","group":"Drums"}"#),
     s("Layout", "select", &["track", "from", "to?"], "Select in the lanes: the clip at FROM, or the range FROM–TO (bars or any position: \"Chorus 1\", \"1:23.5\").", r#"{"cmd":"select","track":"Guitar","from":33,"to":41}"#),
     s("Layout", "clear_selection", &[], "Clear the lane selection (Esc).", r#"{"cmd":"clear_selection"}"#),
     s("Layout", "range_all_tracks", &["on"], "Whether a range selection applies to every track.", r#"{"cmd":"range_all_tracks","on":true}"#),
     s("Layout", "clip", &["op"], "Edit the selection: split (at the playhead, Ctrl+T), remove (Delete) or mute (M).", r#"{"cmd":"clip","op":"split"}"#),
-    s("Layout", "kit_view", &["open"], "Show the Kit view (the selected drum track's kit sound; it is the Selected Track tab, `tone`, for a drum track) or go back to the tab it was opened from.", r#"{"cmd":"kit_view","open":true}"#),
+    s("Layout", "kit_view", &["open"], "Show the Kit view (the selected drum track's kit sound; it is the Sound tab, `tone`, for a drum track) or go back to the tab it was opened from.", r#"{"cmd":"kit_view","open":true}"#),
     s("Layout", "fold", &["card", "open?"], "Fold (open false) or open a card in the right-hand column, by its title: track, kit, notes, pads, stage, what changed, recent changes… No OPEN puts it back as it starts. `state` lists the ones changed in layout.card_folds.", r#"{"cmd":"fold","card":"pads","open":true}"#),
     s("Layout", "tone_block", &["block"], "Pick the Tone page's block: io, gate, comp, boost, phaser, pedal, amp, eq, cab, spread, echo, room.", r#"{"cmd":"tone_block","block":"amp"}"#),
     s("Layout", "tone_tab", &["tab"], "Pick the Tone page's tab: chain, front, amp, cab, effects, library.", r#"{"cmd":"tone_tab","tab":"amp"}"#),
@@ -41,7 +41,6 @@ pub const COMMANDS: &[Spec] = &[
     s("Layout", "songs", &["open?", "album?", "find?", "add?"], "The Songs panel (Ctrl+O): every album and its songs in order, and, folded away until asked for, the stem zips not imported yet. OPEN false closes it; ALBUM shows that album; ADD true shows the stem zips (false folds them away); FIND shows and narrows them. Opening a song, importing one and arranging albums are song commands: `ctl run` with open_song, next_song, previous_song, import_zip, new_album, rename_album, delete_album, move_song.", r#"{"cmd":"songs","open":true,"album":"My Album"}"#),
     s("Layout", "add_track_form", &["open"], "Open or close the + Track form.", r#"{"cmd":"add_track_form","open":false}"#),
     s("Layout", "song_width", &["px"], "Width of the song area in logical pixels (the divider).", r#"{"cmd":"song_width","px":1200}"#),
-    s("Layout", "cards_height", &["px?"], "Most height the cards above the assistant take; no px resets to 45%.", r#"{"cmd":"cards_height","px":420}"#),
     s("Layout", "snap", &["to"], "What dragged borders snap to: bar, beat, eighth, sixteenth or off.", r#"{"cmd":"snap","to":"beat"}"#),
     // Transport
     s("Transport", "play", &[], "Start playback from the playhead (Space).", r#"{"cmd":"play"}"#),
@@ -64,7 +63,7 @@ pub const COMMANDS: &[Spec] = &[
     s("Assistant", "assistant_model", &["model"], "The model the assistant runs on, from the next message: fable (the default, the most capable), opus, sonnet or haiku. Remembered. `state` shows it as assistant.model.", r#"{"cmd":"assistant_model","model":"fable"}"#),
     s("Assistant", "chat_stop", &[], "Stop the assistant's turn. Queued messages go back into the input.", r#"{"cmd":"chat_stop"}"#),
     s("Assistant", "chat_unqueue", &["index?"], "Take a queued message (0 is the next one; none for all) out of the queue and back into the input.", r#"{"cmd":"chat_unqueue","index":0}"#),
-    s("Assistant", "chat_open", &["open"], "Show the conversation over the cards, or close it to the input bar (asking opens it).", r#"{"cmd":"chat_open","open":true}"#),
+    s("Assistant", "chat_open", &["open"], "Show the Chat tab (the conversation, over the whole column), or go back to the tab it was opened from.", r#"{"cmd":"chat_open","open":true}"#),
     s("Assistant", "chat_new", &[], "Start a new chat (the old one is archived).", r#"{"cmd":"chat_new"}"#),
     s("Assistant", "chat_undo_last", &[], "Undo the assistant's last turn.", r#"{"cmd":"chat_undo_last"}"#),
     // Bounce

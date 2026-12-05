@@ -1,4 +1,4 @@
-//! The assistant panel: a conversation per song, at the bottom of the inspector column.
+//! The Chat tab: a conversation per song, over the whole right-hand column.
 //!
 //! Each turn is the musician's message followed by what the assistant did, in order: its text
 //! (streamed as it's written) and every tool call with its result, so you can see exactly which
@@ -275,8 +275,6 @@ pub struct View<'a> {
 }
 
 const INPUT_H: f32 = 72.0;
-/// Height of the closed assistant: just its input, docked under the cards.
-pub const BAR_H: f32 = INPUT_H + 16.0;
 const HEADER_H: f32 = 22.0;
 
 /// Draws the panel in `rect` and returns what the musician did. Closed (`open` false), it is

@@ -1,4 +1,4 @@
-//! The rest of a track's strip, in the Selected Track tab after its EQ: the compressor, the
+//! The rest of a track's strip: the compressor (Sound tab), and in the Mix tab the level, the
 //! reverb send (with the song's one reverb) and the volume line.
 
 use crate::fonts;
@@ -37,193 +37,222 @@ fn reverb() -> Command {
 /// The lowest the send knob goes before it is off.
 const SEND_MIN: f32 = -40.0;
 
-pub fn cards(ui: &mut Ui, v: &View) -> Vec<Action> {
+/// `sound`: the Sound tab's card (the compressor); otherwise the Mix tab's (reverb send, volume line).
+pub fn cards(ui: &mut Ui, v: &View, sound: bool) -> Vec<Action> {
     let (t, tr) = (v.t, v.track);
     let mut out = Vec::new();
     let name = tr.name.clone();
 
     // ── Compressor ──
     let c = tr.strip.comp;
-    card(ui, t, |ui| {
-        ui.horizontal(|ui| {
-            widgets::card_fold(ui, t, "Compressor", c.on);
-            ui.label(RichText::new(if c.on { c.summary() } else { "off".into() }).font(fonts::ui(12.0)).color(t.dim));
-        });
-        if widgets::folded(ui) {
-            return;
-        }
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
-            ui.vertical(|ui| {
-                ui.add_space(34.0);
-                if widgets::fl_button(ui, t, "Compressor", Some(c.on), if c.on { crate::fl::Face::On } else { crate::fl::Face::Up }, 24.0).on_hover_text("Turn the track down while it is above the threshold, so its loud and quiet notes sit closer together").clicked() {
-                    let mut cmd = compressor(&name);
-                    if let Command::SetCompressor { on, .. } = &mut cmd {
-                        *on = Some(!c.on);
-                    }
-                    out.push(Action::Run(cmd));
-                }
+    if sound {
+        card(ui, t, |ui| {
+            ui.horizontal(|ui| {
+                widgets::card_fold(ui, t, "Compressor", c.on);
+                ui.label(RichText::new(if c.on { c.summary() } else { "off".into() }).font(fonts::ui(12.0)).color(t.dim));
             });
-            let color = if c.on { v.color } else { t.dim };
-            let mut one = |ui: &mut Ui, label: &str, val: f32, lo: f32, hi: f32, def: f32, text: String, log: bool, set: &dyn Fn(&mut Command, f32)| {
-                let (val, lo, hi, def) = if log { (val.ln(), lo.ln(), hi.ln(), def.ln()) } else { (val, lo, hi, def) };
-                if let Some(x) = knob(ui, t, label, val, lo, hi, def, &text, color) {
-                    let x = if log { x.exp() } else { x };
-                    let mut cmd = compressor(&name);
-                    set(&mut cmd, (x * 10.0).round() / 10.0);
-                    out.push(Action::Run(cmd));
-                }
-            };
-            one(ui, "Threshold", c.threshold_db, -40.0, 0.0, -18.0, format!("{:.1} dB", c.threshold_db), false, &|cmd, x| {
-                if let Command::SetCompressor { threshold_db, .. } = cmd {
-                    *threshold_db = Some(x);
-                }
-            });
-            one(ui, "Ratio", c.ratio, 1.0, 10.0, 2.0, format!("{:.1}:1", c.ratio), true, &|cmd, x| {
-                if let Command::SetCompressor { ratio, .. } = cmd {
-                    *ratio = Some(x);
-                }
-            });
-            one(ui, "Attack", c.attack_ms, 1.0, 100.0, 30.0, format!("{:.0} ms", c.attack_ms), true, &|cmd, x| {
-                if let Command::SetCompressor { attack_ms, .. } = cmd {
-                    *attack_ms = Some(x);
-                }
-            });
-            one(ui, "Release", c.release_ms, 50.0, 1000.0, 200.0, format!("{:.0} ms", c.release_ms), true, &|cmd, x| {
-                if let Command::SetCompressor { release_ms, .. } = cmd {
-                    *release_ms = Some(x.round());
-                }
-            });
-            one(ui, "Make-up", c.makeup_db, 0.0, 12.0, 0.0, format!("{:+.1} dB", c.makeup_db), false, &|cmd, x| {
-                if let Command::SetCompressor { makeup_db, .. } = cmd {
-                    *makeup_db = Some(x);
-                }
-            });
-        });
-        dim(ui, t, "After the EQ, before the fader. Heard a moment after each move.");
-    });
-    ui.add_space(crate::CARD_GAP);
-
-    // ── Reverb ──
-    let (send, r) = (tr.strip.send_db, v.song.reverb);
-    card(ui, t, |ui| {
-        ui.horizontal(|ui| {
-            widgets::card_fold(ui, t, "Reverb", send.is_some());
-            let text = match send {
-                Some(db) => format!("send {db:+.1} dB · {}", r.kind.label()),
-                None => "no send".into(),
-            };
-            ui.label(RichText::new(text).font(fonts::ui(12.0)).color(t.dim));
-        });
-        if widgets::folded(ui) {
-            return;
-        }
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
-            let shown = send.unwrap_or(SEND_MIN - 1.0);
-            let text = send.map_or("off".to_string(), |db| format!("{db:+.1} dB"));
-            if let Some(x) = knob(ui, t, "Send", shown, SEND_MIN - 1.0, 6.0, -12.0, &text, if send.is_some() { v.color } else { t.dim }) {
-                let db = (x >= SEND_MIN - 0.5).then(|| ((x * 2.0).round() / 2.0).max(SEND_MIN));
-                if db != send {
-                    out.push(Action::Run(Command::SetSend { track: name.clone(), db }));
-                }
+            if widgets::folded(ui) {
+                return;
             }
-            ui.add_space(8.0);
-            ui.vertical(|ui| {
-                ui.add_space(6.0);
-                ui.label(crate::fl::caps(ui.painter(), "The song's reverb", 10.0, t.dim));
-                ui.horizontal_wrapped(|ui| {
-                    for k in ReverbKind::ALL {
-                        let on = r.kind == k;
-                        if crate::tone::toggle_chip(ui, t, k.label(), on) && !on {
-                            let mut cmd = reverb();
-                            if let Command::SetReverb { kind, .. } = &mut cmd {
-                                *kind = Some(k.label().to_lowercase());
-                            }
-                            out.push(Action::Run(cmd));
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                ui.vertical(|ui| {
+                    ui.add_space(34.0);
+                    if widgets::fl_button(ui, t, "Compressor", Some(c.on), if c.on { crate::fl::Face::On } else { crate::fl::Face::Up }, 24.0).on_hover_text("Turn the track down while it is above the threshold, so its loud and quiet notes sit closer together").clicked() {
+                        let mut cmd = compressor(&name);
+                        if let Command::SetCompressor { on, .. } = &mut cmd {
+                            *on = Some(!c.on);
                         }
+                        out.push(Action::Run(cmd));
+                    }
+                });
+                let color = if c.on { v.color } else { t.dim };
+                let mut one = |ui: &mut Ui, label: &str, val: f32, lo: f32, hi: f32, def: f32, text: String, log: bool, set: &dyn Fn(&mut Command, f32)| {
+                    let (val, lo, hi, def) = if log { (val.ln(), lo.ln(), hi.ln(), def.ln()) } else { (val, lo, hi, def) };
+                    if let Some(x) = knob(ui, t, label, val, lo, hi, def, &text, color) {
+                        let x = if log { x.exp() } else { x };
+                        let mut cmd = compressor(&name);
+                        set(&mut cmd, (x * 10.0).round() / 10.0);
+                        out.push(Action::Run(cmd));
+                    }
+                };
+                one(ui, "Threshold", c.threshold_db, -40.0, 0.0, -18.0, format!("{:.1} dB", c.threshold_db), false, &|cmd, x| {
+                    if let Command::SetCompressor { threshold_db, .. } = cmd {
+                        *threshold_db = Some(x);
+                    }
+                });
+                one(ui, "Ratio", c.ratio, 1.0, 10.0, 2.0, format!("{:.1}:1", c.ratio), true, &|cmd, x| {
+                    if let Command::SetCompressor { ratio, .. } = cmd {
+                        *ratio = Some(x);
+                    }
+                });
+                one(ui, "Attack", c.attack_ms, 1.0, 100.0, 30.0, format!("{:.0} ms", c.attack_ms), true, &|cmd, x| {
+                    if let Command::SetCompressor { attack_ms, .. } = cmd {
+                        *attack_ms = Some(x);
+                    }
+                });
+                one(ui, "Release", c.release_ms, 50.0, 1000.0, 200.0, format!("{:.0} ms", c.release_ms), true, &|cmd, x| {
+                    if let Command::SetCompressor { release_ms, .. } = cmd {
+                        *release_ms = Some(x.round());
+                    }
+                });
+                one(ui, "Make-up", c.makeup_db, 0.0, 12.0, 0.0, format!("{:+.1} dB", c.makeup_db), false, &|cmd, x| {
+                    if let Command::SetCompressor { makeup_db, .. } = cmd {
+                        *makeup_db = Some(x);
                     }
                 });
             });
+            dim(ui, t, "After the EQ, before the fader. Heard a moment after each move.");
         });
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
-            let color = t.accent;
-            let gated = r.kind == ReverbKind::Gated;
-            let (lo, hi, label) = if gated { (0.2, 1.0, "Gate") } else { (0.2, 8.0, "Decay") };
-            let text = if gated { format!("{:.0} ms", r.decay_s * 1000.0) } else { format!("{:.1} s", r.decay_s) };
-            if let Some(x) = knob(ui, t, label, r.decay_s, lo, hi, r.kind.defaults().0.max(lo), &text, color) {
-                let mut cmd = reverb();
-                if let Command::SetReverb { decay_s, .. } = &mut cmd {
-                    *decay_s = Some((x * 20.0).round() / 20.0);
-                }
-                out.push(Action::Run(cmd));
+        ui.add_space(crate::CARD_GAP);
+    }
+
+    // ── Level: the track's fader and pan ──
+    if !sound {
+        card(ui, t, |ui| {
+            ui.horizontal(|ui| {
+                widgets::card_fold(ui, t, "Level", true);
+                ui.label(RichText::new(format!("{:+.1} dB · pan {}", tr.gain_db, aquafire_studio_model::pan_label(tr.pan)).replace('-', "−")).font(fonts::ui(12.0)).color(t.dim));
+            });
+            if widgets::folded(ui) {
+                return;
             }
-            if let Some(x) = knob(ui, t, "Pre-delay", r.predelay_ms, 0.0, 120.0, r.kind.defaults().1, &format!("{:.0} ms", r.predelay_ms), color) {
-                let mut cmd = reverb();
-                if let Command::SetReverb { predelay_ms, .. } = &mut cmd {
-                    *predelay_ms = Some(x.round());
+            ui.horizontal(|ui| {
+                if let Some(db) = knob(ui, t, "Level", tr.gain_db, -40.0, 12.0, 0.0, &format!("{:+.1} dB", tr.gain_db).replace('-', "−"), v.color) {
+                    out.push(Action::Run(Command::SetGain { track: name.clone(), db }));
                 }
-                out.push(Action::Run(cmd));
-            }
-            if let Some(x) = knob(ui, t, "Tone", r.tone, 0.0, 1.0, 0.5, if r.tone < 0.34 { "dark" } else if r.tone > 0.66 { "bright" } else { "warm" }, color) {
-                let mut cmd = reverb();
-                if let Command::SetReverb { tone, .. } = &mut cmd {
-                    *tone = Some((x * 100.0).round() / 100.0);
+                if let Some(pan) = knob(ui, t, "Pan", tr.pan, -1.0, 1.0, 0.0, &aquafire_studio_model::pan_label(tr.pan), v.color) {
+                    out.push(Action::Run(Command::SetPan { track: name.clone(), pan }));
                 }
-                out.push(Action::Run(cmd));
-            }
-            if let Some(x) = knob(ui, t, "Level", r.level_db, -24.0, 12.0, 0.0, &format!("{:+.1} dB", r.level_db), color) {
-                let mut cmd = reverb();
-                if let Command::SetReverb { level_db, .. } = &mut cmd {
-                    *level_db = Some((x * 2.0).round() / 2.0);
-                }
-                out.push(Action::Run(cmd));
-            }
+            });
         });
-        dim(ui, t, "Send is this track's; the reverb itself is one for the whole song, so every track sits in the same room. Heard a moment after each move.");
-    });
-    ui.add_space(crate::CARD_GAP);
+        ui.add_space(crate::CARD_GAP);
+    }
+
+    // ── Reverb ──
+    let (send, r) = (tr.strip.send_db, v.song.reverb);
+    if !sound {
+        card(ui, t, |ui| {
+            ui.horizontal(|ui| {
+                widgets::card_fold(ui, t, "Reverb", send.is_some());
+                let text = match send {
+                    Some(db) => format!("send {db:+.1} dB · {}", r.kind.label()),
+                    None => "no send".into(),
+                };
+                ui.label(RichText::new(text).font(fonts::ui(12.0)).color(t.dim));
+            });
+            if widgets::folded(ui) {
+                return;
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                let shown = send.unwrap_or(SEND_MIN - 1.0);
+                let text = send.map_or("off".to_string(), |db| format!("{db:+.1} dB"));
+                if let Some(x) = knob(ui, t, "Send", shown, SEND_MIN - 1.0, 6.0, -12.0, &text, if send.is_some() { v.color } else { t.dim }) {
+                    let db = (x >= SEND_MIN - 0.5).then(|| ((x * 2.0).round() / 2.0).max(SEND_MIN));
+                    if db != send {
+                        out.push(Action::Run(Command::SetSend { track: name.clone(), db }));
+                    }
+                }
+                ui.add_space(8.0);
+                ui.vertical(|ui| {
+                    ui.add_space(6.0);
+                    ui.label(crate::fl::caps(ui.painter(), "The song's reverb", 10.0, t.dim));
+                    ui.horizontal_wrapped(|ui| {
+                        for k in ReverbKind::ALL {
+                            let on = r.kind == k;
+                            if crate::tone::toggle_chip(ui, t, k.label(), on) && !on {
+                                let mut cmd = reverb();
+                                if let Command::SetReverb { kind, .. } = &mut cmd {
+                                    *kind = Some(k.label().to_lowercase());
+                                }
+                                out.push(Action::Run(cmd));
+                            }
+                        }
+                    });
+                });
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                let color = t.accent;
+                let gated = r.kind == ReverbKind::Gated;
+                let (lo, hi, label) = if gated { (0.2, 1.0, "Gate") } else { (0.2, 8.0, "Decay") };
+                let text = if gated { format!("{:.0} ms", r.decay_s * 1000.0) } else { format!("{:.1} s", r.decay_s) };
+                if let Some(x) = knob(ui, t, label, r.decay_s, lo, hi, r.kind.defaults().0.max(lo), &text, color) {
+                    let mut cmd = reverb();
+                    if let Command::SetReverb { decay_s, .. } = &mut cmd {
+                        *decay_s = Some((x * 20.0).round() / 20.0);
+                    }
+                    out.push(Action::Run(cmd));
+                }
+                if let Some(x) = knob(ui, t, "Pre-delay", r.predelay_ms, 0.0, 120.0, r.kind.defaults().1, &format!("{:.0} ms", r.predelay_ms), color) {
+                    let mut cmd = reverb();
+                    if let Command::SetReverb { predelay_ms, .. } = &mut cmd {
+                        *predelay_ms = Some(x.round());
+                    }
+                    out.push(Action::Run(cmd));
+                }
+                if let Some(x) = knob(ui, t, "Tone", r.tone, 0.0, 1.0, 0.5, if r.tone < 0.34 { "dark" } else if r.tone > 0.66 { "bright" } else { "warm" }, color) {
+                    let mut cmd = reverb();
+                    if let Command::SetReverb { tone, .. } = &mut cmd {
+                        *tone = Some((x * 100.0).round() / 100.0);
+                    }
+                    out.push(Action::Run(cmd));
+                }
+                if let Some(x) = knob(ui, t, "Level", r.level_db, -24.0, 12.0, 0.0, &format!("{:+.1} dB", r.level_db), color) {
+                    let mut cmd = reverb();
+                    if let Command::SetReverb { level_db, .. } = &mut cmd {
+                        *level_db = Some((x * 2.0).round() / 2.0);
+                    }
+                    out.push(Action::Run(cmd));
+                }
+            });
+            dim(ui, t, "Send is this track's; the reverb itself is one for the whole song, so every track sits in the same room. Heard a moment after each move.");
+        });
+        ui.add_space(crate::CARD_GAP);
+    }
 
     // ── Volume line ──
     let rides = &tr.strip.rides;
-    card(ui, t, |ui| {
-        ui.horizontal(|ui| {
-            widgets::card_fold(ui, t, "Volume line", true);
-            ui.label(RichText::new(tr.strip.summary()).font(fonts::ui(12.0)).color(t.dim));
-        });
-        if widgets::folded(ui) {
-            return;
-        }
-        let at = |s: f64| Pos::At(format!("{s:.4}s"));
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            if widgets::fl_button(ui, t, "Draw in lane", Some(v.editing), if v.editing { crate::fl::Face::On } else { crate::fl::Face::Up }, 24.0)
-                .on_hover_text("Edit this track's level through the song in its lane: time runs down, louder is to the right, the dashed line is the fader's own level.\nClick to add a point · drag a point to move it (Shift: off the beat) · right-click a point to remove it")
-                .clicked()
-            {
-                out.push(Action::Edit(!v.editing));
+    if !sound {
+        card(ui, t, |ui| {
+            ui.horizontal(|ui| {
+                widgets::card_fold(ui, t, "Volume line", true);
+                ui.label(RichText::new(tr.strip.summary()).font(fonts::ui(12.0)).color(t.dim));
+            });
+            if widgets::folded(ui) {
+                return;
             }
-            let ride = |from_db: Option<f32>, to_db: f32| v.range.map(|(a, b)| Command::RideVolume { track: name.clone(), from: at(a), to: at(b), from_db, to_db });
-            let need = "Select a stretch in the track's lane first (or set a loop)";
-            for (label, tip, cmd) in [
-                ("Fade in", "From silence up to the fader's level over the selected stretch", ride(Some(RIDE_OFF_DB), 0.0)),
-                ("Fade out", "Down to silence over the selected stretch", ride(None, RIDE_OFF_DB)),
-                ("−3 dB", "The selected stretch 3 dB quieter, the rest as it was", ride(Some(-3.0), -3.0)),
-                ("+3 dB", "The selected stretch 3 dB louder, the rest as it was", ride(Some(3.0), 3.0)),
-            ] {
-                let b = ui.add_enabled_ui(cmd.is_some(), |ui| widgets::fl_button(ui, t, label, None, crate::fl::Face::Up, 24.0)).inner;
-                if b.on_hover_text(tip).on_disabled_hover_text(need).clicked()
-                    && let Some(c) = cmd
+            let at = |s: f64| Pos::At(format!("{s:.4}s"));
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if widgets::fl_button(ui, t, "Draw in lane", Some(v.editing), if v.editing { crate::fl::Face::On } else { crate::fl::Face::Up }, 24.0)
+                    .on_hover_text("Edit this track's level through the song in its lane: time runs down, louder is to the right, the dashed line is the fader's own level.\nClick to add a point · drag a point to move it (Shift: off the beat) · right-click a point to remove it")
+                    .clicked()
                 {
-                    out.push(Action::Run(c));
+                    out.push(Action::Edit(!v.editing));
                 }
-            }
-            if !rides.is_empty() && widgets::fl_button(ui, t, "Clear", None, crate::fl::Face::Up, 24.0).on_hover_text("Remove the whole volume line (undo brings it back)").clicked() {
-                out.push(Action::Run(Command::SetRides { track: name.clone(), points: Vec::new(), stroke: None }));
-            }
+                let ride = |from_db: Option<f32>, to_db: f32| v.range.map(|(a, b)| Command::RideVolume { track: name.clone(), from: at(a), to: at(b), from_db, to_db });
+                let need = "Select a stretch in the track's lane first (or set a loop)";
+                for (label, tip, cmd) in [
+                    ("Fade in", "From silence up to the fader's level over the selected stretch", ride(Some(RIDE_OFF_DB), 0.0)),
+                    ("Fade out", "Down to silence over the selected stretch", ride(None, RIDE_OFF_DB)),
+                    ("−3 dB", "The selected stretch 3 dB quieter, the rest as it was", ride(Some(-3.0), -3.0)),
+                    ("+3 dB", "The selected stretch 3 dB louder, the rest as it was", ride(Some(3.0), 3.0)),
+                ] {
+                    let b = ui.add_enabled_ui(cmd.is_some(), |ui| widgets::fl_button(ui, t, label, None, crate::fl::Face::Up, 24.0)).inner;
+                    if b.on_hover_text(tip).on_disabled_hover_text(need).clicked()
+                        && let Some(c) = cmd
+                    {
+                        out.push(Action::Run(c));
+                    }
+                }
+                if !rides.is_empty() && widgets::fl_button(ui, t, "Clear", None, crate::fl::Face::Up, 24.0).on_hover_text("Remove the whole volume line (undo brings it back)").clicked() {
+                    out.push(Action::Run(Command::SetRides { track: name.clone(), points: Vec::new(), stroke: None }));
+                }
+            });
+            dim(ui, t, "The level changing through the song, on top of the fader: fades, a solo lifted, a part tucked under the vocal.");
         });
-        dim(ui, t, "The level changing through the song, on top of the fader: fades, a solo lifted, a part tucked under the vocal.");
-    });
+    }
     out
 }
