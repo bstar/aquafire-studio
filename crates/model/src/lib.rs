@@ -729,11 +729,34 @@ pub struct Group {
     /// Shown as one column in the lanes.
     #[serde(default)]
     pub folded: bool,
+    /// One sound for the whole group: its audio tracks keep the same guitar tone, tape, EQ and
+    /// compressor, and a change to one is a change to all. Level, pan, volume line and reverb
+    /// send stay each track's own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared: bool,
 }
 
 impl Track {
     pub fn is_midi(&self) -> bool {
         self.midi.is_some()
+    }
+    /// A track that can have a guitar tone: recorded here, and not a MIDI track.
+    pub fn takes_a_tone(&self) -> bool {
+        self.source == Source::Recorded && self.midi.is_none()
+    }
+    /// Whether `o` has the sound a group shares: tone (where both can have one), tape, EQ and
+    /// compressor.
+    pub fn same_sound(&self, o: &Track) -> bool {
+        self.eq == o.eq && self.tape == o.tape && self.strip.comp == o.strip.comp && (!(self.takes_a_tone() && o.takes_a_tone()) || self.tone == o.tone)
+    }
+    /// Takes `o`'s shared sound ([`Track::same_sound`]).
+    pub fn take_sound(&mut self, o: &Track) {
+        self.eq = o.eq.clone();
+        self.tape = o.tape.clone();
+        self.strip.comp = o.strip.comp.clone();
+        if self.takes_a_tone() && o.takes_a_tone() {
+            self.tone = o.tone.clone();
+        }
     }
     /// A MIDI track that plays a drum kit.
     pub fn is_drums(&self) -> bool {
@@ -1602,6 +1625,29 @@ impl Song {
     }
     pub fn group_of(&self, t: &Track) -> Option<&Group> {
         t.group_id.and_then(|g| self.group(g))
+    }
+    /// Keeps each sharing group ([`Group::shared`]) to one sound. `before` is the song as it
+    /// was: the track whose sound changed since gives it to the rest; with none changed (a
+    /// track just joined) the tracks already in the group do.
+    pub fn share_sound(&mut self, before: Option<&Song>) {
+        let ids: Vec<u32> = self.groups.iter().filter(|g| g.shared).map(|g| g.id).collect();
+        for g in ids {
+            let members: Vec<usize> = self.tracks.iter().enumerate().filter(|(_, t)| t.group_id == Some(g) && t.midi.is_none()).map(|(i, _)| i).collect();
+            let was = |t: &Track| before.and_then(|b| b.track(t.id)).filter(|o| o.group_id == Some(g));
+            let changed = members.iter().find(|i| was(&self.tracks[**i]).is_some_and(|o| !o.same_sound(&self.tracks[**i])));
+            let Some(src) = changed.or_else(|| members.iter().find(|i| was(&self.tracks[**i]).is_some())).or(members.first()).copied() else { continue };
+            // A tone comes from a track that can have one.
+            let from = self.tracks[src].clone();
+            let toned = if from.takes_a_tone() { None } else { members.iter().map(|i| &self.tracks[*i]).find(|t| t.takes_a_tone()).cloned() };
+            for i in members {
+                if i != src {
+                    self.tracks[i].take_sound(&from);
+                    if let Some(t) = &toned {
+                        self.tracks[i].tone = if self.tracks[i].takes_a_tone() { t.tone.clone() } else { None };
+                    }
+                }
+            }
+        }
     }
     /// The tracks in group `id`, left to right.
     pub fn members(&self, id: u32) -> impl Iterator<Item = &Track> {

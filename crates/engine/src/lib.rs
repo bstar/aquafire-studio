@@ -598,6 +598,17 @@ pub enum Command {
     },
     /// Remove a group; its tracks stay, ungrouped, with their own settings.
     DeleteGroup { group: String },
+    /// One sound for a group: its audio tracks keep the same guitar tone, tape, EQ and
+    /// compressor (from `from`, else the group's first track), and from then on a change to
+    /// one is a change to all. Level, pan, volume line and reverb send stay each track's.
+    /// `on: false` leaves every track with its copy, free to differ again.
+    ShareSound {
+        group: String,
+        #[serde(default = "yes")]
+        on: bool,
+        #[serde(default)]
+        from: Option<String>,
+    },
     /// Drums: the kit a drum track plays, by name ("CrocellKit") or drumkit XML path. Kits live
     /// in ~/Music/Aquafire Studio/kits.
     SetKit { track: String, kit: String },
@@ -2194,7 +2205,15 @@ impl Engine {
         let mut next = (**s).clone();
         let r = f(&mut next)?;
         next.tidy_groups();
+        next.share_sound(Some(&**s));
         *s = Arc::new(next);
+        // A shared sound can change the tone of the track in use from another track.
+        if let Some(id) = self.tone_track
+            && let Some(tone) = self.song.as_ref().and_then(|s| s.track(id)).and_then(|t| t.tone.clone())
+            && tone != self.tone.tone
+        {
+            self.tone.adopt(tone, true);
+        }
         Ok(r)
     }
 
@@ -3563,7 +3582,7 @@ impl Engine {
                         Some(g) => g,
                         None => {
                             let id = song.groups.iter().map(|g| g.id).max().map_or(1, |m| m + 1);
-                            song.groups.push(aquafire_studio_model::Group { id, name: gname.clone(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, folded: false });
+                            song.groups.push(aquafire_studio_model::Group { id, name: gname.clone(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, folded: false, shared: false });
                             id
                         }
                     };
@@ -3683,6 +3702,41 @@ impl Engine {
                     Ok(())
                 })?;
                 format!("Group {gname} removed (its tracks stay)")
+            }
+            Command::ShareSound { group, on, from } => {
+                let s = self.song.as_ref().ok_or(Error::NoSong)?;
+                let gid = Self::find_group(s, group)?;
+                let gname = s.group(gid).map(|g| g.name.clone()).unwrap_or_default();
+                let audio: Vec<u32> = s.members(gid).filter(|t| t.midi.is_none()).map(|t| t.id).collect();
+                let src = match from {
+                    Some(n) => {
+                        let id = Self::find_track(s, n)?;
+                        if !audio.contains(&id) {
+                            return Err(Error::Invalid(format!("{} is not an audio track in group {gname}", self.track_name(id))));
+                        }
+                        Some(id)
+                    }
+                    None => audio.first().copied(),
+                };
+                let on = *on;
+                if on && audio.len() < 2 {
+                    return Err(Error::Invalid(format!("group {gname} needs two audio tracks to share a sound")));
+                }
+                self.edit(|song| {
+                    if on && let Some(from) = src.and_then(|id| song.track(id).cloned()) {
+                        for t in song.tracks.iter_mut().filter(|t| audio.contains(&t.id) && t.id != from.id) {
+                            t.take_sound(&from);
+                        }
+                    }
+                    song.group_mut(gid).unwrap().shared = on;
+                    Ok(())
+                })?;
+                self.reamp.touch(true);
+                match (on, src) {
+                    (true, Some(id)) => format!("Group {gname} shares one sound (from {}): tone, tape, EQ and compressor. Level and pan stay each track's", self.track_name(id)),
+                    (true, None) => format!("Group {gname} shares one sound"),
+                    (false, _) => format!("Group {gname}: each track has its own sound again (a copy of the shared one)"),
+                }
             }
             Command::SetKit { track, kit } => {
                 let s = self.song.as_ref().ok_or(Error::NoSong)?;
@@ -6522,6 +6576,44 @@ mod tests {
         assert_eq!(e.tone.tone, shared);
         run(&mut e, r#"{"cmd":"track_tone","track":null}"#).unwrap();
         assert_eq!(e.tone_track(), None);
+    }
+
+    #[test]
+    fn a_group_shares_one_sound() {
+        let mut e = Engine::new(std::env::temp_dir().join("aquafire-studio-no-album"));
+        e.set_autosave(false);
+        let mut song = empty_song();
+        let tr = |id: u32, name: &str, pan: f32| Track { id, name: name.into(), role: Role::Guitar, source: Source::Recorded, file: PathBuf::new(), gain_db: 0.0, pan, mute: false, solo: false, clips: Some(Vec::new()), takes: vec![], group_id: None, midi: None, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default() };
+        song.tracks = vec![tr(1, "Gtr L", -0.6), tr(2, "Gtr R", 0.6), tr(3, "Lead", 0.0)];
+        e.song = Some(Arc::new(song));
+        e.song_dir = Some(std::env::temp_dir());
+        let run = |e: &mut Engine, json: &str| e.execute(serde_json::from_str(json).unwrap(), Who::You);
+        let tr = |e: &Engine, id: u32| e.song().unwrap().track(id).unwrap().clone();
+        run(&mut e, r#"{"cmd":"group_tracks","tracks":["Gtr L","Gtr R"],"group":"Guitars"}"#).unwrap();
+        run(&mut e, r#"{"cmd":"set_tape","track":"Gtr L","on":true,"drive":0.7}"#).unwrap();
+        run(&mut e, r#"{"cmd":"track_tone","track":"Gtr R"}"#).unwrap();
+        run(&mut e, r#"{"cmd":"set_tone","path":"spread.width","value":0.2}"#).unwrap();
+        assert!(!tr(&e, 1).same_sound(&tr(&e, 2)));
+        // Sharing takes the first track's sound; the track in use hears it at once.
+        run(&mut e, r#"{"cmd":"share_sound","group":"Guitars"}"#).unwrap();
+        assert!(tr(&e, 1).same_sound(&tr(&e, 2)) && tr(&e, 2).tape.on && tr(&e, 2).tone.is_none());
+        // A change to either is a change to both; level and pan stay each track's.
+        run(&mut e, r#"{"cmd":"set_tone","path":"spread.width","value":0.4}"#).unwrap();
+        run(&mut e, r#"{"cmd":"set_compressor","track":"Gtr R","on":true,"ratio":3}"#).unwrap();
+        run(&mut e, r#"{"cmd":"set_gain","track":"Gtr R","db":-3}"#).unwrap();
+        let (l, r) = (tr(&e, 1), tr(&e, 2));
+        assert!(l.same_sound(&r) && l.strip.comp.on && l.tone.as_ref().is_some_and(|t| t.spread.width == 0.4));
+        assert_eq!((l.pan, r.pan, l.gain_db, r.gain_db), (-0.6, 0.6, 0.0, -3.0));
+        // A track that joins takes the group's sound; one that leaves keeps its copy.
+        run(&mut e, r#"{"cmd":"group_tracks","tracks":["Lead"],"group":"Guitars"}"#).unwrap();
+        assert!(tr(&e, 3).same_sound(&l));
+        run(&mut e, r#"{"cmd":"ungroup_tracks","tracks":["Lead"]}"#).unwrap();
+        run(&mut e, r#"{"cmd":"set_tape","track":"Lead","on":false}"#).unwrap();
+        assert!(tr(&e, 1).tape.on && !tr(&e, 3).tape.on);
+        // Off: each has its copy and can differ again.
+        run(&mut e, r#"{"cmd":"share_sound","group":"Guitars","on":false}"#).unwrap();
+        run(&mut e, r#"{"cmd":"set_tape","track":"Gtr L","on":false}"#).unwrap();
+        assert!(tr(&e, 2).tape.on && !tr(&e, 1).tape.on);
     }
 
     #[test]

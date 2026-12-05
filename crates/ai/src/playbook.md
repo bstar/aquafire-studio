@@ -65,6 +65,13 @@ Sections need not cover the song. To give an uncovered stretch a section, use ad
 - A single word or note that jumps out: a short dip (down 2–4 dB over a beat before it, back up after). For a whole vocal that is uneven, use the compressor instead.
 - set_rides replaces the whole line; with "points":[] it clears it. The musician can also draw it: the Volume line card's "Draw in lane" (volume_line).
 
+## Doubled guitars that should sound the same (one sound for a group)
+
+- Put the tracks in a group (group_tracks), then share_sound with "from" the track whose sound to keep. Its guitar tone, tape, EQ and compressor go onto the group's other audio tracks, and from then on set_tone (with that track followed), set_tape, set_eq and set_compressor on any one of them change all of them.
+- Level, pan, the volume line and the reverb send stay per track: set_gain and set_pan each track (left and right for a double), set_group for the pair's level together.
+- Say what will be replaced before doing it: the other tracks lose the settings they had. "on":false gives each its own copy back to change; it does not bring the old settings back.
+- The musician does the same in the Sound tab ("One sound for GROUP" under the Track card) or with the group card's One sound chip in Mix.
+
 ## An uneven track (compressor) and a dry one (reverb)
 
 - set_compressor evens a track out: a vocal that jumps out or gets lost, a bass with some notes louder, a clean guitar. Start with threshold_db -18, ratio 3, attack_ms 10, release_ms 150 and lower the threshold until the loud parts come down 3–6 dB; add makeup_db to bring the level back. Slower attack (30) keeps the punch of picked notes and drum hits. High-gain guitars are already compressed by the amp: leave them.

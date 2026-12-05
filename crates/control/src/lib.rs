@@ -72,6 +72,7 @@ Tracks, merging and bouncing (Aquafire Studio CAN do all of this; the musician a
 - {"cmd":"group_tracks","tracks":["Gtr L","Gtr R"],"group":"Guitars"}   put tracks in a group (a folder, like a bus): it is made if no group has that name, otherwise they join it. Grouped tracks sit side by side under one header with its own mute, solo, level and pan, which act on all of them on top of each track's own. "Group", "put in a folder", "bus these", "make a guitars group" all mean this. Use the role for the name ("Guitars", "Vocals", "Drums") unless given one. A track is in one group at most.
 - {"cmd":"ungroup_tracks","tracks":["Gtr R"]}   take tracks out of their group (the group goes when it is empty)
 - {"cmd":"set_group","group":"Guitars","db":-3}   change a group; give only what changes: "name" (rename), "db" (group level, added to each track's), "pan" (−1…+1, a balance on the group), "mute", "solo" (a soloed group plays all its tracks), "folded" (true shows the group as one column)
+- {"cmd":"share_sound","group":"Guitars","from":"Rhythm L"}   one sound for the group: its audio tracks take "from"'s guitar tone, tape, EQ and compressor (default: the group's first track) and from then on a change to one of them is a change to all; level, pan, volume line and reverb send stay each track's. "on":false gives each track its own copy again. Use this for doubled guitars that should sound the same. A group's "shared_sound" in the state says whether it is on.
 - {"cmd":"delete_group","group":"Guitars"}   remove the group; its tracks stay, with their own settings. "groups" in the state lists the groups, their tracks and settings.
 When "selection" names a track ("the track X (its card is open)"), "this track" or "it" means that track; "the group X" means that group.
 Practice (these apply only while the Practice tab is showing, "practice.active" in the state; they are settings saved with the song, not undo steps):
@@ -273,7 +274,7 @@ fn brief(e: &Engine) -> Value {
         "bars": s.bar_count(),
         "length_s": (s.length_s * 100.0).round() / 100.0,
         "tracks": sum.as_ref().map(|x| x.tracks.clone()).unwrap_or_default(),
-        "groups": s.groups.iter().map(|g| json!({ "name": g.name, "tracks": s.members(g.id).map(|t| t.name.clone()).collect::<Vec<_>>(), "db": g.gain_db, "pan": aquafire_studio_model::pan_label(g.pan), "mute": g.mute, "solo": g.solo, "folded": g.folded })).collect::<Vec<_>>(),
+        "groups": s.groups.iter().map(|g| json!({ "name": g.name, "tracks": s.members(g.id).map(|t| t.name.clone()).collect::<Vec<_>>(), "db": g.gain_db, "pan": aquafire_studio_model::pan_label(g.pan), "mute": g.mute, "solo": g.solo, "folded": g.folded, "shared_sound": g.shared })).collect::<Vec<_>>(),
         "sections": s.sections.iter().map(|x| json!({ "name": x.name, "start_bar": x.start_bar, "end_bar": x.end_bar, "span": x.span(s.beats_per_bar), "note": x.note })).collect::<Vec<_>>(),
         "clips": sum.as_ref().map(|x| x.clips.clone()).unwrap_or_default(),
         "loop_bars": e.loop_bars(),

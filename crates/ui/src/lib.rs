@@ -2960,6 +2960,13 @@ impl App {
                     };
                     track_acts = track::card_ui(ui, &tv, &mut self.track_ui);
                     ui.add_space(CARD_GAP);
+                    if in_sound {
+                        let y = ui.cursor().top();
+                        track_acts.extend(track::sound_owner(ui, &t, song, tr));
+                        if ui.cursor().top() > y {
+                            ui.add_space(CARD_GAP);
+                        }
+                    }
                     // A keyboard track's own cards: its synth, sound and controls, its notes.
                     if let Some(aquafire_studio_model::Instrument::Keys { synth, sound, set }) = tr.midi.as_ref().map(|m| &m.instrument) {
                         let d = &mut self.drums;
