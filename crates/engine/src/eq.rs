@@ -36,13 +36,34 @@ impl Default for EqCache {
     }
 }
 
-/// What a track's strip does to its audio before the fader: tape, EQ, the compressor, and
-/// the reverb its send feeds (added to the track, so it follows the fader, mute and rides).
+/// What a track's strip does to its audio before the fader: its group's stack (tape, EQ,
+/// compressor) when the group has one, then its own tape, EQ and compressor, and the reverb
+/// its send feeds (added to the track, so it follows the fader, mute and rides).
 #[derive(Debug, Clone, Default)]
 pub struct Chain {
+    pub group: Option<Stage>,
     pub tape: Tape,
     pub eq: Eq,
     pub post: Post,
+}
+
+/// One stack's effects, in the order they run.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Stage {
+    pub tape: Tape,
+    pub eq: Eq,
+    pub comp: Compressor,
+}
+
+impl Stage {
+    pub fn active(&self) -> bool {
+        self.tape.active() || self.eq.active() || self.comp.on
+    }
+
+    fn key(&self) -> u64 {
+        let post = Post { comp: self.comp, send: None };
+        self.eq.sound_key() ^ self.tape.sound_key().rotate_left(17) ^ post.key().rotate_left(31)
+    }
 }
 
 /// The part of the strip after the EQ.
@@ -106,24 +127,26 @@ impl Chain {
     /// The strip of track `owner`; `None` when it does nothing.
     pub fn of(song: &Song, owner: usize) -> Option<Chain> {
         let t = song.tracks.get(owner)?;
-        let c = Chain { tape: t.tape.clone(), eq: t.eq.clone(), post: Post::of(song, t) };
-        (c.tape.active() || c.eq.active() || c.post.active()).then_some(c)
+        let group = song.stack_of(t).map(|s| Stage { tape: s.tape.clone(), eq: s.eq.clone(), comp: s.comp }).filter(|s| s.active());
+        let c = Chain { group, tape: t.tape.clone(), eq: t.eq.clone(), post: Post::of(song, t) };
+        (c.group.is_some() || c.tape.active() || c.eq.active() || c.post.active()).then_some(c)
     }
 
     /// A number that changes whenever what the strip does to a track does.
-    fn key(&self) -> u64 {
-        self.eq.sound_key() ^ self.tape.sound_key().rotate_left(17) ^ self.post.key().rotate_left(31)
+    pub fn key(&self) -> u64 {
+        let own = self.eq.sound_key() ^ self.tape.sound_key().rotate_left(17) ^ self.post.key().rotate_left(31);
+        match &self.group {
+            Some(g) => own ^ g.key().rotate_left(7).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
+            None => own,
+        }
     }
 }
 
-/// `audio` through the strip `c`: tape (when it is on), EQ, compressor, reverb.
-pub fn run(audio: &Audio, c: &Chain) -> Audio {
-    let (tape, eq) = (&c.tape, &c.eq);
-    let mut channels = audio.channels.clone();
+fn tape_eq(tape: &Tape, eq: &Eq, sample_rate: u32, channels: &mut [Vec<f32>]) {
     if tape.active() && !channels.is_empty() {
         // One machine for both sides, so its wow and flutter move them together.
         let mut right = if channels.len() > 1 { std::mem::take(&mut channels[1]) } else { channels[0].clone() };
-        if let Err(e) = crate::tape::run(tape, audio.sample_rate, &mut channels[0], &mut right) {
+        if let Err(e) = crate::tape::run(tape, sample_rate, &mut channels[0], &mut right) {
             log::warn!("tape: {e}");
         }
         if channels.len() > 1 {
@@ -131,14 +154,27 @@ pub fn run(audio: &Audio, c: &Chain) -> Audio {
         }
     }
     if eq.active() {
-        let coefs = dsp::eq_coefs(eq, audio.sample_rate as f32);
+        let coefs = dsp::eq_coefs(eq, sample_rate as f32);
         std::thread::scope(|s| {
-            for c in &mut channels {
+            for c in channels.iter_mut() {
                 let coefs = &coefs;
                 s.spawn(move || dsp::eq_run(coefs, c));
             }
         });
     }
+}
+
+/// `audio` through the strip `c`: the group's tape, EQ and compressor, then the track's own,
+/// then its reverb.
+pub fn run(audio: &Audio, c: &Chain) -> Audio {
+    let mut channels = audio.channels.clone();
+    if let Some(g) = &c.group {
+        tape_eq(&g.tape, &g.eq, audio.sample_rate, &mut channels);
+        if g.comp.on && !channels.is_empty() {
+            crate::master::compress(&g.comp, audio.sample_rate, &mut channels);
+        }
+    }
+    tape_eq(&c.tape, &c.eq, audio.sample_rate, &mut channels);
     c.post.run(audio.sample_rate, &mut channels);
     Audio { sample_rate: audio.sample_rate, channels }
 }

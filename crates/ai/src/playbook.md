@@ -65,12 +65,15 @@ Sections need not cover the song. To give an uncovered stretch a section, use ad
 - A single word or note that jumps out: a short dip (down 2–4 dB over a beat before it, back up after). For a whole vocal that is uneven, use the compressor instead.
 - set_rides replaces the whole line; with "points":[] it clears it. The musician can also draw it: the Volume line card's "Draw in lane" (volume_line).
 
-## Doubled guitars that should sound the same (one sound for a group)
+## Stacks: whose tone, tape, EQ and compressor it is (doubled guitars set once)
 
-- Put the tracks in a group (group_tracks), then share_sound with "from" the track whose sound to keep. Its guitar tone, tape, EQ and compressor go onto the group's other audio tracks, and from then on set_tone (with that track followed), set_tape, set_eq and set_compressor on any one of them change all of them.
-- Level, pan, the volume line and the reverb send stay per track: set_gain and set_pan each track (left and right for a double), set_group for the pair's level together.
-- Say what will be replaced before doing it: the other tracks lose the settings they had. "on":false gives each its own copy back to change; it does not bring the old settings back.
-- The musician does the same in the Sound tab ("One sound for GROUP" under the Track card) or with the group card's One sound chip in Mix.
+- A stack is a track's guitar tone, tape, EQ and compressor. It has one owner: the track, or its group. A group with a stack runs each of its audio tracks through the group's stack first, then the track's own. Level, pan, the volume line and the reverb send are always the track's.
+- Doubled guitars that should sound the same: group_tracks, then group_stack with "from" the track whose sound to keep. That stack moves up to the group and no track keeps one of its own (say so first: the other tracks lose their tape, EQ, compressor and tone; "keep_own":true leaves theirs on top). Then set_gain and set_pan each track (left and right for a double), set_group for the pair's level together.
+- To change a group's stack: set_tape, set_eq and set_compressor with the group's name as "track"; for its tone, track_tone any recorded track of the group, then set_tone. To give one track something extra, set it on the track: it runs after the group's.
+- Never put on a track what its group's stack already does. The same stack on both is refused; an overlap comes back as "Mind: … runs through two tape machines" and is listed in the state's "stack_warnings". Fix it with clear_stack on the track, or by changing one of the two.
+- copy_stack copies a stack to another track or group (its own from then on). save_stack keeps one by name in the album for other songs; load_stack puts it on a track or group; the state's "stacks" lists them.
+- group_stack with "on":false takes the stack off the group: each track gets a copy. It does not bring back what the tracks had before.
+- The musician does all of this in the Sound tab: the stack card under the Track line says whose stack it is and has Copy to, Saved stacks, Move up to group and Take off group.
 
 ## An uneven track (compressor) and a dry one (reverb)
 

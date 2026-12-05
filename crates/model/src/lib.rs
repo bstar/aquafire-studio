@@ -729,11 +729,13 @@ pub struct Group {
     /// Shown as one column in the lanes.
     #[serde(default)]
     pub folded: bool,
-    /// One sound for the whole group: its audio tracks keep the same guitar tone, tape, EQ and
-    /// compressor, and a change to one is a change to all. Level, pan, volume line and reverb
-    /// send stay each track's own.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub shared: bool,
+    /// The group's stack: each audio track in it runs through this first, then its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack: Option<Stack>,
+    /// Read from older songs only ("one sound" kept as copies on each track): made into
+    /// [`Group::stack`] on load.
+    #[serde(default, skip_serializing, rename = "shared")]
+    pub was_shared: bool,
 }
 
 impl Track {
@@ -743,20 +745,6 @@ impl Track {
     /// A track that can have a guitar tone: recorded here, and not a MIDI track.
     pub fn takes_a_tone(&self) -> bool {
         self.source == Source::Recorded && self.midi.is_none()
-    }
-    /// Whether `o` has the sound a group shares: tone (where both can have one), tape, EQ and
-    /// compressor.
-    pub fn same_sound(&self, o: &Track) -> bool {
-        self.eq == o.eq && self.tape == o.tape && self.strip.comp == o.strip.comp && (!(self.takes_a_tone() && o.takes_a_tone()) || self.tone == o.tone)
-    }
-    /// Takes `o`'s shared sound ([`Track::same_sound`]).
-    pub fn take_sound(&mut self, o: &Track) {
-        self.eq = o.eq.clone();
-        self.tape = o.tape.clone();
-        self.strip.comp = o.strip.comp.clone();
-        if self.takes_a_tone() && o.takes_a_tone() {
-            self.tone = o.tone.clone();
-        }
     }
     /// A MIDI track that plays a drum kit.
     pub fn is_drums(&self) -> bool {
@@ -884,6 +872,8 @@ pub mod feel;
 pub mod eq;
 pub mod tape;
 pub mod strip;
+pub mod stack;
+pub use stack::{Stack, StackPreset};
 pub use strip::{RIDE_MAX_DB, RIDE_OFF_DB, Reverb, Ride, Strip};
 pub mod folders;
 pub use eq::{BandKind, Compressor, Eq, EqBand, Limiter, Master};
@@ -1626,28 +1616,98 @@ impl Song {
     pub fn group_of(&self, t: &Track) -> Option<&Group> {
         t.group_id.and_then(|g| self.group(g))
     }
-    /// Keeps each sharing group ([`Group::shared`]) to one sound. `before` is the song as it
-    /// was: the track whose sound changed since gives it to the rest; with none changed (a
-    /// track just joined) the tracks already in the group do.
-    pub fn share_sound(&mut self, before: Option<&Song>) {
-        let ids: Vec<u32> = self.groups.iter().filter(|g| g.shared).map(|g| g.id).collect();
-        for g in ids {
-            let members: Vec<usize> = self.tracks.iter().enumerate().filter(|(_, t)| t.group_id == Some(g) && t.midi.is_none()).map(|(i, _)| i).collect();
-            let was = |t: &Track| before.and_then(|b| b.track(t.id)).filter(|o| o.group_id == Some(g));
-            let changed = members.iter().find(|i| was(&self.tracks[**i]).is_some_and(|o| !o.same_sound(&self.tracks[**i])));
-            let Some(src) = changed.or_else(|| members.iter().find(|i| was(&self.tracks[**i]).is_some())).or(members.first()).copied() else { continue };
-            // A tone comes from a track that can have one.
-            let from = self.tracks[src].clone();
-            let toned = if from.takes_a_tone() { None } else { members.iter().map(|i| &self.tracks[*i]).find(|t| t.takes_a_tone()).cloned() };
-            for i in members {
-                if i != src {
-                    self.tracks[i].take_sound(&from);
-                    if let Some(t) = &toned {
-                        self.tracks[i].tone = if self.tracks[i].takes_a_tone() { t.tone.clone() } else { None };
-                    }
+    /// The group stack `t` runs through before its own. MIDI tracks (kits, keyboards) do not.
+    pub fn stack_of(&self, t: &Track) -> Option<&Stack> {
+        if t.midi.is_some() {
+            return None;
+        }
+        self.group_of(t)?.stack.as_ref()
+    }
+    /// The guitar tone `t` plays through: its group's when the group's stack has one, else
+    /// its own.
+    pub fn tone_of<'a>(&'a self, t: &'a Track) -> Option<&'a tone::Tone> {
+        if !t.takes_a_tone() {
+            return None;
+        }
+        self.stack_of(t).and_then(|s| s.tone.as_ref()).or(t.tone.as_ref())
+    }
+    /// The group whose stack holds `t`'s tone, if one does.
+    pub fn tone_group(&self, t: &Track) -> Option<&Group> {
+        let g = self.group_of(t)?;
+        (t.takes_a_tone() && g.stack.as_ref().is_some_and(|s| s.tone.is_some())).then_some(g)
+    }
+    /// Sets the tone track `id` plays through, where it is kept: its group's stack or the track.
+    pub fn set_tone(&mut self, id: u32, tone: tone::Tone) {
+        let Some(t) = self.track(id) else { return };
+        match self.tone_group(t).map(|g| g.id) {
+            Some(g) => self.group_mut(g).unwrap().stack.as_mut().unwrap().tone = Some(tone),
+            None => self.track_mut(id).unwrap().tone = Some(tone),
+        }
+    }
+    /// Keeps stacks to one owner after a change. `before` is the song as it was.
+    /// - A track that no longer runs through a group stack it did (it left the group, or the
+    ///   stack was taken off the group) keeps that sound: with no tape, EQ or compressor of
+    ///   its own it takes the group's, and it takes the group's tone.
+    /// - A group stack with a tone is the tone of its recorded tracks: they keep none.
+    pub fn settle_stacks(&mut self, before: Option<&Song>) {
+        if let Some(b) = before {
+            for i in 0..self.tracks.len() {
+                let Some(was) = b.track(self.tracks[i].id) else { continue };
+                let Some(old) = b.stack_of(was) else { continue };
+                let still = self.stack_of(&self.tracks[i]).is_some() && self.tracks[i].group_id == was.group_id;
+                if still {
+                    continue;
+                }
+                let joins = self.stack_of(&self.tracks[i]).is_some();
+                let t = &mut self.tracks[i];
+                if !t.has_own_effects() && !joins {
+                    t.tape = old.tape.clone();
+                    t.eq = old.eq.clone();
+                    t.strip.comp = old.comp;
+                }
+                if t.takes_a_tone() && old.tone.is_some() {
+                    t.tone = old.tone.clone();
                 }
             }
         }
+        let toned: Vec<u32> = self.groups.iter().filter(|g| g.stack.as_ref().is_some_and(|s| s.tone.is_some())).map(|g| g.id).collect();
+        for t in &mut self.tracks {
+            if t.midi.is_none() && t.group_id.is_some_and(|g| toned.contains(&g)) {
+                t.tone = None;
+            }
+        }
+    }
+    /// Older songs kept a group's one sound as the same settings on every track: the first
+    /// audio track's become the group's stack, and the tracks keep none of their own.
+    fn migrate_shared(&mut self) {
+        for gi in 0..self.groups.len() {
+            if !std::mem::take(&mut self.groups[gi].was_shared) || self.groups[gi].stack.is_some() {
+                continue;
+            }
+            let id = self.groups[gi].id;
+            let Some(first) = self.tracks.iter().find(|t| t.group_id == Some(id) && t.midi.is_none()) else { continue };
+            let mut stack = Stack::of(first);
+            stack.tone = self.tracks.iter().find(|t| t.group_id == Some(id) && t.takes_a_tone()).and_then(|t| t.tone.clone());
+            for t in self.tracks.iter_mut().filter(|t| t.group_id == Some(id) && t.midi.is_none()) {
+                t.clear_own_effects();
+            }
+            self.groups[gi].stack = Some(stack);
+        }
+        self.settle_stacks(None);
+    }
+    /// What is wrong with how stacks sit on top of each other: (track id, sentence) for each
+    /// track whose own stack repeats something its group's stack already does.
+    pub fn stack_warnings(&self) -> Vec<(u32, String)> {
+        let mut out = Vec::new();
+        for t in &self.tracks {
+            let (Some(g), Some(s)) = (self.group_of(t), self.stack_of(t)) else { continue };
+            match s.doubled(&Stack::of(t)) {
+                Err(_) => out.push((t.id, format!("{} has the same stack of its own as group {}: it runs through it twice", t.name, g.name))),
+                Ok(d) if !d.is_empty() => out.push((t.id, format!("{} runs through {}: group {}'s and its own", t.name, d.join(" and "), g.name))),
+                Ok(_) => {}
+            }
+        }
+        out
     }
     /// The tracks in group `id`, left to right.
     pub fn members(&self, id: u32) -> impl Iterator<Item = &Track> {
@@ -1742,6 +1802,7 @@ impl Song {
         let text = std::fs::read_to_string(&path).map_err(|source| Error::Io { path: path.clone(), source })?;
         let mut song: Song = serde_json::from_str(&text).map_err(|source| Error::Json { path, source })?;
         song.tidy_groups();
+        song.migrate_shared();
         Ok(song)
     }
 

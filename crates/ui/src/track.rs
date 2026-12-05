@@ -316,35 +316,6 @@ pub struct GroupView<'a> {
 }
 
 /// The inspector's Group card: a group's controls, its tracks, and what can be done to it.
-/// The Sound tab's line for a track in a group: whose sound this is, and the switch that makes
-/// it the group's (BASELINE › Changes › 2026-12-05: a group shares one sound).
-pub fn sound_owner(ui: &mut Ui, t: &Theme, song: &Song, tr: &Track) -> Vec<Action> {
-    let mut out = Vec::new();
-    let Some(g) = song.group_of(tr) else { return out };
-    let others: Vec<&str> = song.members(g.id).filter(|m| m.midi.is_none() && m.id != tr.id).map(|m| m.name.as_str()).collect();
-    if tr.midi.is_some() || others.is_empty() {
-        return out;
-    }
-    widgets::card(ui, t, |ui| {
-        ui.add_space(8.0);
-        ui.horizontal_wrapped(|ui| {
-            if g.shared {
-                badge(ui, &format!("{} · ONE SOUND", g.name.to_uppercase()), t.accent, t.bg);
-                ui.label(RichText::new(format!("Tone, tape, EQ and compressor here are the group's: a change is heard on {} too. Level and pan are each track's, in Mix.", others.join(", "))).font(fonts::ui(12.0)).color(t.text));
-                if widgets::pill_small(ui, t, "Own sound").on_hover_text("Each track keeps a copy and can differ again").clicked() {
-                    out.push(Action::Run(Command::ShareSound { group: g.name.clone(), on: false, from: None }));
-                }
-            } else {
-                ui.label(RichText::new(format!("In group {}. Each track has its own sound.", g.name)).font(fonts::ui(12.0)).color(t.dim));
-                if widgets::pill_small(ui, t, &format!("One sound for {}", g.name)).on_hover_text(format!("{} take this track's tone, tape, EQ and compressor, and from then on a change to one is a change to all. Level and pan stay each track's.", others.join(", "))).clicked() {
-                    out.push(Action::Run(Command::ShareSound { group: g.name.clone(), on: true, from: Some(tr.name.clone()) }));
-                }
-            }
-        });
-    });
-    out
-}
-
 pub fn group_card_ui(ui: &mut Ui, v: &GroupView, st: &mut GroupState) -> Vec<Action> {
     let t = v.t;
     let g = v.group;
@@ -381,8 +352,8 @@ pub fn group_card_ui(ui: &mut Ui, v: &GroupView, st: &mut GroupState) -> Vec<Act
         ui.add_space(4.0);
         ui.label(RichText::new(format!("{} track{} · level {:+.1} dB · pan {}", members.len(), if members.len() == 1 { "" } else { "s" }, g.gain_db, aquafire_studio_model::pan_label(g.pan)).replace('-', "−")).font(fonts::mono(12.0)).color(t.text));
         dim(ui, t, "Its mute, solo, level and pan act on all its tracks, on top of their own.");
-        if g.shared {
-            dim(ui, t, "One sound: its audio tracks keep the same tone, tape, EQ and compressor. Edit it on any of them, in Sound.");
+        if let Some(k) = &g.stack {
+            dim(ui, t, &format!("Its stack ({}): each audio track plays through it, then its own. Edit it in Sound.", k.summary()));
         }
         ui.add_space(8.0);
 
@@ -395,9 +366,6 @@ pub fn group_card_ui(ui: &mut Ui, v: &GroupView, st: &mut GroupState) -> Vec<Act
             }
             if toggle_chip(ui, t, "Folded", g.folded) {
                 out.push(Action::Run(set_group(g, GroupChange { folded: Some(!g.folded), ..Default::default() })));
-            }
-            if members.iter().filter(|m| m.midi.is_none()).count() > 1 && toggle_chip(ui, t, "One sound", g.shared) {
-                out.push(Action::Run(Command::ShareSound { group: g.name.clone(), on: !g.shared, from: None }));
             }
             if g.gain_db != 0.0 && toggle_chip(ui, t, "Level 0 dB", false) {
                 out.push(Action::Run(set_group(g, GroupChange { db: Some(0.0), ..Default::default() })));

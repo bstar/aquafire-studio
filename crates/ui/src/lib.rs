@@ -28,6 +28,7 @@ mod kit;
 mod lanes;
 mod master;
 mod profiles;
+mod stack;
 mod stage;
 mod strip;
 mod record;
@@ -523,6 +524,7 @@ pub struct App {
     /// The group picked in the lanes' group strip (its card leads the inspector).
     selected_group: Option<u32>,
     group_ui: track::GroupState,
+    stack_ui: stack::State,
     /// Starred captures and IRs (album-relative), saved in the album's `starred.json`.
     starred: std::collections::BTreeSet<String>,
     /// Guitar in/out peaks in dBFS with a short decay, and the input's slow peak.
@@ -668,6 +670,7 @@ impl App {
             tuner_reading: None,
             selected_group: None,
             group_ui: track::GroupState::default(),
+            stack_ui: stack::State::default(),
             starred: project::stars::load(&album),
             tone_in_db: -120.0,
             tone_out_db: -120.0,
@@ -2960,13 +2963,6 @@ impl App {
                     };
                     track_acts = track::card_ui(ui, &tv, &mut self.track_ui);
                     ui.add_space(CARD_GAP);
-                    if in_sound {
-                        let y = ui.cursor().top();
-                        track_acts.extend(track::sound_owner(ui, &t, song, tr));
-                        if ui.cursor().top() > y {
-                            ui.add_space(CARD_GAP);
-                        }
-                    }
                     // A keyboard track's own cards: its synth, sound and controls, its notes.
                     if let Some(aquafire_studio_model::Instrument::Keys { synth, sound, set }) = tr.midi.as_ref().map(|m| &m.instrument) {
                         let d = &mut self.drums;
@@ -3069,40 +3065,86 @@ impl App {
                         }
                         drum_player = player;
                     }
-                    // Every kind of track has a tape machine and an EQ, in the order they are heard.
+                    // The stack, in the order it is heard: the group's (when the group has
+                    // one), then the track's own. Every kind of track has a tape machine and an EQ.
+                    let range = self.selection.filter(|x| x.track == tr.id && x.is_range()).map(|x| (x.a_s, x.b_s)).or_else(|| self.snap.loop_bars.map(|(a, b)| (song.bar_to_s(a).max(0.0), song.bar_to_s(b))));
                     if in_sound {
-                    let play_s = self.play_s();
-                    let stem = self.engine.try_lock().ok().and_then(|e| e.audio(tr.id).cloned());
-                    let src = tr.clips().iter().find(|c| !c.mute && play_s >= c.start_s && play_s < c.start_s + c.len_s).map(|c| tape::Src {
-                        key: (tr.id, c.take),
-                        at_s: c.src_s + (play_s - c.start_s),
-                        gain: 10f32.powf(c.gain_db / 20.0),
-                        audio: match c.take {
-                            Some(k) => self.take_peaks_of.get(&(tr.id, k)),
-                            None => stem.as_ref(),
-                        },
-                    });
-                    let now = tape::Now { playing: self.transport.playing(), play_s, len_s: song.length_s, src };
-                    for cmd in tape::card_ui(ui, &t, tr, lanes::track_color(&t, tr), &now) {
-                        track_acts.push(track::Action::Run(cmd));
-                    }
-                    ui.add_space(CARD_GAP);
-                    for cmd in eq::card_ui(ui, &t, tr, lanes::track_color(&t, tr), song.sample_rate, &mut self.eq_ui) {
-                        track_acts.push(track::Action::Run(cmd));
-                    }
-                    ui.add_space(CARD_GAP);
-                    }
-                    // Then the compressor (Sound), or the level, the reverb send and the volume line (Mix).
-                    if in_sound || mix {
-                    let range = self.selection.filter(|x| x.track == tr.id && x.is_range()).map(|x| (x.a_s, x.b_s)).or_else(|| self.snap.loop_bars.map(|(a, b)| (song.bar_to_s(a).max(0.0), song.bar_to_s(b).min(song.length_s))));
-                    let sv = strip::View { t: &t, song, track: tr, color: lanes::track_color(&t, tr), editing: self.rides_edit, range };
-                    for a in strip::cards(ui, &sv, in_sound) {
-                        match a {
-                            strip::Action::Run(cmd) => track_acts.push(track::Action::Run(cmd)),
-                            strip::Action::Edit(on) => self.rides_edit = on,
+                        let play_s = self.play_s();
+                        let stem = self.engine.try_lock().ok().and_then(|e| e.audio(tr.id).cloned());
+                        let src = tr.clips().iter().find(|c| !c.mute && play_s >= c.start_s && play_s < c.start_s + c.len_s).map(|c| tape::Src {
+                            key: (tr.id, c.take),
+                            at_s: c.src_s + (play_s - c.start_s),
+                            gain: 10f32.powf(c.gain_db / 20.0),
+                            audio: match c.take {
+                                Some(k) => self.take_peaks_of.get(&(tr.id, k)),
+                                None => stem.as_ref(),
+                            },
+                        });
+                        let now = tape::Now { playing: self.transport.playing(), play_s, len_s: song.length_s, src };
+                        let color = lanes::track_color(&t, tr);
+                        let album = self.snap.tone.album.clone();
+                        let mut own_cards = true;
+                        if tr.midi.is_none() {
+                            let grouped = song.group_of(tr).filter(|g| g.stack.is_some());
+                            let of = grouped.map_or(stack::Of::Track(tr), stack::Of::Group);
+                            for cmd in stack::header(ui, &t, song, of, &album, &mut self.stack_ui) {
+                                track_acts.push(track::Action::Run(cmd));
+                            }
+                            ui.add_space(CARD_GAP);
+                            if let Some(g) = grouped {
+                                // The group's tape, EQ and compressor, edited from any of its tracks.
+                                let gt = stack::stand_in(g, tr);
+                                ui.push_id(("group_stack", g.id), |ui| {
+                                    for cmd in tape::card_ui(ui, &t, &gt, color, &now) {
+                                        track_acts.push(track::Action::Run(cmd));
+                                    }
+                                    ui.add_space(CARD_GAP);
+                                    for cmd in eq::card_ui(ui, &t, &gt, color, song.sample_rate, &mut self.eq_ui) {
+                                        track_acts.push(track::Action::Run(cmd));
+                                    }
+                                    ui.add_space(CARD_GAP);
+                                    let sv = strip::View { t: &t, song, track: &gt, color, editing: false, range: None };
+                                    for a in strip::cards(ui, &sv, true) {
+                                        if let strip::Action::Run(cmd) = a {
+                                            track_acts.push(track::Action::Run(cmd));
+                                        }
+                                    }
+                                });
+                                let (cmds, show) = stack::own(ui, &t, song, tr, &mut self.stack_ui);
+                                track_acts.extend(cmds.into_iter().map(track::Action::Run));
+                                ui.add_space(CARD_GAP);
+                                own_cards = show;
+                            }
+                        }
+                        if own_cards {
+                            for cmd in tape::card_ui(ui, &t, tr, color, &now) {
+                                track_acts.push(track::Action::Run(cmd));
+                            }
+                            ui.add_space(CARD_GAP);
+                            for cmd in eq::card_ui(ui, &t, tr, color, song.sample_rate, &mut self.eq_ui) {
+                                track_acts.push(track::Action::Run(cmd));
+                            }
+                            ui.add_space(CARD_GAP);
+                            let sv = strip::View { t: &t, song, track: tr, color, editing: self.rides_edit, range };
+                            for a in strip::cards(ui, &sv, true) {
+                                match a {
+                                    strip::Action::Run(cmd) => track_acts.push(track::Action::Run(cmd)),
+                                    strip::Action::Edit(on) => self.rides_edit = on,
+                                }
+                            }
+                            ui.add_space(CARD_GAP);
                         }
                     }
-                    ui.add_space(CARD_GAP);
+                    // The level, the reverb send and the volume line (Mix).
+                    if mix {
+                        let sv = strip::View { t: &t, song, track: tr, color: lanes::track_color(&t, tr), editing: self.rides_edit, range };
+                        for a in strip::cards(ui, &sv, false) {
+                            match a {
+                                strip::Action::Run(cmd) => track_acts.push(track::Action::Run(cmd)),
+                                strip::Action::Edit(on) => self.rides_edit = on,
+                            }
+                        }
+                        ui.add_space(CARD_GAP);
                     }
                 } else if let Some(song) = self.snap.song.as_deref()
                     && let Some(g) = self.selected_group.and_then(|id| song.group(id))

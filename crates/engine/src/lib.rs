@@ -27,7 +27,7 @@ use render::{RenderState, RenderTrack, Transport};
 use serde::{Deserialize, Serialize};
 use aquafire_studio_analysis as an;
 use an::drums;
-use aquafire_studio_model::{Clip, Midi, Note, Role, Section, Snap, Song, Source, SyncMode, SyncReport, Take, Track, clip_edit, fmt_position, same_line};
+use aquafire_studio_model::{Clip, Midi, Note, Role, Section, Snap, Song, Source, Stack, SyncMode, SyncReport, Take, Track, clip_edit, fmt_position, same_line};
 use aquafire_studio_project::{self as project, Audio};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -598,17 +598,34 @@ pub enum Command {
     },
     /// Remove a group; its tracks stay, ungrouped, with their own settings.
     DeleteGroup { group: String },
-    /// One sound for a group: its audio tracks keep the same guitar tone, tape, EQ and
-    /// compressor (from `from`, else the group's first track), and from then on a change to
-    /// one is a change to all. Level, pan, volume line and reverb send stay each track's.
-    /// `on: false` leaves every track with its copy, free to differ again.
-    ShareSound {
+    /// Give a group a stack (guitar tone, tape, EQ, compressor): each of its audio tracks runs
+    /// through the group's stack first, then its own. The stack is moved up from `from` (else
+    /// the group's first audio track), which keeps none of its own; the other tracks' own
+    /// tape, EQ and compressor are removed too unless `keep_own`. Level, pan, volume line and
+    /// reverb send stay each track's. `on: false` takes the stack off the group: a track with
+    /// nothing of its own gets a copy.
+    GroupStack {
         group: String,
         #[serde(default = "yes")]
         on: bool,
         #[serde(default)]
         from: Option<String>,
+        #[serde(default)]
+        keep_own: bool,
     },
+    /// Copy a stack from a track or group to another track or group (by name). The copy is
+    /// the target's own from then on. Refused when it would put the same stack on a track
+    /// and its group.
+    CopyStack { from: String, to: String },
+    /// Remove a track's own tape, EQ and compressor (in a group with a stack it then plays
+    /// through the group's alone).
+    ClearStack { track: String },
+    /// Save a track's or group's stack under a name in the album, for any song.
+    SaveStack { from: String, name: String },
+    /// Put a saved stack on a track or group.
+    LoadStack { name: String, to: String },
+    /// Delete a saved stack.
+    DeleteStack { name: String },
     /// Drums: the kit a drum track plays, by name ("CrocellKit") or drumkit XML path. Kits live
     /// in ~/Music/Aquafire Studio/kits.
     SetKit { track: String, kit: String },
@@ -1335,6 +1352,13 @@ pub struct RecordSummary {
     pub takes: Vec<String>,
 }
 
+/// Who a stack belongs to: a track or a group (by id).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Owner {
+    Track(u32),
+    Group(u32),
+}
+
 impl Engine {
     pub fn new(album_dir: PathBuf) -> Engine {
         Engine {
@@ -1536,8 +1560,8 @@ impl Engine {
     /// The track whose tone is in use, and whether it has settings of its own yet.
     pub fn tone_track(&self) -> Option<(u32, bool)> {
         let id = self.tone_track?;
-        let t = self.song.as_ref()?.track(id)?;
-        Some((id, t.tone.is_some()))
+        let s = self.song.as_ref()?;
+        Some((id, s.tone_of(s.track(id)?).is_some()))
     }
 
     /// Makes `id`'s tone the one in use (`None`: the shared tone).
@@ -1546,7 +1570,10 @@ impl Engine {
             return;
         }
         self.tone_track = id;
-        let own = id.and_then(|id| self.song.as_ref()?.track(id)?.tone.clone());
+        let own = id.and_then(|id| {
+            let s = self.song.as_ref()?;
+            s.tone_of(s.track(id)?).cloned()
+        });
         match (id, own) {
             (Some(_), Some(tone)) => self.tone.adopt(tone, true),
             // No settings of its own yet: the shared tone, until something is changed.
@@ -1569,10 +1596,11 @@ impl Engine {
         let (Some(s), Some(dir)) = (self.song.clone(), self.song_dir.clone()) else { return };
         // An older take does not say how loud it was heard: the listening level now, kept.
         let level = self.tone.rig.monitor_db;
-        let unset = s.tracks.iter().any(|t| t.tone.is_some() && t.takes.iter().any(|k| k.di.is_some() && k.level_db.is_none()));
+        let toned: Vec<u32> = s.tracks.iter().filter(|t| s.tone_of(t).is_some()).map(|t| t.id).collect();
+        let unset = s.tracks.iter().any(|t| toned.contains(&t.id) && t.takes.iter().any(|k| k.di.is_some() && k.level_db.is_none()));
         if unset {
             let _ = self.edit(|song| {
-                for t in song.tracks.iter_mut().filter(|t| t.tone.is_some()) {
+                for t in song.tracks.iter_mut().filter(|t| toned.contains(&t.id)) {
                     for k in t.takes.iter_mut().filter(|k| k.di.is_some() && k.level_db.is_none()) {
                         k.level_db = Some(level);
                     }
@@ -1599,9 +1627,7 @@ impl Engine {
         }
         let tone = self.tone.tone.clone();
         self.edit(|s| {
-            if let Some(t) = s.track_mut(id) {
-                t.tone = Some(tone);
-            }
+            s.set_tone(id, tone);
             Ok(())
         })?;
         self.reamp.touch(true);
@@ -1987,13 +2013,14 @@ impl Engine {
         let before = s.clone();
         let track = d.track;
         self.edit(|song| {
+            let in_tone_group = song.track(track).is_some_and(|t| song.tone_group(t).is_some());
             let t = song.track_mut(track).unwrap();
             if pick {
                 clip_edit::place(t.clips.get_or_insert_with(Vec::new), Clip::of_take(&take));
             }
             t.takes.push(take);
             // The track's sound from here on is what it was just recorded through.
-            if t.tone.is_none() && t.midi.is_none() {
+            if t.tone.is_none() && t.midi.is_none() && !in_tone_group {
                 t.tone = Some(heard);
             }
             Ok(())
@@ -2181,12 +2208,20 @@ impl Engine {
             Arc::make_mut(&mut before).practice = now.practice.clone();
         }
         // Nor are tones: each track keeps the one it has now.
-        if let Some(now) = &self.song
-            && before.tracks.iter().any(|t| now.track(t.id).is_some_and(|n| n.tone != t.tone))
-        {
-            for t in &mut Arc::make_mut(&mut before).tracks {
-                if let Some(n) = now.track(t.id) {
-                    t.tone = n.tone.clone();
+        if let Some(now) = &self.song {
+            let heard: Vec<(u32, Option<aquafire_studio_model::tone::Tone>)> = now.tracks.iter().filter(|t| t.takes_a_tone()).map(|t| (t.id, now.tone_of(t).cloned())).collect();
+            if heard.iter().any(|(id, tone)| before.track(*id).is_some_and(|t| before.tone_of(t) != tone.as_ref())) {
+                let b = Arc::make_mut(&mut before);
+                for (id, tone) in heard {
+                    match (b.track(id).and_then(|t| b.tone_group(t)).is_some(), tone) {
+                        (true, Some(tone)) => b.set_tone(id, tone),
+                        (true, None) => {}
+                        (false, tone) => {
+                            if let Some(t) = b.track_mut(id) {
+                                t.tone = tone;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2205,16 +2240,111 @@ impl Engine {
         let mut next = (**s).clone();
         let r = f(&mut next)?;
         next.tidy_groups();
-        next.share_sound(Some(&**s));
+        next.settle_stacks(Some(&**s));
+        // The same stack on a track and on its group would run twice.
+        for t in &next.tracks {
+            if let Some(gs) = next.stack_of(t)
+                && gs.doubled(&Stack::of(t)).is_err()
+                && !s.track(t.id).is_some_and(|o| s.stack_of(o).is_some_and(|g| g.doubled(&Stack::of(o)).is_err()))
+            {
+                let g = next.group_of(t).map(|g| g.name.clone()).unwrap_or_default();
+                return Err(Error::Invalid(format!("{} would have the same stack of its own as group {g}, and run through it twice. Change it, or leave the track without one", t.name)));
+            }
+        }
         *s = Arc::new(next);
-        // A shared sound can change the tone of the track in use from another track.
+        // A group's stack can change the tone of the track in use from another track.
         if let Some(id) = self.tone_track
-            && let Some(tone) = self.song.as_ref().and_then(|s| s.track(id)).and_then(|t| t.tone.clone())
+            && let Some(tone) = self.song.as_ref().and_then(|s| s.track(id).and_then(|t| s.tone_of(t)).cloned())
             && tone != self.tone.tone
         {
             self.tone.adopt(tone, true);
         }
         Ok(r)
+    }
+
+    /// The track or group a stack command names: a track by its exact name, else a group,
+    /// else a track by part of its name.
+    fn find_owner(song: &Song, name: &str) -> Result<Owner, Error> {
+        let n = name.trim().to_lowercase();
+        if let Some(t) = song.tracks.iter().find(|t| t.name.to_lowercase() == n || t.id.to_string() == n) {
+            return Ok(Owner::Track(t.id));
+        }
+        if let Some(g) = song.groups.iter().find(|g| g.name.to_lowercase() == n) {
+            return Ok(Owner::Group(g.id));
+        }
+        Self::find_track(song, name).map(Owner::Track)
+    }
+
+    /// The stack `o` has, and what to call it.
+    fn stack_at(song: &Song, o: Owner) -> Result<(Stack, String), Error> {
+        match o {
+            Owner::Track(id) => {
+                let t = song.track(id).ok_or(Error::NoSong)?;
+                let mut s = Stack::of(t);
+                s.tone = song.tone_of(t).cloned();
+                Ok((s, t.name.clone()))
+            }
+            Owner::Group(id) => {
+                let g = song.group(id).ok_or(Error::NoSong)?;
+                let s = g.stack.clone().ok_or_else(|| Error::Invalid(format!("group {} has no stack", g.name)))?;
+                Ok((s, format!("group {}", g.name)))
+            }
+        }
+    }
+
+    /// Makes `stack` the stack of `to`; says where it went and what it doubles.
+    fn put_stack(&mut self, stack: Stack, to: Owner) -> Result<String, Error> {
+        let said = self.edit(|s| match to {
+            Owner::Track(id) => {
+                let t = s.track_mut(id).unwrap();
+                if t.midi.is_some() {
+                    return Err(Error::Invalid(format!("{} is not an audio track", t.name)));
+                }
+                t.set_own_stack(&stack);
+                Ok(t.name.clone())
+            }
+            Owner::Group(id) => {
+                let g = s.group_mut(id).unwrap();
+                let mut stack = stack.clone();
+                // A stack without a tone leaves the group's tone as it is.
+                if stack.tone.is_none() {
+                    stack.tone = g.stack.as_ref().and_then(|s| s.tone.clone());
+                }
+                g.stack = Some(stack);
+                Ok(format!("group {}", g.name))
+            }
+        })?;
+        self.reamp.touch(true);
+        let ids: Vec<u32> = match to {
+            Owner::Track(id) => vec![id],
+            Owner::Group(g) => self.song.as_ref().map(|s| s.members(g).map(|t| t.id).collect()).unwrap_or_default(),
+        };
+        Ok(said + &self.stack_notes(&ids))
+    }
+
+    /// ". Mind: X runs through two tape machines…" for those of `ids` that double something.
+    fn stack_notes(&self, ids: &[u32]) -> String {
+        let Some(s) = &self.song else { return String::new() };
+        let w: Vec<String> = s.stack_warnings().into_iter().filter(|(id, _)| ids.contains(id)).map(|(_, w)| w).collect();
+        if w.is_empty() { String::new() } else { format!(". Mind: {}", w.join("; ")) }
+    }
+
+    /// The tape, EQ and compressor a strip command changes: a track's own, or a group's
+    /// stack (made if the group has none yet).
+    fn strip_of<'a>(s: &'a mut Song, name: &str) -> Result<(&'a mut aquafire_studio_model::Tape, &'a mut aquafire_studio_model::Eq, &'a mut aquafire_studio_model::Compressor, String), Error> {
+        match Self::find_owner(s, name)? {
+            Owner::Track(id) => {
+                let t = s.track_mut(id).unwrap();
+                let name = t.name.clone();
+                Ok((&mut t.tape, &mut t.eq, &mut t.strip.comp, name))
+            }
+            Owner::Group(id) => {
+                let g = s.group_mut(id).unwrap();
+                let name = format!("Group {}", g.name);
+                let st = g.stack.get_or_insert_with(Stack::default);
+                Ok((&mut st.tape, &mut st.eq, &mut st.comp, name))
+            }
+        }
     }
 
     fn find_group(song: &Song, name: &str) -> Result<u32, Error> {
@@ -2420,12 +2550,12 @@ impl Engine {
                 }
                 let (name, text) = self.edit(|s| {
                     // "master" is the mix's own EQ (unless a track has that name).
-                    let (eq, name) = match Self::find_track(s, track) {
+                    let (eq, name) = match Self::find_owner(s, track) {
                         Err(_) if track.trim().eq_ignore_ascii_case("master") => (&mut s.master.eq, "Master".to_string()),
                         r => {
-                            let t = s.track_mut(r?).unwrap();
-                            let name = t.name.clone();
-                            (&mut t.eq, name)
+                            r?;
+                            let (_, eq, _, name) = Self::strip_of(s, track)?;
+                            (eq, name)
                         }
                     };
                     if *clear {
@@ -2481,9 +2611,8 @@ impl Engine {
             }
             Command::SetTape { track, on, drive, saturation, bias, speed_ips, warmth, wow, flutter, hiss, mix, level_db, reset } => {
                 let (name, text) = self.edit(|s| {
-                    let id = Self::find_track(s, track)?;
-                    let t = s.track_mut(id).unwrap();
-                    let mut tape = if *reset { aquafire_studio_model::Tape { on: t.tape.on, ..Default::default() } } else { t.tape.clone() };
+                    let (own, _, _, name) = Self::strip_of(s, track)?;
+                    let mut tape = if *reset { aquafire_studio_model::Tape { on: own.on, ..Default::default() } } else { own.clone() };
                     if let Some(v) = on {
                         tape.on = *v;
                     }
@@ -2492,8 +2621,8 @@ impl Engine {
                             *knob = v;
                         }
                     }
-                    t.tape = tape.clamped();
-                    Ok((t.name.clone(), t.tape.summary()))
+                    *own = tape.clamped();
+                    Ok((name, own.summary()))
                 })?;
                 format!("{name} tape: {text}")
             }
@@ -2777,9 +2906,7 @@ impl Engine {
             }
             Command::SetCompressor { track, on, threshold_db, ratio, attack_ms, release_ms, makeup_db } => {
                 let (name, c) = self.edit(|s| {
-                    let id = Self::find_track(s, track)?;
-                    let t = s.track_mut(id).unwrap();
-                    let c = &mut t.strip.comp;
+                    let (_, _, c, name) = Self::strip_of(s, track)?;
                     if let Some(v) = on {
                         c.on = *v;
                     }
@@ -2789,7 +2916,7 @@ impl Engine {
                         }
                     }
                     *c = c.clamped();
-                    Ok((t.name.clone(), *c))
+                    Ok((name, *c))
                 })?;
                 format!("{name} compressor: {}", c.summary())
             }
@@ -2963,7 +3090,7 @@ impl Engine {
                     if !Self::takes_a_tone(t) {
                         return Err(Error::Invalid(format!("{} is not a track recorded here, so it has no tone", t.name)));
                     }
-                    let own = t.tone.is_some();
+                    let own = s.tone_of(t).is_some();
                     self.follow_tone(Some(id));
                     format!("{}: {}", self.track_name(id), if own { "its own tone" } else { "the shared tone until something is changed" })
                 }
@@ -2971,6 +3098,9 @@ impl Engine {
             Command::ClearTrackTone { track } => {
                 let id = Self::find_track(self.song.as_ref().ok_or(Error::NoSong)?, track)?;
                 self.edit(|s| {
+                    if let Some(g) = s.track(id).and_then(|t| s.tone_group(t)) {
+                        return Err(Error::Invalid(format!("its tone belongs to group {}'s stack", g.name)));
+                    }
                     let t = s.track_mut(id).unwrap();
                     if t.tone.take().is_none() {
                         return Err(Error::Invalid(format!("{} has no tone of its own", t.name)));
@@ -3582,7 +3712,7 @@ impl Engine {
                         Some(g) => g,
                         None => {
                             let id = song.groups.iter().map(|g| g.id).max().map_or(1, |m| m + 1);
-                            song.groups.push(aquafire_studio_model::Group { id, name: gname.clone(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, folded: false, shared: false });
+                            song.groups.push(aquafire_studio_model::Group { id, name: gname.clone(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, folded: false, stack: None, was_shared: false });
                             id
                         }
                     };
@@ -3598,11 +3728,18 @@ impl Engine {
                     };
                     song.tracks.retain(|t| !ids.contains(&t.id));
                     for (k, mut t) in moving.into_iter().enumerate() {
+                        // A track that brings the very stack the group has would run it twice.
+                        if t.midi.is_none()
+                            && let Some(gs) = song.group(gid).and_then(|g| g.stack.as_ref())
+                            && gs.doubled(&Stack::of(&t)).is_err()
+                        {
+                            t.clear_own_effects();
+                        }
                         t.group_id = Some(gid);
                         song.tracks.insert((at + k).min(song.tracks.len()), t);
                     }
                     Ok(format!("{names} → group {}", song.group(gid).unwrap().name))
-                })?
+                })? + &self.stack_notes(&ids)
             }
             Command::MoveTrack { track, before } => {
                 let s = self.song.as_ref().ok_or(Error::NoSong)?;
@@ -3703,40 +3840,101 @@ impl Engine {
                 })?;
                 format!("Group {gname} removed (its tracks stay)")
             }
-            Command::ShareSound { group, on, from } => {
+            Command::GroupStack { group, on, from, keep_own } => {
                 let s = self.song.as_ref().ok_or(Error::NoSong)?;
                 let gid = Self::find_group(s, group)?;
                 let gname = s.group(gid).map(|g| g.name.clone()).unwrap_or_default();
                 let audio: Vec<u32> = s.members(gid).filter(|t| t.midi.is_none()).map(|t| t.id).collect();
+                if !*on {
+                    if s.group(gid).is_some_and(|g| g.stack.is_none()) {
+                        return Err(Error::Invalid(format!("group {gname} has no stack")));
+                    }
+                    let both: Vec<String> = s.members(gid).filter(|t| t.midi.is_none() && t.has_own_effects()).map(|t| t.name.clone()).collect();
+                    self.edit(|song| {
+                        song.group_mut(gid).unwrap().stack = None;
+                        Ok(())
+                    })?;
+                    self.reamp.touch(true);
+                    let kept = if both.is_empty() { String::new() } else { format!(". {} had a stack of its own on top and keeps only that", both.join(", ")) };
+                    format!("Group {gname} has no stack now: its tracks each have a copy{kept}")
+                } else {
                 let src = match from {
                     Some(n) => {
                         let id = Self::find_track(s, n)?;
                         if !audio.contains(&id) {
                             return Err(Error::Invalid(format!("{} is not an audio track in group {gname}", self.track_name(id))));
                         }
-                        Some(id)
+                        id
                     }
-                    None => audio.first().copied(),
+                    None => *audio.first().ok_or_else(|| Error::Invalid(format!("group {gname} has no audio track")))?,
                 };
-                let on = *on;
-                if on && audio.len() < 2 {
-                    return Err(Error::Invalid(format!("group {gname} needs two audio tracks to share a sound")));
-                }
+                let keep_own = *keep_own;
                 self.edit(|song| {
-                    if on && let Some(from) = src.and_then(|id| song.track(id).cloned()) {
-                        for t in song.tracks.iter_mut().filter(|t| audio.contains(&t.id) && t.id != from.id) {
-                            t.take_sound(&from);
+                    let from = song.track(src).unwrap().clone();
+                    let mut stack = Stack::of(&from);
+                    // The tone the track plays through moves up with it.
+                    // (from another track of the group when this one has none of its own).
+                    stack.tone = song.tone_of(&from).cloned().or_else(|| song.members(gid).find_map(|t| song.tone_of(t).cloned()));
+                    for t in song.tracks.iter_mut().filter(|t| audio.contains(&t.id)) {
+                        if t.id == src || !keep_own {
+                            t.clear_own_effects();
                         }
                     }
-                    song.group_mut(gid).unwrap().shared = on;
+                    song.group_mut(gid).unwrap().stack = Some(stack);
                     Ok(())
                 })?;
                 self.reamp.touch(true);
-                match (on, src) {
-                    (true, Some(id)) => format!("Group {gname} shares one sound (from {}): tone, tape, EQ and compressor. Level and pan stay each track's", self.track_name(id)),
-                    (true, None) => format!("Group {gname} shares one sound"),
-                    (false, _) => format!("Group {gname}: each track has its own sound again (a copy of the shared one)"),
+                let what = self.song.as_ref().and_then(|s| s.group(gid)).and_then(|g| g.stack.as_ref()).map(|s| s.summary()).unwrap_or_default();
+                format!("Group {gname} has the stack from {} ({what}): its audio tracks play through it and keep level, pan and send of their own", self.track_name(src)) + &self.stack_notes(&audio)
                 }
+            }
+            Command::CopyStack { from, to } => {
+                let s = self.song.as_ref().ok_or(Error::NoSong)?;
+                let (stack, src) = Self::stack_at(s, Self::find_owner(s, from)?)?;
+                let to = Self::find_owner(s, to)?;
+                let said = self.put_stack(stack, to)?;
+                format!("Stack of {src} copied to {said}")
+            }
+            Command::ClearStack { track } => {
+                let id = Self::find_track(self.song.as_ref().ok_or(Error::NoSong)?, track)?;
+                self.edit(|s| {
+                    let t = s.track_mut(id).unwrap();
+                    if !t.has_own_effects() {
+                        return Err(Error::Invalid(format!("{} has no tape, EQ or compressor of its own", t.name)));
+                    }
+                    t.clear_own_effects();
+                    Ok(())
+                })?;
+                let s = self.song.as_ref().unwrap();
+                match s.track(id).and_then(|t| s.stack_of(t).map(|_| s.group_of(t).unwrap().name.clone())) {
+                    Some(g) => format!("{} has no stack of its own now: it plays through group {g}'s", self.track_name(id)),
+                    None => format!("{} has no tape, EQ or compressor now", self.track_name(id)),
+                }
+            }
+            Command::SaveStack { from, name } => {
+                let s = self.song.as_ref().ok_or(Error::NoSong)?;
+                let (stack, src) = Self::stack_at(s, Self::find_owner(s, from)?)?;
+                let name = name.trim().to_string();
+                if name.is_empty() {
+                    return Err(Error::Invalid("a stack needs a name".into()));
+                }
+                let what = stack.summary();
+                aquafire_studio_model::StackPreset { name: name.clone(), stack }.save(&self.album_dir).map_err(|e| Error::Invalid(e.to_string()))?;
+                format!("Stack “{name}” saved from {src} ({what})")
+            }
+            Command::LoadStack { name, to } => {
+                let p = aquafire_studio_model::StackPreset::find(&self.album_dir, name).ok_or_else(|| {
+                    let have: Vec<String> = aquafire_studio_model::StackPreset::list(&self.album_dir).into_iter().map(|p| p.name).collect();
+                    Error::Invalid(format!("no stack called {name}{}", if have.is_empty() { ": none are saved yet".to_string() } else { format!(": there is {}", have.join(", ")) }))
+                })?;
+                let to = Self::find_owner(self.song.as_ref().ok_or(Error::NoSong)?, to)?;
+                let said = self.put_stack(p.stack, to)?;
+                format!("Stack “{}” put on {said}", p.name)
+            }
+            Command::DeleteStack { name } => {
+                let p = aquafire_studio_model::StackPreset::find(&self.album_dir, name).ok_or_else(|| Error::Invalid(format!("no stack called {name}")))?;
+                std::fs::remove_file(aquafire_studio_model::StackPreset::path_in(&self.album_dir, &p.name)).map_err(|e| Error::Invalid(e.to_string()))?;
+                format!("Stack “{}” deleted", p.name)
             }
             Command::SetKit { track, kit } => {
                 let s = self.song.as_ref().ok_or(Error::NoSong)?;
@@ -5575,7 +5773,7 @@ fn live_tone_tracks(live: &mut HashMap<u32, live::ToneLive>, reamp: &reamp::Ream
     let mut out = Vec::new();
     let mut keep = Vec::new();
     for (owner, t) in s.tracks.iter().enumerate() {
-        let Some(tone) = &t.tone else { continue };
+        let Some(tone) = s.tone_of(t) else { continue };
         if !Engine::takes_a_tone(t) || s.sample_rate != tone::DEVICE_RATE {
             continue;
         }
@@ -6579,7 +6777,7 @@ mod tests {
     }
 
     #[test]
-    fn a_group_shares_one_sound() {
+    fn a_group_has_a_stack_its_tracks_play_through() {
         let mut e = Engine::new(std::env::temp_dir().join("aquafire-studio-no-album"));
         e.set_autosave(false);
         let mut song = empty_song();
@@ -6589,31 +6787,71 @@ mod tests {
         e.song_dir = Some(std::env::temp_dir());
         let run = |e: &mut Engine, json: &str| e.execute(serde_json::from_str(json).unwrap(), Who::You);
         let tr = |e: &Engine, id: u32| e.song().unwrap().track(id).unwrap().clone();
+        let stack = |e: &Engine| e.song().unwrap().groups[0].stack.clone().unwrap();
         run(&mut e, r#"{"cmd":"group_tracks","tracks":["Gtr L","Gtr R"],"group":"Guitars"}"#).unwrap();
         run(&mut e, r#"{"cmd":"set_tape","track":"Gtr L","on":true,"drive":0.7}"#).unwrap();
+        run(&mut e, r#"{"cmd":"set_tape","track":"Gtr R","on":true,"drive":0.2}"#).unwrap();
         run(&mut e, r#"{"cmd":"track_tone","track":"Gtr R"}"#).unwrap();
         run(&mut e, r#"{"cmd":"set_tone","path":"spread.width","value":0.2}"#).unwrap();
-        assert!(!tr(&e, 1).same_sound(&tr(&e, 2)));
-        // Sharing takes the first track's sound; the track in use hears it at once.
-        run(&mut e, r#"{"cmd":"share_sound","group":"Guitars"}"#).unwrap();
-        assert!(tr(&e, 1).same_sound(&tr(&e, 2)) && tr(&e, 2).tape.on && tr(&e, 2).tone.is_none());
-        // A change to either is a change to both; level and pan stay each track's.
+        // The stack moves up from the first track: no track keeps tape, EQ, compressor or tone.
+        run(&mut e, r#"{"cmd":"group_stack","group":"Guitars"}"#).unwrap();
+        assert!(stack(&e).tape.on && stack(&e).tape.drive == 0.7);
+        for id in [1, 2] {
+            assert!(!tr(&e, id).has_own_effects() && tr(&e, id).tone.is_none());
+        }
+        let song = e.song().unwrap().clone();
+        let chain = eq::Chain::of(&song, 1).unwrap();
+        assert!(chain.group.as_ref().is_some_and(|g| g.tape.on) && !chain.tape.on);
+        // The group's name edits its stack; a tone change on either track is the group's.
+        run(&mut e, r#"{"cmd":"set_compressor","track":"Guitars","on":true,"ratio":3}"#).unwrap();
         run(&mut e, r#"{"cmd":"set_tone","path":"spread.width","value":0.4}"#).unwrap();
-        run(&mut e, r#"{"cmd":"set_compressor","track":"Gtr R","on":true,"ratio":3}"#).unwrap();
+        assert!(stack(&e).comp.on && stack(&e).tone.as_ref().is_some_and(|t| t.spread.width == 0.4));
+        assert!(tr(&e, 1).tone.is_none() && tr(&e, 2).tone.is_none());
+        let song = e.song().unwrap().clone();
+        assert_eq!(song.tone_of(song.track(1).unwrap()).map(|t| t.spread.width), Some(0.4));
+        // Level and pan stay each track's.
         run(&mut e, r#"{"cmd":"set_gain","track":"Gtr R","db":-3}"#).unwrap();
         let (l, r) = (tr(&e, 1), tr(&e, 2));
-        assert!(l.same_sound(&r) && l.strip.comp.on && l.tone.as_ref().is_some_and(|t| t.spread.width == 0.4));
         assert_eq!((l.pan, r.pan, l.gain_db, r.gain_db), (-0.6, 0.6, 0.0, -3.0));
-        // A track that joins takes the group's sound; one that leaves keeps its copy.
+        // A track's own stack runs after the group's, and a second tape machine is named.
+        let said = run(&mut e, r#"{"cmd":"set_tape","track":"Gtr R","on":true,"drive":0.3}"#).unwrap();
+        assert!(tr(&e, 2).tape.on, "{said}");
+        assert!(e.song().unwrap().stack_warnings().iter().any(|(id, w)| *id == 2 && w.contains("two tape machines")));
+        // The same stack again on a track is refused: it would run twice.
+        run(&mut e, r#"{"cmd":"clear_stack","track":"Gtr R"}"#).unwrap();
+        let no = run(&mut e, r#"{"cmd":"copy_stack","from":"Guitars","to":"Gtr R"}"#).unwrap_err().to_string();
+        assert!(no.contains("twice"), "{no}");
+        assert!(!tr(&e, 2).has_own_effects());
+        // A copy to a track outside is that track's own.
+        run(&mut e, r#"{"cmd":"copy_stack","from":"Guitars","to":"Lead"}"#).unwrap();
+        assert!(tr(&e, 3).tape.on && tr(&e, 3).strip.comp.on && tr(&e, 3).tone.as_ref().is_some_and(|t| t.spread.width == 0.4));
+        // Joining with that same stack drops the track's own; leaving gives it a copy back.
         run(&mut e, r#"{"cmd":"group_tracks","tracks":["Lead"],"group":"Guitars"}"#).unwrap();
-        assert!(tr(&e, 3).same_sound(&l));
+        assert!(!tr(&e, 3).has_own_effects() && tr(&e, 3).tone.is_none());
         run(&mut e, r#"{"cmd":"ungroup_tracks","tracks":["Lead"]}"#).unwrap();
-        run(&mut e, r#"{"cmd":"set_tape","track":"Lead","on":false}"#).unwrap();
-        assert!(tr(&e, 1).tape.on && !tr(&e, 3).tape.on);
-        // Off: each has its copy and can differ again.
-        run(&mut e, r#"{"cmd":"share_sound","group":"Guitars","on":false}"#).unwrap();
+        assert!(tr(&e, 3).tape.on && tr(&e, 3).tone.is_some());
+        // Off: each track has its copy and can differ again.
+        run(&mut e, r#"{"cmd":"group_stack","group":"Guitars","on":false}"#).unwrap();
+        assert!(e.song().unwrap().groups[0].stack.is_none());
         run(&mut e, r#"{"cmd":"set_tape","track":"Gtr L","on":false}"#).unwrap();
-        assert!(tr(&e, 2).tape.on && !tr(&e, 1).tape.on);
+        assert!(tr(&e, 2).tape.on && !tr(&e, 1).tape.on && tr(&e, 2).tone.is_some());
+    }
+
+    #[test]
+    fn an_older_song_with_one_sound_for_a_group_gets_a_group_stack() {
+        let mut song = empty_song();
+        let tr = |id: u32, name: &str| Track { id, name: name.into(), role: Role::Guitar, source: Source::Recorded, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(Vec::new()), takes: vec![], group_id: Some(1), midi: None, tab: None, tone: None, eq: Default::default(), tape: aquafire_studio_model::Tape { on: true, ..Default::default() }, strip: Default::default() };
+        song.tracks = vec![tr(1, "Gtr L"), tr(2, "Gtr R")];
+        let mut v = serde_json::to_value(&song).unwrap();
+        v["groups"] = serde_json::json!([{ "id": 1, "name": "Guitars", "shared": true }]);
+        let dir = std::env::temp_dir().join(format!("aquafire-studio-shared-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(aquafire_studio_model::SONG_FILE), v.to_string()).unwrap();
+        let song = Song::load(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(song.groups[0].stack.as_ref().is_some_and(|s| s.tape.on));
+        assert!(song.tracks.iter().all(|t| !t.has_own_effects()));
+        assert!(!serde_json::to_string(&song).unwrap().contains("shared"));
     }
 
     #[test]

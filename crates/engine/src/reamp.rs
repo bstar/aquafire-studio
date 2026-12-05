@@ -126,7 +126,7 @@ impl Reamp {
             takes.sort_by_key(|k| !t.clips().iter().any(|c| c.take == Some(k.id)));
             for k in takes {
                 let id = (t.id, k.id);
-                let key = match (&t.tone, &k.di) {
+                let key = match (song.tone_of(t), &k.di) {
                     (Some(tone), Some(_)) => {
                         let key = reamp_key(tone, song.bpm, k.level_db.unwrap_or(rig.monitor_db));
                         if k.tone_key.as_deref() == Some(&key) { AS_RECORDED.to_string() } else { key }
@@ -149,7 +149,7 @@ impl Reamp {
                     di: k.di.as_ref().map(|d| song_dir.join(d)),
                     album: album.to_path_buf(),
                     rig: rig.clone(),
-                    tone: t.tone.clone(),
+                    tone: song.tone_of(t).cloned(),
                     bpm: song.bpm,
                     level_db: k.level_db.unwrap_or(rig.monitor_db),
                 };

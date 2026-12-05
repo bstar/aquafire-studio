@@ -1,0 +1,181 @@
+//! Whose stack this is (BASELINE › Changes › 2026-12-05: stacks have one owner). The Sound
+//! tab's header over the tape, EQ and compressor cards: the stack is the track's own or its
+//! group's, and it can be copied, saved, loaded or moved up to the group from here.
+
+use crate::fonts;
+use crate::theme::Theme;
+use crate::widgets::{self, badge, card};
+use aquafire_studio_engine::Command;
+use aquafire_studio_model::{Group, Song, Stack, StackPreset, Track};
+use eframe::egui::{self, RichText, Ui};
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::time::Instant;
+
+#[derive(Default)]
+pub struct State {
+    /// The name being typed for a stack to save.
+    pub name: String,
+    /// Tracks whose own cards show under their group's stack though they are still empty.
+    pub own_open: BTreeSet<u32>,
+    presets: Vec<String>,
+    scanned: Option<Instant>,
+}
+
+/// What the header is over.
+#[derive(Clone, Copy)]
+pub enum Of<'a> {
+    Track(&'a Track),
+    Group(&'a Group),
+}
+
+impl Of<'_> {
+    fn name(&self) -> String {
+        match self {
+            Of::Track(t) => t.name.clone(),
+            Of::Group(g) => g.name.clone(),
+        }
+    }
+}
+
+/// A track that carries `g`'s stack under the group's name, so the tape, EQ and compressor
+/// cards edit the group's stack as they edit a track's (their commands name the group).
+pub fn stand_in(g: &Group, like: &Track) -> Track {
+    let mut t = like.clone();
+    let s = g.stack.clone().unwrap_or_default();
+    t.id = u32::MAX - g.id;
+    t.name = g.name.clone();
+    t.tape = s.tape;
+    t.eq = s.eq;
+    t.strip.comp = s.comp;
+    t
+}
+
+fn names(v: &[&str]) -> String {
+    match v {
+        [] => String::new(),
+        [a] => a.to_string(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// The header card for the stack of `of`.
+pub fn header(ui: &mut Ui, t: &Theme, song: &Song, of: Of, album: &Path, st: &mut State) -> Vec<Command> {
+    let mut out = Vec::new();
+    if st.scanned.is_none_or(|at| at.elapsed().as_secs() >= 5) {
+        st.presets = StackPreset::list(album).into_iter().map(|p| p.name).collect();
+        st.scanned = Some(Instant::now());
+    }
+    let me = of.name();
+    let text = |ui: &mut Ui, s: String, ink| {
+        ui.label(RichText::new(s).font(fonts::ui(12.0)).color(ink));
+    };
+    card(ui, t, |ui| {
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| match of {
+            Of::Group(g) => {
+                badge(ui, &format!("STACK · ON GROUP {}", g.name.to_uppercase()), t.accent, t.bg);
+                let members: Vec<&str> = song.members(g.id).filter(|m| m.midi.is_none()).map(|m| m.name.as_str()).collect();
+                let what = g.stack.as_ref().map(|s| s.summary()).unwrap_or_default();
+                text(ui, format!("{what}. {} play through it, each on its own. A change here is heard on all of them. Level, pan and reverb send are each track's, in Mix.", names(&members)), t.text);
+            }
+            Of::Track(tr) => {
+                badge(ui, "STACK · ON THIS TRACK", t.dim, t.bg);
+                text(ui, format!("{}. Tone, tape, EQ and compressor here are {}'s own.", Stack { tone: song.tone_of(tr).cloned(), ..Stack::of(tr) }.summary(), tr.name), t.dim);
+            }
+        });
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            let ink = t.bright;
+            ui.menu_button(RichText::new("Copy to ▾").font(fonts::semi(13.0)).color(ink), |ui| {
+                ui.set_min_width(220.0);
+                text(ui, "The copy is its own from then on.".into(), t.dim);
+                for g in song.groups.iter().filter(|g| g.name != me) {
+                    if ui.button(format!("Group {}", g.name)).clicked() {
+                        out.push(Command::CopyStack { from: me.clone(), to: g.name.clone() });
+                        ui.close();
+                    }
+                }
+                for o in song.tracks.iter().filter(|o| o.midi.is_none() && o.name != me) {
+                    if ui.button(&o.name).clicked() {
+                        out.push(Command::CopyStack { from: me.clone(), to: o.name.clone() });
+                        ui.close();
+                    }
+                }
+            });
+            ui.menu_button(RichText::new("Saved stacks ▾").font(fonts::semi(13.0)).color(ink), |ui| {
+                ui.set_min_width(300.0);
+                text(ui, "Save this stack in the album, for any song".into(), t.dim);
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut st.name).hint_text("Name").desired_width(180.0));
+                    if widgets::hw_button(ui, t, "Save", None, false, 30.0, !st.name.trim().is_empty()).clicked() {
+                        out.push(Command::SaveStack { from: me.clone(), name: st.name.trim().to_string() });
+                        st.name.clear();
+                        st.scanned = None;
+                        ui.close();
+                    }
+                });
+                ui.separator();
+                if st.presets.is_empty() {
+                    text(ui, "No stacks saved in this album yet.".into(), t.dim);
+                }
+                for p in &st.presets {
+                    if ui.button(format!("Put “{p}” here")).clicked() {
+                        out.push(Command::LoadStack { name: p.clone(), to: me.clone() });
+                        ui.close();
+                    }
+                }
+            });
+            match of {
+                Of::Group(g) => {
+                    if widgets::pill_small(ui, t, "Take off group").on_hover_text("The group has no stack after this: each track gets a copy as its own").clicked() {
+                        out.push(Command::GroupStack { group: g.name.clone(), on: false, from: None, keep_own: false });
+                    }
+                }
+                Of::Track(tr) => {
+                    if let Some(g) = song.group_of(tr).filter(|g| g.stack.is_none() && tr.midi.is_none()) {
+                        let others: Vec<&str> = song.members(g.id).filter(|m| m.midi.is_none() && m.id != tr.id).map(|m| m.name.as_str()).collect();
+                        if !others.is_empty() && widgets::pill_small(ui, t, &format!("Move up to group {}", g.name)).on_hover_text(format!("This stack becomes the group's: {} play through it too, and no track keeps one of its own. Level and pan stay each track's.", names(&others))).clicked() {
+                            out.push(Command::GroupStack { group: g.name.clone(), on: true, from: Some(tr.name.clone()), keep_own: false });
+                        }
+                    }
+                }
+            }
+        });
+    });
+    out
+}
+
+/// Under a group's stack: what the track itself adds. Returns the commands and whether its
+/// own tape, EQ and compressor cards should show.
+pub fn own(ui: &mut Ui, t: &Theme, song: &Song, tr: &Track, st: &mut State) -> (Vec<Command>, bool) {
+    let mut out = Vec::new();
+    let has = tr.has_own_effects();
+    let mut show = has || st.own_open.contains(&tr.id);
+    card(ui, t, |ui| {
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            badge(ui, &format!("THIS TRACK · {}", tr.name.to_uppercase()), t.dim, t.bg);
+            if has {
+                ui.label(RichText::new(format!("Its own stack ({}) runs after the group's.", Stack { tone: None, ..Stack::of(tr) }.summary())).font(fonts::ui(12.0)).color(t.text));
+                if widgets::pill_small(ui, t, "Remove its own").on_hover_text("The track plays through the group's stack alone").clicked() {
+                    out.push(Command::ClearStack { track: tr.name.clone() });
+                    st.own_open.remove(&tr.id);
+                }
+            } else {
+                ui.label(RichText::new("No stack of its own: it plays through the group's.").font(fonts::ui(12.0)).color(t.dim));
+                if !show && widgets::pill_small(ui, t, "Add its own").on_hover_text("Tape, EQ and a compressor for this track alone, after the group's").clicked() {
+                    st.own_open.insert(tr.id);
+                    show = true;
+                } else if show && widgets::pill_small(ui, t, "Hide").clicked() {
+                    st.own_open.remove(&tr.id);
+                    show = false;
+                }
+            }
+        });
+        for (_, w) in song.stack_warnings().into_iter().filter(|(id, _)| *id == tr.id) {
+            ui.label(RichText::new(format!("{w}.")).font(fonts::ui(12.0)).color(t.orange));
+        }
+    });
+    (out, show)
+}
