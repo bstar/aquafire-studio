@@ -75,6 +75,57 @@ pub fn add_hiss(t: &Tape, sample_rate: u32, left: &mut [f32], right: &mut [f32])
     }
 }
 
+/// Tape hiss made as the audio plays: the same sound as [`add_hiss`], a block at a time.
+pub struct Hiss {
+    seeds: [u64; 2],
+    state: [[f32; 3]; 2],
+    poles: [f32; 3],
+    /// What brings the shaped noise to an RMS of 1.
+    norm: f32,
+}
+
+impl Hiss {
+    /// Not for the audio thread: it measures its own loudness first.
+    pub fn new(sample_rate: u32) -> Hiss {
+        let sr = sample_rate.max(1) as f32;
+        let pole = |hz: f32| (-std::f32::consts::TAU * hz / sr).exp();
+        let mut h = Hiss { seeds: [0x9E37_79B9_7F4A_7C15, 0xD1B5_4A32_D192_ED03], state: [[0.0; 3]; 2], poles: [pole(1_200.0), pole(14_000.0), pole(250.0)], norm: 1.0 };
+        let n = sample_rate.max(1) as usize * 2;
+        let sum: f64 = (0..n).map(|_| h.next(0) as f64).map(|v| v * v).sum();
+        h.norm = 1.0 / (sum / n as f64).sqrt().max(1e-9) as f32;
+        h
+    }
+
+    #[inline]
+    fn next(&mut self, ch: usize) -> f32 {
+        let s = &mut self.seeds[ch];
+        let mut white = || {
+            *s ^= *s << 13;
+            *s ^= *s >> 7;
+            *s ^= *s << 17;
+            (*s >> 40) as f32 / (1u64 << 23) as f32 - 1.0
+        };
+        let [hp, lp, low] = self.poles;
+        let (w, w2) = (white(), white());
+        let [a, b, c] = &mut self.state[ch];
+        *a = hp * *a + (1.0 - hp) * w;
+        *b = lp * *b + (1.0 - lp) * (w - *a);
+        *c = low * *c + (1.0 - low) * w2;
+        *b + 0.35 * (*a - *c) + 1.6 * *c
+    }
+
+    /// Adds hiss at `level` (linear) to a block. Realtime-safe.
+    pub fn add(&mut self, level: f32, left: &mut [f32], right: &mut [f32]) {
+        let g = level * self.norm;
+        for x in left {
+            *x += self.next(0) * g;
+        }
+        for x in right {
+            *x += self.next(1) * g;
+        }
+    }
+}
+
 fn power(l: &[f32], r: &[f32]) -> f64 {
     l.iter().chain(r).map(|v| *v as f64 * *v as f64).sum::<f64>()
 }

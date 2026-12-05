@@ -44,7 +44,7 @@ fn curve_db(coefs: &[dsp::Coefs], sr: f32, hz: f32) -> f32 {
 }
 
 pub fn card_ui(ui: &mut Ui, t: &Theme, tr: &Track, color: Color32, sample_rate: u32, st: &mut State) -> Vec<Command> {
-    card_for(ui, t, &tr.eq, &tr.name, tr.id, "EQ", "Heard a moment after each move.", color, sample_rate, st)
+    card_for(ui, t, &tr.eq, &tr.name, tr.id, "EQ", "Heard as you move it while the song plays.", color, sample_rate, st)
 }
 
 /// The EQ card for any EQ: `name` is what `set_eq` calls it (a track, or "master"), `key`

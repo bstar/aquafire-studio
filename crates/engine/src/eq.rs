@@ -1,9 +1,10 @@
 //! Track tape, EQ, compressor and reverb send as the engine plays them. A track's audio (its file, each take, a drum
 //! part's render) is run through its tape machine and then its EQ once, in the background,
 //! and the result is what the audio thread plays: so both are heard the same in playback,
-//! scrubbing, slowed practice and bounces, and cost nothing while playing. A change is heard
-//! when its copy is ready (a fraction of a second for EQ, a few seconds for tape); until
-//! then the copy before it keeps playing.
+//! scrubbing, slowed practice and bounces, and cost nothing while playing. While a copy is
+//! behind the settings, playback runs the strip itself ([`crate::strip`]), so a change is
+//! heard at once; scrubbing and slowed practice hear it when the copy is ready (a fraction
+//! of a second for EQ, a few seconds for tape).
 
 use crate::render::RenderTrack;
 use aquafire_studio_devices::dsp;
@@ -12,6 +13,7 @@ use aquafire_studio_project::Audio;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
 
 struct Entry {
     /// The audio as it is without EQ (kept so its address stays this entry's).
@@ -20,19 +22,28 @@ struct Entry {
     out: Option<(u64, Arc<Audio>)>,
     /// The EQ a copy is being made for right now.
     running: Option<u64>,
+    /// The EQ last asked for that there is no copy of, and since when.
+    want: Option<(u64, Instant)>,
     seen: bool,
 }
+
+/// A copy that replaces another is started once its settings have rested this long: until
+/// then the track plays through them live ([`crate::strip`]), and a knob that is still
+/// moving does not have a whole track made again for every step.
+const SETTLE: Duration = Duration::from_millis(400);
 
 pub struct EqCache {
     map: HashMap<usize, Entry>,
     tx: Sender<(usize, u64, Audio)>,
     rx: Receiver<(usize, u64, Audio)>,
+    /// When the next copy that is waiting for its settings to rest can be started.
+    due: Option<Instant>,
 }
 
 impl Default for EqCache {
     fn default() -> EqCache {
         let (tx, rx) = channel();
-        EqCache { map: HashMap::new(), tx, rx }
+        EqCache { map: HashMap::new(), tx, rx, due: None }
     }
 }
 
@@ -182,8 +193,10 @@ pub fn run(audio: &Audio, c: &Chain) -> Audio {
 impl EqCache {
     /// Swaps each track's audio for its EQ'd copy. `wait` makes missing copies now (a bounce);
     /// otherwise they are made in the background and [`EqCache::poll`] says when to call this
-    /// again. `gc` forgets copies of audio that is no longer among `tracks`.
-    pub fn apply(&mut self, song: &Song, tracks: &mut [RenderTrack], wait: bool, gc: bool) {
+    /// again. `gc` forgets copies of audio that is no longer among `tracks`. Returns the
+    /// tracks (by index) left playing something other than their strip as it is now.
+    pub fn apply(&mut self, song: &Song, tracks: &mut [RenderTrack], wait: bool, gc: bool) -> Vec<usize> {
+        let mut behind = Vec::new();
         for e in self.map.values_mut() {
             e.seen = false;
         }
@@ -208,21 +221,22 @@ impl EqCache {
                     hs.into_iter().map(|h| h.join().expect("track strip")).collect()
                 });
                 for ((ptr, key, src, _), audio) in batch.iter().zip(made) {
-                    let e = self.map.entry(*ptr).or_insert_with(|| Entry { src: src.clone(), out: None, running: None, seen: true });
+                    let e = self.map.entry(*ptr).or_insert_with(|| Entry { src: src.clone(), out: None, running: None, want: None, seen: true });
                     e.out = Some((*key, Arc::new(audio)));
                 }
             }
         }
-        for t in tracks.iter_mut() {
+        for (i, t) in tracks.iter_mut().enumerate() {
             let Some(chain) = Chain::of(song, t.owner) else { continue };
             let ptr = Arc::as_ptr(&t.audio) as usize;
             let key = chain.key();
-            let e = self.map.entry(ptr).or_insert_with(|| Entry { src: t.audio.clone(), out: None, running: None, seen: true });
+            let e = self.map.entry(ptr).or_insert_with(|| Entry { src: t.audio.clone(), out: None, running: None, want: None, seen: true });
             e.seen = true;
             if let Some((k, a)) = &e.out
                 && *k == key
             {
                 t.audio = a.clone();
+                e.want = None;
                 continue;
             }
             if wait {
@@ -231,12 +245,26 @@ impl EqCache {
                 t.audio = a;
                 continue;
             }
+            behind.push(i);
+            let now = Instant::now();
+            let since = match e.want {
+                Some((k, at)) if k == key => at,
+                _ => {
+                    e.want = Some((key, now));
+                    now
+                }
+            };
             if e.running.is_none() {
-                e.running = Some(key);
-                let (src, tx) = (e.src.clone(), self.tx.clone());
-                std::thread::spawn(move || {
-                    let _ = tx.send((ptr, key, run(&src, &chain)));
-                });
+                let ready = since + SETTLE;
+                if e.out.is_none() || now >= ready {
+                    e.running = Some(key);
+                    let (src, tx) = (e.src.clone(), self.tx.clone());
+                    std::thread::spawn(move || {
+                        let _ = tx.send((ptr, key, run(&src, &chain)));
+                    });
+                } else {
+                    self.due = Some(self.due.map_or(ready, |d| d.min(ready)));
+                }
             }
             if let Some((_, a)) = &e.out {
                 t.audio = a.clone();
@@ -245,11 +273,17 @@ impl EqCache {
         if gc {
             self.map.retain(|_, e| e.seen || e.running.is_some());
         }
+        behind
     }
 
-    /// Takes in the copies that were finished. True if there were any.
+    /// Takes in the copies that were finished. True if there were any, or if one that was
+    /// waiting for its settings to rest can be started: [`EqCache::apply`] is due again.
     pub fn poll(&mut self) -> bool {
         let mut any = false;
+        if self.due.is_some_and(|d| Instant::now() >= d) {
+            self.due = None;
+            any = true;
+        }
         while let Ok((ptr, key, audio)) = self.rx.try_recv() {
             if let Some(e) = self.map.get_mut(&ptr) {
                 e.out = Some((key, Arc::new(audio)));

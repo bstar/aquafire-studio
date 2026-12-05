@@ -19,6 +19,7 @@ pub use project::albums;
 pub mod midi;
 pub mod record;
 pub mod render;
+pub mod strip;
 pub mod tone;
 mod reamp;
 
@@ -1260,6 +1261,8 @@ pub struct Engine {
     live_tones: HashMap<u32, live::ToneLive>,
     /// Drum parts' raw mics mixed live while the kit mix changes.
     live_drums: HashMap<u32, Arc<live::LiveDrums>>,
+    /// Tracks whose stack the audio thread runs while it is being changed, by track id.
+    live_strips: HashMap<u32, strip::StripLive>,
     /// Play was asked for while a drum kit was still loading: it starts once they are in.
     play_waiting: bool,
     /// Kit A/B ([`Command::CompareKit`]): the kits play untouched, live.
@@ -1391,6 +1394,7 @@ impl Engine {
             players: HashMap::new(),
             live_tones: HashMap::new(),
             live_drums: HashMap::new(),
+            live_strips: HashMap::new(),
             play_waiting: false,
             kit_untouched: false,
             kit_without: None,
@@ -1681,10 +1685,10 @@ impl Engine {
         v
     }
     /// Tracks that play live right now: a recorded track through its changed tone, a drum
-    /// part through its changed kit mix (see [`live`]). Their background render is on its way.
+    /// part through its changed kit mix, a track through its changed stack (see [`live`]). Their background render is on its way.
     pub fn live_tracks(&self) -> Vec<u32> {
         let (Some(s), state) = (&self.song, self.render.load()) else { return Vec::new() };
-        let mut v: Vec<u32> = state.live_tones.iter().map(|t| t.owner).chain(state.live_drums.iter().map(|t| t.owner)).filter_map(|o| s.tracks.get(o).map(|t| t.id)).collect();
+        let mut v: Vec<u32> = state.live_tones.iter().map(|t| t.owner).chain(state.live_drums.iter().map(|t| t.owner)).chain(state.live_strips.iter().filter(|t| !t.leaving).map(|t| t.owner)).filter_map(|o| s.tracks.get(o).map(|t| t.id)).collect();
         v.sort_unstable();
         v.dedup();
         v
@@ -1913,6 +1917,12 @@ impl Engine {
         }
         for l in self.live_tones.values_mut() {
             if l.building() && l.poll() {
+                rendered = true;
+            }
+        }
+        for l in self.live_strips.values_mut() {
+            l.poll();
+            if l.left() {
                 rendered = true;
             }
         }
@@ -5311,7 +5321,7 @@ impl Engine {
         }
         let sr = s.sample_rate as f64;
         let length = (s.length_s * sr) as u64;
-        let state = RenderState { rides: Vec::new(), master: None, live_tones: Vec::new(), live_drums: Vec::new(), sample_rate: s.sample_rate, length_frames: length, master_gain: 1.0, tracks: self.eq_now(&heard, self.mix_tracks(&heard, None).into_iter().filter(|t| t.gain > 0.0).collect()), click: None, part: None, speed: 1.0, count_in: None, midi: self.midi_tracks(&heard, false).into_iter().filter(|m| m.gain > 0.0).collect(), focus: None };
+        let state = RenderState { rides: Vec::new(), master: None, live_tones: Vec::new(), live_drums: Vec::new(), live_strips: Vec::new(), sample_rate: s.sample_rate, length_frames: length, master_gain: 1.0, tracks: self.eq_now(&heard, self.mix_tracks(&heard, None).into_iter().filter(|t| t.gain > 0.0).collect()), click: None, part: None, speed: 1.0, count_in: None, midi: self.midi_tracks(&heard, false).into_iter().filter(|m| m.gain > 0.0).collect(), focus: None };
         if state.tracks.is_empty() {
             return Err(Error::Invalid("those tracks have no audio to merge".into()));
         }
@@ -5400,7 +5410,7 @@ impl Engine {
         let midi = self.midi_tracks(s, false);
         // The master section shapes the whole mix only: single tracks and stems go out as they are.
         let whole = !(o.stems && only.is_none()) && only.is_none();
-        let state = |tracks: Vec<RenderTrack>, midi: Vec<render::RenderMidi>| RenderState { rides: s.tracks.iter().map(|t| render::Rides::new(&t.strip, s.sample_rate)).collect(), master: whole.then(|| master::Bus::fresh(&s.master, s.sample_rate)), live_tones: Vec::new(), live_drums: Vec::new(), sample_rate: s.sample_rate, length_frames: length, master_gain: db_to_gain(s.master_db), tracks, click: None, part: None, speed: 1.0, count_in: None, midi, focus: None };
+        let state = |tracks: Vec<RenderTrack>, midi: Vec<render::RenderMidi>| RenderState { rides: s.tracks.iter().map(|t| render::Rides::new(&t.strip, s.sample_rate)).collect(), master: whole.then(|| master::Bus::fresh(&s.master, s.sample_rate)), live_tones: Vec::new(), live_drums: Vec::new(), live_strips: Vec::new(), sample_rate: s.sample_rate, length_frames: length, master_gain: db_to_gain(s.master_db), tracks, click: None, part: None, speed: 1.0, count_in: None, midi, focus: None };
         let stems = o.stems && only.is_none();
         let parts = if stems {
             s.tracks
@@ -5550,7 +5560,11 @@ impl Engine {
                 }
             }
         }
-        self.eq.lock().unwrap().apply(s, &mut tracks, false, self.audition.is_none());
+        // Each track's audio as it is before its stack: what a live strip plays.
+        let dry: Vec<Arc<Audio>> = tracks.iter().map(|t| t.audio.clone()).collect();
+        let behind = self.eq.lock().unwrap().apply(s, &mut tracks, false, self.audition.is_none());
+        let mut live_tones = live_tones;
+        let live_strips = if self.audition.is_none() { live_strip_tracks(&mut self.live_strips, s, &tracks, &dry, &behind, &mut live_tones, &live_drums) } else { Vec::new() };
         let focus = self.focus.as_ref().map(|f| {
             if let Some((a, b)) = self.focus_mixes(f) {
                 f.play.set(&a, &b);
@@ -5564,6 +5578,7 @@ impl Engine {
             rides: if self.audition.is_none() { s.tracks.iter().map(|t| render::Rides::new(&t.strip, s.sample_rate)).collect() } else { Vec::new() },
             live_tones,
             live_drums,
+            live_strips,
             midi,
             sample_rate: s.sample_rate,
             length_frames: (s.length_s * sr) as u64,
@@ -5833,9 +5848,79 @@ fn live_tone_tracks(live: &mut HashMap<u32, live::ToneLive>, reamp: &reamp::Ream
                 clips.push(live::LiveClip { clip, di: di.clone(), level: db_to_gain(level(k)) });
             }
         }
-        out.push(live::RenderTone { owner, gain, pan, covers, clips, run: l.run.clone() });
+        out.push(live::RenderTone { owner, gain, pan, covers, clips, run: l.run.clone(), strip: None });
     }
     live.retain(|id, _| keep.contains(id));
+    out
+}
+
+/// The tracks that play through their stack live: those whose audio in memory was made with
+/// other settings (a knob just moved) until it is made again, then for a moment more while
+/// they fade back to it. A track playing through its tone live gets its stack after the tone.
+fn live_strip_tracks(live: &mut HashMap<u32, strip::StripLive>, s: &Song, tracks: &[RenderTrack], dry: &[Arc<Audio>], behind: &[usize], tones: &mut [live::RenderTone], drums: &[live::RenderDrums]) -> Vec<strip::RenderStrip> {
+    let mut out = Vec::new();
+    let now = std::time::Instant::now();
+    for (owner, t) in s.tracks.iter().enumerate() {
+        let chain = eq::Chain::of(s, owner).filter(|_| !drums.iter().any(|d| d.owner == owner));
+        let mine: Vec<usize> = tracks.iter().enumerate().filter(|(_, r)| r.owner == owner).map(|(i, _)| i).collect();
+        let tone = tones.iter_mut().find(|x| x.owner == owner);
+        let stale = !mine.is_empty() && mine.iter().all(|i| *i < 64) && mine.iter().any(|i| behind.contains(i));
+        let was = live.get(&t.id).is_some_and(|l| l.live);
+        // A stack with a tape machine keeps one made, so its first change is heard at once
+        // (a machine takes a few seconds to start).
+        let taped = chain.as_ref().is_some_and(|c| c.tape.active() || c.group.as_ref().is_some_and(|g| g.tape.active()));
+        let Some(chain) = chain.filter(|_| tone.is_some() || stale || was || taped) else {
+            if let Some(l) = live.get_mut(&t.id) {
+                l.live = false;
+                l.leaving = None;
+            }
+            continue;
+        };
+        let l = live.entry(t.id).or_insert_with(|| strip::StripLive::new(s.sample_rate));
+        let params = Arc::new(strip::Params::of(&chain, s.sample_rate));
+        l.follow(&params);
+        l.poll();
+        l.used = now;
+        if tone.is_none() && !stale && !was {
+            continue;
+        }
+        if !l.live {
+            l.epoch = l.epoch.wrapping_add(1);
+            l.live = true;
+        }
+        if let Some(tone) = tone {
+            l.leaving = None;
+            tone.strip = Some(strip::Attached { params, run: l.run.clone(), epoch: l.epoch });
+            continue;
+        }
+        if stale {
+            l.leaving = None;
+        } else if l.leaving.get_or_insert(now).elapsed() >= strip::LEAVE || mine.is_empty() {
+            l.live = false;
+            l.leaving = None;
+            continue;
+        }
+        let Some(first) = mine.first().map(|i| &tracks[*i]) else { continue };
+        out.push(strip::RenderStrip {
+            owner,
+            gain: first.gain,
+            pan: first.pan,
+            covers: mine.iter().fold(0, |m, i| m | 1u64 << i),
+            parts: mine.iter().map(|i| strip::Part { audio: dry[*i].clone(), clips: tracks[*i].clips.clone() }).collect(),
+            mono: mine.iter().all(|i| dry[*i].channels.len() == 1),
+            params,
+            run: l.run.clone(),
+            epoch: l.epoch,
+            leaving: !stale,
+        });
+    }
+    // A strip nothing has needed for a while goes, with its machines: never on the audio thread.
+    let gone: Vec<u32> = live.iter().filter(|(id, l)| !l.live && (l.used.elapsed() >= strip::IDLE || s.track(**id).is_none())).map(|(id, _)| *id).collect();
+    for id in gone {
+        if let Some(l) = live.remove(&id) {
+            live::retire(l);
+        }
+    }
     out
 }
 
@@ -6340,6 +6425,73 @@ mod tests {
         e.undo();
         assert!(e.song().unwrap().tracks[0].eq.is_unset(), "undo takes the EQ away");
         assert!(Arc::ptr_eq(&e.render.load().tracks[0].audio, &src));
+    }
+
+    #[test]
+    fn a_changed_stack_plays_live_until_its_copy_is_made() {
+        let dir = std::env::temp_dir().join(format!("aquafire-studio-live-strip-{}", std::process::id()));
+        let mut e = Engine::new(dir.clone());
+        e.set_autosave(false);
+        let mut song = empty_song();
+        song.length_s = 1.0;
+        song.tracks = vec![Track { id: 0, name: "Bass".into(), role: Role::Bass, source: Source::Stem, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::whole(1.0)]), takes: vec![], group_id: None, midi: None, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default() }];
+        e.song = Some(Arc::new(song));
+        e.song_dir = Some(dir);
+        let tone: Vec<f32> = (0..48_000).map(|i| (i as f32 * 100.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5).collect();
+        let src = Arc::new(project::Audio { sample_rate: 48_000, channels: vec![tone] });
+        e.audio.insert(0, src.clone());
+        e.publish();
+        assert!(e.render.load().live_strips.is_empty(), "nothing to run: the track has no stack");
+        let cut = |hz: f32| Command::SetEq { track: "bass".into(), on: None, bands: None, band: Some(1), kind: Some("low_cut".into()), hz: Some(hz), db: None, q: None, band_on: None, remove: false, clear: false };
+        let heard = |e: &Engine| {
+            let state = e.render.load_full();
+            let t = render::Transport::default();
+            t.set_playing(true);
+            let (mut l, mut r) = (vec![0.0f32; 24_000], vec![0.0f32; 24_000]);
+            for i in (0..24_000).step_by(64) {
+                let n = 64.min(24_000 - i);
+                render::render_block(&state, &t, &mut l[i..i + n], &mut r[i..i + n]);
+            }
+            (l[12_000..].iter().map(|v| v * v).sum::<f32>() / 12_000.0).sqrt()
+        };
+        let dry = heard(&e);
+        // The cut is in what plays before any copy exists.
+        e.execute(cut(1000.0), Who::You).unwrap();
+        {
+            let state = e.render.load();
+            assert_eq!(state.live_strips.len(), 1);
+            assert!(!state.live_strips[0].leaving && state.live_strips[0].covers == 1);
+            assert!(Arc::ptr_eq(&state.tracks[0].audio, &src), "the copy is not made yet");
+            assert_eq!(e.live_tracks(), vec![0]);
+        }
+        assert!(heard(&e) < dry * 0.1, "100 Hz under a 1 kHz low cut, live: {} of {dry}", heard(&e));
+        // The copy arrives: the strip fades out under it and goes.
+        for _ in 0..300 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            if e.eq.lock().unwrap().poll() {
+                break;
+            }
+        }
+        e.publish();
+        assert!(!Arc::ptr_eq(&e.render.load().tracks[0].audio, &src), "the copy plays");
+        assert!(e.render.load().live_strips.iter().all(|s| s.leaving), "the strip is on its way out");
+        std::thread::sleep(strip::LEAVE + std::time::Duration::from_millis(20));
+        assert!(e.live_strips.values().any(|l| l.left()));
+        e.publish();
+        assert!(e.render.load().live_strips.is_empty());
+        assert!(heard(&e) < dry * 0.1);
+        // A knob that keeps moving is heard live each time, and one copy is made when it rests.
+        let copy = e.render.load().tracks[0].audio.clone();
+        for hz in [30.0, 25.0, 20.0] {
+            e.execute(cut(hz), Who::You).unwrap();
+            assert!(!e.eq.lock().unwrap().poll(), "no copy is started while it moves");
+        }
+        assert_eq!(e.render.load().live_strips.len(), 1);
+        assert!(Arc::ptr_eq(&e.render.load().tracks[0].audio, &copy), "the copy before stays under it");
+        assert!(heard(&e) > dry * 0.8, "the cut is down at 20 Hz, live: {} of {dry}", heard(&e));
+        std::thread::sleep(std::time::Duration::from_millis(450));
+        assert!(e.eq.lock().unwrap().poll(), "it has rested: the copy is due");
+        let _ = std::fs::remove_dir_all(e.song_dir.clone().unwrap());
     }
 
     #[test]

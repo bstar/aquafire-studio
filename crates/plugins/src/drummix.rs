@@ -1262,6 +1262,13 @@ impl SendReverb {
         SendReverb { verb, gain: gain * SEND_GAIN * KIND[kind].level }
     }
 
+    /// Changes the reverb as it runs (a new kind starts from silence). Realtime-safe.
+    pub fn set(&mut self, kind: usize, decay_s: f32, pre_ms: f32, tone: f32, gain: f32) {
+        let kind = kind.min(KIND.len() - 1);
+        self.verb.set(kind, decay_s, pre_ms, tone);
+        self.gain = gain * SEND_GAIN * KIND[kind].level;
+    }
+
     #[inline]
     pub fn run(&mut self, x: f32) -> (f32, f32) {
         let (a, b) = self.verb.run(x);

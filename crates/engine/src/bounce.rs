@@ -407,7 +407,7 @@ mod tests {
         let sr = 48_000u32;
         let tone = |a: f32| Arc::new(Audio { sample_rate: sr, channels: vec![(0..sr).map(|i| (i as f32 * 0.05).sin() * a).collect()] });
         let tr = |a, owner| RenderTrack { audio: tone(a), gain: 1.0, clips: vec![RenderClip::whole(sr as u64)], owner, pan: render::pan_gains(0.0, true) };
-        let state = |tracks| RenderState { rides: Vec::new(), master: None, live_tones: Vec::new(), live_drums: Vec::new(), sample_rate: sr, length_frames: sr as u64, master_gain: 1.0, tracks, click: None, part: None, speed: 1.0, count_in: None, midi: Vec::new(), focus: None };
+        let state = |tracks| RenderState { rides: Vec::new(), master: None, live_tones: Vec::new(), live_drums: Vec::new(), live_strips: Vec::new(), sample_rate: sr, length_frames: sr as u64, master_gain: 1.0, tracks, click: None, part: None, speed: 1.0, count_in: None, midi: Vec::new(), focus: None };
         let parts = if stems { vec![("Guitar".into(), state(vec![tr(0.25, 0)])), ("Bass".into(), state(vec![tr(0.125, 1)]))] } else { vec![("Song".into(), state(vec![tr(0.25, 0), tr(0.125, 1)]))] };
         Job { title: "Test Song".into(), album: "My Album".into(), sample_rate: sr, start: 0, end: sr as u64, range: None, stems, parts }
     }

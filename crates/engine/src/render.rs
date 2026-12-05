@@ -36,6 +36,9 @@ pub struct RenderState {
     /// Drum parts whose kit mix changed: their raw mics are mixed live until the part is
     /// rendered again.
     pub live_drums: Vec<crate::live::RenderDrums>,
+    /// Tracks whose stack (tape, EQ, compressor, send) changed: the audio thread runs it
+    /// until their audio is made again (see [`crate::strip`]).
+    pub live_strips: Vec<crate::strip::RenderStrip>,
     /// Each track's volume rides, by its index (`owner`); a track past the end has none.
     pub rides: Vec<Rides>,
 }
@@ -1101,8 +1104,8 @@ fn render_song(state: &RenderState, transport: &Transport, left: &mut [f32], rig
                     None => state.length_frames - p,
                 };
                 let run = ((n - i) as u64).min(room) as usize;
-                // What plays live first (a changed tone, a changed kit mix); the rest from audio.
-                let live = if state.live_tones.is_empty() && state.live_drums.is_empty() { 0 } else { crate::live::mix(state, p, &mut left[i..i + run], &mut right[i..i + run], part.map(|g| g.at(i))) };
+                // What plays live first (a changed tone, kit mix or stack); the rest from audio.
+                let live = if state.live_tones.is_empty() && state.live_drums.is_empty() && state.live_strips.is_empty() { 0 } else { crate::live::mix(state, p, &mut left[i..i + run], &mut right[i..i + run], part.map(|g| g.at(i))) };
                 mix_tracks(state, p, &mut left[i..i + run], &mut right[i..i + run], part.map(|g| g.at(i)), Pick::Not(live));
                 if let Some(ps) = positions.as_deref_mut() {
                     for (j, slot) in ps.iter_mut().skip(i).take(run).enumerate() {

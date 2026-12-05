@@ -102,7 +102,7 @@ pub fn cards(ui: &mut Ui, v: &View, sound: bool) -> Vec<Action> {
                     }
                 });
             });
-            dim(ui, t, "After the EQ, before the fader. Heard a moment after each move.");
+            dim(ui, t, "After the EQ, before the fader. Heard as you move it while the song plays.");
         });
         ui.add_space(crate::CARD_GAP);
     }
@@ -207,7 +207,7 @@ pub fn cards(ui: &mut Ui, v: &View, sound: bool) -> Vec<Action> {
                     out.push(Action::Run(cmd));
                 }
             });
-            dim(ui, t, "Send is this track's; the reverb itself is one for the whole song, so every track sits in the same room. Heard a moment after each move.");
+            dim(ui, t, "Send is this track's; the reverb itself is one for the whole song, so every track sits in the same room. Heard as you move it while the song plays.");
         });
         ui.add_space(crate::CARD_GAP);
     }

@@ -39,6 +39,26 @@ pub struct Comp {
 const KNEE_DB: f32 = 6.0;
 
 impl Comp {
+    /// One frame of a compressor whose loudest side is at `peak`: moves `now` (the gain
+    /// reduction so far, dB, 0 or less) and returns the gain for this frame. `floor` is
+    /// [`Comp::floor`].
+    #[inline]
+    pub fn step(&self, floor: f32, peak: f32, now: &mut f32) -> f32 {
+        let want = if peak <= floor {
+            0.0
+        } else {
+            let over = 20.0 * peak.log10() - self.threshold_db;
+            if over >= KNEE_DB / 2.0 { self.slope * over } else { self.slope * (over + KNEE_DB / 2.0).powi(2) / (2.0 * KNEE_DB) }
+        };
+        *now += (want - *now) * if want < *now { self.attack } else { self.release };
+        db_to_gain(*now) * self.makeup
+    }
+
+    /// The level under which the compressor does nothing.
+    pub fn floor(&self) -> f32 {
+        db_to_gain(self.threshold_db - KNEE_DB / 2.0)
+    }
+
     pub fn of(c: &aquafire_studio_model::Compressor, sr: u32) -> Comp {
         Comp { threshold_db: c.threshold_db, slope: 1.0 / c.ratio - 1.0, attack: 1.0 - dsp::one_pole(sr as f32, c.attack_ms), release: 1.0 - dsp::one_pole(sr as f32, c.release_ms), makeup: db_to_gain(c.makeup_db) }
     }
@@ -48,20 +68,13 @@ impl Comp {
 /// turned down together. Returns the most it turned the track down, dB (0 or more).
 pub fn compress(c: &aquafire_studio_model::Compressor, sr: u32, channels: &mut [Vec<f32>]) -> f32 {
     let c = Comp::of(&c.clamped(), sr);
-    let floor = db_to_gain(c.threshold_db - KNEE_DB / 2.0);
+    let floor = c.floor();
     let n = channels.iter().map(Vec::len).min().unwrap_or(0);
     let (mut now, mut most) = (0.0f32, 0.0f32);
     for i in 0..n {
         let peak = channels.iter().fold(0.0f32, |m, ch| m.max(ch[i].abs()));
-        let want = if peak <= floor {
-            0.0
-        } else {
-            let over = 20.0 * peak.log10() - c.threshold_db;
-            if over >= KNEE_DB / 2.0 { c.slope * over } else { c.slope * (over + KNEE_DB / 2.0).powi(2) / (2.0 * KNEE_DB) }
-        };
-        now += (want - now) * if want < now { c.attack } else { c.release };
+        let g = c.step(floor, peak, &mut now);
         most = most.min(now);
-        let g = db_to_gain(now) * c.makeup;
         for ch in channels.iter_mut() {
             ch[i] *= g;
         }

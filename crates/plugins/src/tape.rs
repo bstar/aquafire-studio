@@ -1,12 +1,15 @@
 //! The tape machine: CHOW Tape Model (`https://github.com/jatinchowdhury18/AnalogTapeModel`,
 //! GPL-3, by Jatin Chowdhury), hosted in-process through livi like the instruments. It is
 //! run offline over a whole piece of audio, so its delay is taken out again and its speed
-//! does not matter to playback.
+//! does not matter to playback; while a track's tape is being changed it also runs as the
+//! audio plays ([`Tape::stream`]).
 
 use std::sync::Arc;
 
 pub const URI: &str = "https://github.com/jatinchowdhury18/AnalogTapeModel";
 const BLOCK: usize = 1024;
+/// The most frames [`Tape::stream`] takes at a time.
+pub const MAX_STREAM: usize = BLOCK;
 const SEQ_BYTES: usize = 8192;
 
 pub struct Tape {
@@ -46,6 +49,29 @@ impl Tape {
         let mut t = Tape { seq_in: seq(c.atom_sequence_inputs), seq_out: seq(c.atom_sequence_outputs), ins: buf(c.audio_inputs), outs: buf(c.audio_outputs), instance, controls, latency, _features: features };
         t.set("lv2_freewheel", 1.0);
         Ok(t)
+    }
+
+    /// A machine to run as audio plays ([`Tape::stream`]): its delay stays in, and it keeps
+    /// to real time instead of taking as long as it likes.
+    pub fn load_live(sample_rate: u32) -> Result<Tape, String> {
+        let mut t = Tape::load(sample_rate)?;
+        t.set("lv2_freewheel", 0.0);
+        Ok(t)
+    }
+
+    /// Runs up to a block ([`MAX_STREAM`] frames) of `left` and `right` through the machine in
+    /// place, as it comes out: late by [`Tape::latency`]. Realtime-safe. False if the plugin
+    /// failed; the audio is then untouched.
+    pub fn stream(&mut self, left: &mut [f32], right: &mut [f32]) -> bool {
+        let n = left.len().min(right.len()).min(BLOCK);
+        self.ins[0][..n].copy_from_slice(&left[..n]);
+        self.ins[1][..n].copy_from_slice(&right[..n]);
+        if !self.block(n) {
+            return false;
+        }
+        left[..n].copy_from_slice(&self.outs[0][..n]);
+        right[..n].copy_from_slice(&self.outs[1][..n]);
+        true
     }
 
     /// Sets a control by its symbol, as the plugin takes it: 0 to 1 across the control's range.
