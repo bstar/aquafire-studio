@@ -17,7 +17,7 @@ use serde_json::json;
 use aquafire_studio_devices::CaptureInfo;
 use aquafire_studio_engine::Command;
 use aquafire_studio_engine::tone::Library;
-use aquafire_studio_model::tone::{CaptureLevel, Rig, Tone};
+use aquafire_studio_model::tone::{CaptureLevel, Rig, StackKnob, Tone, amp_stack};
 use std::path::{Path, PathBuf};
 
 /// One block of the signal chain. `Io` is the IN/OUT ends (input and output level).
@@ -144,6 +144,8 @@ pub struct State {
     pub t3k: crate::t3k::State,
     /// Library: show only starred captures / IRs.
     pub starred_only: bool,
+    /// The chain's EQ block: which band is picked or dragged.
+    pub eq: crate::eq::State,
 }
 
 impl State {
@@ -189,6 +191,8 @@ pub struct View<'a> {
     pub owner: Option<(&'a str, bool)>,
     /// The group whose stack holds this tone, when one does.
     pub group: Option<&'a str>,
+    /// The interface's rate, for the EQ's curve.
+    pub sample_rate: u32,
 }
 
 /// The phaser's colour: between the pedal's magenta and the compressor's blue.
@@ -198,6 +202,36 @@ fn phaser_col(t: &Theme) -> Color32 {
 
 fn set(path: &str, v: serde_json::Value) -> Action {
     Action::Run(Command::SetTone { path: path.into(), value: v })
+}
+
+/// What the EQ editor asks for (`set_eq` on "tone"), as the tone's own setting.
+fn eq_action(c: &Command) -> Option<Action> {
+    let Command::SetEq { on, band, kind, hz, db, q, band_on, remove, clear, .. } = c else {
+        return None;
+    };
+    if *clear {
+        return Some(set("eq.bands", json!([])));
+    }
+    if let Some(on) = on {
+        return Some(set("eq.on", json!(on)));
+    }
+    let n = (*band)?;
+    if *remove {
+        return Some(set(&format!("eq.{n}"), json!("remove")));
+    }
+    let mut m = serde_json::Map::new();
+    if let Some(k) = kind {
+        m.insert("kind".into(), json!(k));
+    }
+    for (name, v) in [("hz", hz), ("db", db), ("q", q)] {
+        if let Some(v) = v {
+            m.insert(name.into(), num(*v));
+        }
+    }
+    if let Some(v) = band_on {
+        m.insert("on".into(), json!(v));
+    }
+    Some(set(&format!("eq.{n}"), m.into()))
 }
 
 fn num(x: f32) -> serde_json::Value {
@@ -484,17 +518,16 @@ fn describe(b: Block, v: &View) -> (String, String, Color32, bool) {
             (n, s, t.accent, e)
         }
         Block::Eq => {
+            // The amp knobs that are off flat, then what else there is.
             let e = &tn.eq;
             let mut parts = Vec::new();
-            for (n, x) in [("bass", e.bass_db), ("mid", e.mid_db), ("treble", e.treble_db)] {
-                if x.abs() >= 0.05 {
+            for (n, k) in [("bass", StackKnob::Bass), ("mid", StackKnob::Mid), ("treble", StackKnob::Treble)] {
+                if let Some(x) = k.get(e).filter(|x| x.abs() >= 0.05) {
                     parts.push(format!("{n} {}", db0(x)));
                 }
             }
-            if parts.is_empty() {
-                parts.push("flat".into());
-            }
-            parts.push(format!("{}–{}", hz(e.low_cut_hz), hz(e.high_cut_hz)));
+            let n = e.bands.iter().filter(|b| b.active()).count();
+            parts.push(if n == 0 { "flat".into() } else { format!("{n} band{}", if n == 1 { "" } else { "s" }) });
             ("EQ".into(), parts.join(" · "), t.blue, false)
         }
         Block::Cab => {
@@ -838,15 +871,13 @@ fn editor(ui: &mut Ui, st: &mut State, v: &View, out: &mut Vec<Action>, b: Block
             Block::Pedal | Block::Amp if crate::hw::on() => amp_unit(ui, b, v, out),
             Block::Pedal | Block::Amp => capture_editor(ui, b, col, v, out),
             Block::Eq => {
-                let e = &tn.eq;
-                knob_row(ui, t, col, &[
-                    ("Low cut", e.low_cut_hz, 20.0, 300.0, 80.0, hz(e.low_cut_hz), "eq.low_cut_hz"),
-                    ("Bass", e.bass_db, -12.0, 12.0, 0.0, db(e.bass_db), "eq.bass_db"),
-                    ("Mid", e.mid_db, -12.0, 12.0, 0.0, db(e.mid_db), "eq.mid_db"),
-                    ("Mid freq", e.mid_hz, 200.0, 3000.0, 750.0, hz(e.mid_hz), "eq.mid_hz"),
-                    ("Treble", e.treble_db, -12.0, 12.0, 0.0, db(e.treble_db), "eq.treble_db"),
-                    ("High cut", e.high_cut_hz, 2000.0, 16000.0, 9000.0, hz(e.high_cut_hz), "eq.high_cut_hz"),
-                ], out);
+                dim(ui, t, "A parametric EQ after the amp and before the cabinet: up to eight bands, each a cut, shelf, bell or notch at any frequency. The amp's Bass, Middle and Treble knobs and its two cuts move the first band of their kind.");
+                let mut cmds = Vec::new();
+                crate::eq::editor(ui, t, &tn.eq, "tone", "Heard as you play, and on the track's recorded guitar.", col, v.sample_rate, &mut st.eq, &mut cmds);
+                out.extend(cmds.iter().filter_map(eq_action));
+                if tn.eq.bands != amp_stack() && widgets::pill_small(ui, t, "Back to the amp's five").on_hover_text("Low cut, bass, middle, treble and high cut, all flat").clicked() {
+                    out.push(set("eq.bands", serde_json::to_value(amp_stack()).unwrap_or_default()));
+                }
             }
             Block::Cab => {
                 let c = &tn.cab;
@@ -1161,9 +1192,10 @@ fn amp_unit(ui: &mut Ui, b: Block, v: &View, out: &mut Vec<Action>) {
     let e = &tn.eq;
     let mut ks: Vec<(&str, f32, f32, f32, String, String)> = vec![("Gain", c.input_db, -24.0, 24.0, db(c.input_db), format!("{key}.input_db"))];
     if amp {
-        ks.push(("Bass", e.bass_db, -12.0, 12.0, db(e.bass_db), "eq.bass_db".into()));
-        ks.push(("Middle", e.mid_db, -12.0, 12.0, db(e.mid_db), "eq.mid_db".into()));
-        ks.push(("Treble", e.treble_db, -12.0, 12.0, db(e.treble_db), "eq.treble_db".into()));
+        for (label, k, path) in [("Bass", StackKnob::Bass, "eq.bass_db"), ("Middle", StackKnob::Mid, "eq.mid_db"), ("Treble", StackKnob::Treble, "eq.treble_db")] {
+            let x = k.get(e).unwrap_or(0.0);
+            ks.push((label, x, -12.0, 12.0, db(x), path.into()));
+        }
     }
     ks.push(("Master", c.output_db, -24.0, 24.0, db(c.output_db), format!("{key}.output_db")));
     let n = ks.len() as f32;
@@ -1185,7 +1217,8 @@ fn amp_unit(ui: &mut Ui, b: Block, v: &View, out: &mut Vec<Action>) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 28.0;
             let sw = (w - 28.0) / 2.0;
-            for (label, val, lo, hi, def, low, path) in [("Low cut", e.low_cut_hz, 20.0, 300.0, 80.0, true, "eq.low_cut_hz"), ("High cut", e.high_cut_hz, 2000.0, 16000.0, 9000.0, false, "eq.high_cut_hz")] {
+            // A cut the EQ does not have (or has switched off) shows where it does nothing.
+            for (label, val, lo, hi, def, low, path) in [("Low cut", StackKnob::LowCut.get(e).unwrap_or(20.0), 20.0, 300.0, 80.0, true, "eq.low_cut_hz"), ("High cut", StackKnob::HighCut.get(e).unwrap_or(16000.0), 2000.0, 16000.0, 9000.0, false, "eq.high_cut_hz")] {
                 if let Some(nv) = cut_slider(ui, t, label, val, lo, hi, def, low, sw) {
                     if !e.on {
                         out.push(set("eq.on", json!(true)));

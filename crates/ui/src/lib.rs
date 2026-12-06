@@ -1022,6 +1022,7 @@ impl App {
                 have: &self.t3k.have,
                 downloading: self.t3k.downloading.lock().ok().and_then(|g| *g),
             },
+            sample_rate: self.audio.status().sample_rate.max(1),
             starred: &self.starred,
             owner: self.snap.tone_track.and_then(|(id, own)| self.snap.song.as_ref()?.track(id).map(|tr| (tr.name.as_str(), own))),
             group: self.snap.tone_track.and_then(|(id, _)| {

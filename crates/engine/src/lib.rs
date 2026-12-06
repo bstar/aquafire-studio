@@ -1069,7 +1069,9 @@ pub enum Command {
     /// `output_db`, `gate.on|threshold_db|hold_ms|release_ms`, `compressor.on|threshold_db|ratio|attack_ms|release_ms|level_db|blend`,
     /// `boost.on|level_db|tight_hz|mid_db`, `phaser.on|rate_hz|depth|feedback|mix`,
     /// `pedal.on|input_db|output_db|level`, `amp.on|input_db|output_db|level` (level is
-    /// `raw`, `normalized` or `calibrated`), `eq.on|low_cut_hz|bass_db|mid_db|mid_hz|treble_db|high_cut_hz`,
+    /// `raw`, `normalized` or `calibrated`), `eq.on`, `eq.N` (band N of the chain's parametric EQ: an object of `kind`, `hz`, `db`, `q`,
+    /// `on`, or "remove"; one past the last adds a band), `eq.N.hz|db|q|kind|on`, `eq.bands`, and the
+    /// amp knobs `eq.low_cut_hz|bass_db|mid_db|mid_hz|treble_db|high_cut_hz` (the first band of their kind),
     /// `cab.on|blend` (0 = IR A, 1 = IR B), `spread.on|width|time_ms|drift|tone_hz` (the analog
     /// spreader: width 0..1, time 5..40 ms, drift 0..1), `delay.on|beats|feedback|mix|high_cut_hz` (beats:
     /// 0.75 is a dotted eighth), `reverb.on|size|damping|mix`, `favourite`, `notes`. Tone

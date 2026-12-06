@@ -6,7 +6,9 @@
 
 use serde::Serialize;
 use aquafire_studio_devices::{self as dev, CaptureInfo, Loaded, Swap, ToneHost, ToneParams, ToneProcessor};
-use aquafire_studio_model::tone::{self as mt, AMPS_DIR, CABS_DIR, Rig, Tone};
+use aquafire_studio_model::eq::MAX_BANDS;
+use aquafire_studio_model::tone::{self as mt, AMPS_DIR, CABS_DIR, Rig, StackKnob, Tone};
+use aquafire_studio_model::{BandKind, Eq, EqBand};
 use std::path::{Path, PathBuf};
 
 /// Bump to render every take again (the chain's sound changed).
@@ -373,6 +375,14 @@ impl ToneRig {
         if matches!(path, "name" | "pedal.model" | "amp.model" | "cab.ir" | "cab.ir_b") {
             return Err(crate::Error::Invalid(format!("“{path}” is changed with its own command (rename_tone, load_capture, load_cab)")));
         }
+        if let Some(rest) = path.strip_prefix("eq.")
+            && let Some(text) = set_eq(&mut self.tone.eq, rest, value)?
+        {
+            clamp(&mut self.tone);
+            self.publish();
+            self.save()?;
+            return Ok(format!("Tone EQ: {text}"));
+        }
         let mut doc = serde_json::to_value(&self.tone).expect("tone serializes");
         let mut slot = &mut doc;
         for key in path.split('.') {
@@ -521,6 +531,72 @@ impl Slot {
     }
 }
 
+/// The parts of `set` that reach into the EQ's bands. `rest` is the path after "eq.":
+/// an amp knob ("bass_db", "mid_hz", ...: the first band of its kind, added if there is
+/// none), a band by number ("3", with an object of the settings to change, or "remove"), or
+/// one setting of a band ("3.hz"). One past the last band adds it. `None` for anything else
+/// ("on", "bands"), which is set like any other setting.
+fn set_eq(eq: &mut Eq, rest: &str, value: &serde_json::Value) -> Result<Option<String>, crate::Error> {
+    let bad = |m: String| crate::Error::Invalid(m);
+    let number = |v: &serde_json::Value| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())).filter(|x| x.is_finite()).map(|x| x as f32);
+    if let Some(knob) = StackKnob::parse(rest) {
+        let v = number(value).ok_or_else(|| bad(format!("eq.{rest} takes a number")))?;
+        knob.set(eq, v).map_err(bad)?;
+        return Ok(Some(eq.summary()));
+    }
+    let (n, field) = rest.split_once('.').map_or((rest, None), |(n, f)| (n, Some(f)));
+    let Ok(n) = n.parse::<usize>() else {
+        return Ok(None);
+    };
+    if n == 0 || n > eq.bands.len() + 1 || n > MAX_BANDS {
+        return Err(bad(format!("the tone's EQ has {} bands: a band is 1 to {}", eq.bands.len(), (eq.bands.len() + 1).min(MAX_BANDS))));
+    }
+    let gone = |v: &serde_json::Value| v.is_null() || v.as_str().is_some_and(|s| matches!(s.trim(), "remove" | "none" | "delete"));
+    if field.is_none() && gone(value) || field == Some("remove") {
+        if n > eq.bands.len() {
+            return Err(bad(format!("the tone's EQ has no band {n}")));
+        }
+        eq.bands.remove(n - 1);
+        return Ok(Some(eq.summary()));
+    }
+    // What to change: one setting, or an object of them.
+    let one;
+    let fields: &serde_json::Map<String, serde_json::Value> = match (field, value) {
+        (Some(f), v) => {
+            one = serde_json::Map::from_iter([(f.to_string(), v.clone())]);
+            &one
+        }
+        (None, serde_json::Value::Object(m)) => m,
+        _ => return Err(bad(format!("eq.{n} takes the band's settings ({{\"kind\":…,\"hz\":…,\"db\":…,\"q\":…,\"on\":…}}, any of them) or \"remove\""))),
+    };
+    let mut b = eq.bands.get(n - 1).copied().unwrap_or_else(|| EqBand::new(BandKind::Bell, 1000.0, 0.0));
+    for (f, v) in fields {
+        let num = || number(v).ok_or_else(|| bad(format!("a band's {f} is a number")));
+        match f.as_str() {
+            "kind" => {
+                let k = v.as_str().unwrap_or_default();
+                b.kind = BandKind::parse(k).ok_or_else(|| bad(format!("no band kind called {k}: low_cut, low_shelf, bell, high_shelf, high_cut, notch")))?;
+            }
+            "hz" => b.hz = num()?,
+            "db" => b.db = num()?,
+            "q" => b.q = num()?,
+            "on" => b.on = v.as_bool().or_else(|| v.as_str().map(|s| matches!(s, "on" | "true" | "yes"))).ok_or_else(|| bad("a band's on is true or false".into()))?,
+            _ => return Err(bad(format!("a band has kind, hz, db, q and on, not “{f}”"))),
+        }
+    }
+    // A new band starts at its kind's usual slope unless one was given.
+    if n > eq.bands.len() && !fields.contains_key("q") {
+        b.q = EqBand::new(b.kind, b.hz, b.db).q;
+    }
+    let b = b.clamped();
+    if n > eq.bands.len() {
+        eq.bands.push(b);
+    } else {
+        eq.bands[n - 1] = b;
+    }
+    Ok(Some(eq.summary()))
+}
+
 /// Keeps every setting in a range that sounds like something.
 fn clamp(t: &mut Tone) {
     t.input_db = t.input_db.clamp(-24.0, 24.0);
@@ -547,12 +623,9 @@ fn clamp(t: &mut Tone) {
         c.input_db = c.input_db.clamp(-24.0, 24.0);
         c.output_db = c.output_db.clamp(-40.0, 24.0);
     }
-    let e = &mut t.eq;
-    e.low_cut_hz = e.low_cut_hz.clamp(20.0, 500.0);
-    e.high_cut_hz = e.high_cut_hz.clamp(2000.0, 20_000.0);
-    e.mid_hz = e.mid_hz.clamp(200.0, 3000.0);
-    for g in [&mut e.bass_db, &mut e.mid_db, &mut e.treble_db] {
-        *g = g.clamp(-12.0, 12.0);
+    t.eq.bands.truncate(MAX_BANDS);
+    for b in &mut t.eq.bands {
+        *b = b.clamped();
     }
     t.cab.blend = t.cab.blend.clamp(0.0, 1.0);
     t.spread.width = t.spread.width.clamp(0.0, 1.0);
@@ -631,9 +704,22 @@ mod tests {
         r.set("delay.on", &json!("on")).unwrap();
         assert!(r.tone.delay.on);
         r.set("eq.mid_hz", &json!("900")).unwrap();
-        assert_eq!(r.tone.eq.mid_hz, 900.0);
+        assert_eq!(StackKnob::MidHz.get(&r.tone.eq), Some(900.0));
         r.set("eq.bass_db", &json!(40)).unwrap();
-        assert_eq!(r.tone.eq.bass_db, 12.0);
+        assert_eq!(StackKnob::Bass.get(&r.tone.eq), Some(24.0));
+        // The EQ is parametric: a band is added, changed and removed by its number.
+        let n = r.tone.eq.bands.len();
+        r.set(&format!("eq.{}", n + 1), &json!({"kind": "notch", "hz": 2400, "q": 6})).unwrap();
+        r.set(&format!("eq.{}.hz", n + 1), &json!(2500)).unwrap();
+        let b = r.tone.eq.bands[n];
+        assert_eq!((b.kind, b.hz, b.q, b.on), (aquafire_studio_model::BandKind::Notch, 2500.0, 6.0, true));
+        assert!(r.set(&format!("eq.{}", n + 3), &json!({"hz": 100})).is_err());
+        r.set(&format!("eq.{}", n + 1), &json!("remove")).unwrap();
+        assert_eq!(r.tone.eq.bands.len(), n);
+        r.set("eq.bands", &json!([{"kind": "bell", "hz": 500, "db": -3}])).unwrap();
+        assert_eq!(r.tone.eq.bands.len(), 1);
+        r.set("eq.on", &json!("off")).unwrap();
+        assert!(!r.tone.eq.on);
         r.set("amp.level", &json!("raw")).unwrap();
         assert_eq!(r.tone.amp.level, mt::CaptureLevel::Raw);
         assert!(r.set("amp.wattage", &json!(100)).is_err());

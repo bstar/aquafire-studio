@@ -29,6 +29,7 @@ use conv::Convolver;
 use dsp::{Biquad, Coefs, DcBlock, Ramp, db_to_gain};
 use fx::{Delay, DelayParams, Reverb, ReverbParams, SpreadParams, Spreader};
 use pedals::{CompParams, Compressor, Phaser, PhaserParams};
+use aquafire_studio_model::eq::MAX_BANDS;
 use aquafire_studio_model::tone::{CaptureLevel, NORMALIZE_TARGET_DB, Rig, Tone};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -176,7 +177,7 @@ pub struct ToneParams {
     pub amp: SlotParams,
     pub dc: f32,
     pub eq_on: bool,
-    pub eq: [Coefs; 5],
+    pub eq: [Coefs; MAX_BANDS],
     pub cab_on: bool,
     pub cab_a: f32,
     pub cab_b: f32,
@@ -259,13 +260,16 @@ impl ToneParams {
             amp: slot(&tone.amp, gear.amp),
             dc: dsp::dc_coef(sr),
             eq_on: e.on,
-            eq: [
-                Coefs::highpass(sr, e.low_cut_hz.clamp(20.0, 500.0), 0.707),
-                Coefs::low_shelf(sr, 120.0, e.bass_db),
-                Coefs::peaking(sr, e.mid_hz.clamp(200.0, 3000.0), 0.8, e.mid_db),
-                Coefs::high_shelf(sr, 3200.0, e.treble_db),
-                Coefs::lowpass(sr, e.high_cut_hz.clamp(2000.0, 20_000.0).min(sr * 0.45), 0.707),
-            ],
+            eq: {
+                // Each band keeps its place, so its filter keeps its state as others change.
+                let mut eq = [Coefs::IDENTITY; MAX_BANDS];
+                for (c, b) in eq.iter_mut().zip(&e.bands) {
+                    if b.active() {
+                        *c = dsp::band_coefs(&aquafire_studio_model::EqBand { hz: b.hz.min(sr * 0.45), ..*b }, sr);
+                    }
+                }
+                eq
+            },
             cab_on: tone.cab.on,
             cab_a,
             cab_b,
@@ -383,7 +387,7 @@ pub struct ToneProcessor {
     comp: Compressor,
     phaser: Phaser,
     boost: [Biquad; 2],
-    eq: [Biquad; 5],
+    eq: [Biquad; MAX_BANDS],
     dc: [DcBlock; 2],
     spread: Spreader,
     delay: Delay,

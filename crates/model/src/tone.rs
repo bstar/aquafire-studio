@@ -1,6 +1,6 @@
 //! Guitar tones and the rig they play through.
 //!
-//! A [`Tone`] is one sound: gate, boost, NAM amp, EQ, cab IR, delay and reverb, in that order.
+//! A [`Tone`] is one sound: gate, boost, NAM amp, parametric EQ, cab IR, delay and reverb, in that order.
 //! Tones are shared by every song in the album: each is a JSON file in the album's `tones/`
 //! folder ([`TONES_DIR`]). Amp captures (`.nam`) and cab impulse responses (`.wav`) live in
 //! `amps/` and `cabs/` next to it; a tone refers to them by a path relative to the album folder
@@ -9,6 +9,7 @@
 //! The [`Rig`] is this machine's side: which input the guitar is on, how the interface is
 //! calibrated and how loud monitoring is. It is not part of any tone or song.
 
+use crate::eq::{BandKind, Eq, EqBand};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -34,7 +35,10 @@ pub struct Tone {
     /// A pedal capture (e.g. a Tube Screamer) in front of the amp.
     pub pedal: Capture,
     pub amp: Capture,
-    pub eq: ToneEq,
+    /// The chain's parametric EQ, after the amp and before the cabinet: up to
+    /// [`crate::eq::MAX_BANDS`] bands. It starts as [`amp_stack`].
+    #[serde(deserialize_with = "tone_eq")]
+    pub eq: Eq,
     pub cab: Cab,
     pub spread: Spread,
     pub delay: Delay,
@@ -57,7 +61,7 @@ impl Default for Tone {
             phaser: Phaser::default(),
             pedal: Capture { on: false, ..Default::default() },
             amp: Capture::default(),
-            eq: ToneEq::default(),
+            eq: tone_eq_default(),
             cab: Cab::default(),
             spread: Spread::default(),
             delay: Delay::default(),
@@ -184,23 +188,138 @@ pub enum CaptureLevel {
     Calibrated,
 }
 
-/// The amp's tone stack, after the capture.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ToneEq {
-    pub on: bool,
-    pub low_cut_hz: f32,
-    pub bass_db: f32,
-    pub mid_db: f32,
-    pub mid_hz: f32,
-    pub treble_db: f32,
-    pub high_cut_hz: f32,
+/// The five bands a tone's EQ starts with, laid out like an amp's tone stack: low cut, bass,
+/// middle, treble, high cut. The amp's own knobs ([`StackKnob`]) move these.
+pub fn amp_stack() -> Vec<EqBand> {
+    StackKnob::BANDS.iter().map(|k| k.fresh()).collect()
 }
 
-impl Default for ToneEq {
-    fn default() -> ToneEq {
-        ToneEq { on: true, low_cut_hz: 80.0, bass_db: 0.0, mid_db: 0.0, mid_hz: 750.0, treble_db: 0.0, high_cut_hz: 9000.0 }
+fn tone_eq_default() -> Eq {
+    Eq { on: true, bands: amp_stack() }
+}
+
+/// An amp-style knob over the tone's parametric EQ: each moves the first band of its kind,
+/// and adds that band if the EQ has none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StackKnob {
+    LowCut,
+    Bass,
+    Mid,
+    MidHz,
+    Treble,
+    HighCut,
+}
+
+impl StackKnob {
+    const BANDS: [StackKnob; 5] = [StackKnob::LowCut, StackKnob::Bass, StackKnob::Mid, StackKnob::Treble, StackKnob::HighCut];
+
+    /// From the setting's name in `set_tone` ("bass_db", "mid_hz", ...).
+    pub fn parse(field: &str) -> Option<StackKnob> {
+        Some(match field {
+            "low_cut_hz" => StackKnob::LowCut,
+            "bass_db" => StackKnob::Bass,
+            "mid_db" => StackKnob::Mid,
+            "mid_hz" => StackKnob::MidHz,
+            "treble_db" => StackKnob::Treble,
+            "high_cut_hz" => StackKnob::HighCut,
+            _ => return None,
+        })
     }
+
+    fn kind(self) -> BandKind {
+        match self {
+            StackKnob::LowCut => BandKind::LowCut,
+            StackKnob::Bass => BandKind::LowShelf,
+            StackKnob::Mid | StackKnob::MidHz => BandKind::Bell,
+            StackKnob::Treble => BandKind::HighShelf,
+            StackKnob::HighCut => BandKind::HighCut,
+        }
+    }
+
+    fn is_hz(self) -> bool {
+        matches!(self, StackKnob::LowCut | StackKnob::MidHz | StackKnob::HighCut)
+    }
+
+    /// The band this knob adds when the EQ has none of its kind.
+    fn fresh(self) -> EqBand {
+        let (hz, q) = match self {
+            StackKnob::LowCut => (80.0, 0.707),
+            StackKnob::Bass => (120.0, std::f32::consts::FRAC_1_SQRT_2),
+            StackKnob::Mid | StackKnob::MidHz => (750.0, 0.8),
+            StackKnob::Treble => (3200.0, std::f32::consts::FRAC_1_SQRT_2),
+            StackKnob::HighCut => (9000.0, 0.707),
+        };
+        EqBand { kind: self.kind(), hz, db: 0.0, q, on: true }
+    }
+
+    /// Where the knob stands: its band's frequency or gain; `None` when the EQ has no such
+    /// band, or the band is off.
+    pub fn get(self, eq: &Eq) -> Option<f32> {
+        eq.bands.iter().find(|b| b.kind == self.kind()).filter(|b| b.on).map(|b| if self.is_hz() { b.hz } else { b.db })
+    }
+
+    /// Moves the knob: its band is changed, switched on, or added.
+    pub fn set(self, eq: &mut Eq, v: f32) -> Result<(), String> {
+        let at = match eq.bands.iter().position(|b| b.kind == self.kind()) {
+            Some(i) => i,
+            None if eq.bands.len() < crate::eq::MAX_BANDS => {
+                // Kept in the stack's order: cuts at the ends, the rest between.
+                let i = match self {
+                    StackKnob::LowCut => 0,
+                    StackKnob::HighCut => eq.bands.len(),
+                    _ => eq.bands.iter().rposition(|b| b.kind != BandKind::HighCut).map_or(0, |i| i + 1),
+                };
+                eq.bands.insert(i, self.fresh());
+                i
+            }
+            None => return Err(format!("the EQ is full ({} bands) and has no {} band", crate::eq::MAX_BANDS, self.kind().label().to_lowercase())),
+        };
+        let b = &mut eq.bands[at];
+        if self.is_hz() {
+            b.hz = v;
+        } else {
+            b.db = v;
+        }
+        b.on = true;
+        *b = b.clamped();
+        Ok(())
+    }
+}
+
+/// Reads a tone's EQ: its bands, or the six settings of the amp-style EQ tones had before
+/// (low cut, bass, mid and its frequency, treble, high cut), as the bands that sound the same.
+fn tone_eq<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Eq, D::Error> {
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct File {
+        on: Option<bool>,
+        bands: Option<Vec<EqBand>>,
+        low_cut_hz: Option<f32>,
+        bass_db: Option<f32>,
+        mid_db: Option<f32>,
+        mid_hz: Option<f32>,
+        treble_db: Option<f32>,
+        high_cut_hz: Option<f32>,
+    }
+    let f = File::deserialize(d)?;
+    let mut eq = Eq { on: f.on.unwrap_or(true), bands: f.bands.clone().unwrap_or_else(amp_stack) };
+    if f.bands.is_none() {
+        for (knob, v, lo, hi) in [
+            (StackKnob::LowCut, f.low_cut_hz, 20.0, 500.0),
+            (StackKnob::Bass, f.bass_db, -12.0, 12.0),
+            (StackKnob::Mid, f.mid_db, -12.0, 12.0),
+            (StackKnob::MidHz, f.mid_hz, 200.0, 3000.0),
+            (StackKnob::Treble, f.treble_db, -12.0, 12.0),
+            (StackKnob::HighCut, f.high_cut_hz, 2000.0, 20_000.0),
+        ] {
+            if let Some(v) = v.filter(|v: &f32| v.is_finite()) {
+                let _ = knob.set(&mut eq, v.clamp(lo, hi));
+            }
+        }
+    }
+    eq.bands.truncate(crate::eq::MAX_BANDS);
+    eq.bands = eq.bands.iter().map(|b| b.clamped()).collect();
+    Ok(eq)
 }
 
 /// Cabinet: one impulse response, or two blended (e.g. an SM57 and a ribbon mic). Each is
@@ -378,6 +497,35 @@ impl Rig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_amp_style_eq_from_an_older_tone_becomes_the_same_bands() {
+        let old = r#"{"name":"Old","eq":{"on":true,"low_cut_hz":110.0,"bass_db":9.0,"mid_db":2.0,"mid_hz":900.0,"treble_db":-3.0,"high_cut_hz":7000.0}}"#;
+        let t: Tone = serde_json::from_str(old).unwrap();
+        let b = &t.eq.bands;
+        assert_eq!(b.iter().map(|b| b.kind).collect::<Vec<_>>(), [BandKind::LowCut, BandKind::LowShelf, BandKind::Bell, BandKind::HighShelf, BandKind::HighCut]);
+        assert_eq!(b.iter().map(|b| b.hz).collect::<Vec<_>>(), [110.0, 120.0, 900.0, 3200.0, 7000.0]);
+        assert_eq!((b[1].db, b[2].db, b[3].db), (9.0, 2.0, -3.0));
+        assert_eq!(b[2].q, 0.8);
+        // Saved again it is bands, and reads back the same.
+        let again: Tone = serde_json::from_str(&serde_json::to_string(&t).unwrap()).unwrap();
+        assert_eq!(again, t);
+        assert!(serde_json::to_string(&t).unwrap().contains("\"bands\""));
+        // No EQ in the file at all: the amp stack, flat.
+        let bare: Tone = serde_json::from_str(r#"{"name":"Bare"}"#).unwrap();
+        assert_eq!(bare.eq.bands, amp_stack());
+    }
+
+    #[test]
+    fn the_amp_knobs_move_their_bands_and_add_missing_ones() {
+        let mut eq = Eq { on: true, bands: vec![EqBand::new(BandKind::Bell, 2000.0, 3.0), EqBand::new(BandKind::HighCut, 8000.0, 0.0)] };
+        assert_eq!(StackKnob::Bass.get(&eq), None);
+        StackKnob::Bass.set(&mut eq, 4.0).unwrap();
+        StackKnob::LowCut.set(&mut eq, 90.0).unwrap();
+        StackKnob::Mid.set(&mut eq, -2.0).unwrap();
+        assert_eq!(eq.bands.iter().map(|b| b.kind).collect::<Vec<_>>(), [BandKind::LowCut, BandKind::Bell, BandKind::LowShelf, BandKind::HighCut]);
+        assert_eq!((StackKnob::Bass.get(&eq), StackKnob::Mid.get(&eq), StackKnob::MidHz.get(&eq), StackKnob::LowCut.get(&eq)), (Some(4.0), Some(-2.0), Some(2000.0), Some(90.0)));
+    }
 
     #[test]
     fn tone_round_trips_and_lists() {

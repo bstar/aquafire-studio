@@ -55,8 +55,6 @@ pub fn card_for(ui: &mut Ui, t: &Theme, eq: &Eq, name: &str, key: u32, title: &s
         *st = State { track: Some(key), ..State::default() };
     }
     let mut out = Vec::new();
-    let name = name.to_string();
-    st.sel = st.sel.min(eq.bands.len().saturating_sub(1));
     card(ui, t, |ui| {
         ui.horizontal(|ui| {
             widgets::card_fold(ui, t, title, true);
@@ -64,14 +62,14 @@ pub fn card_for(ui: &mut Ui, t: &Theme, eq: &Eq, name: &str, key: u32, title: &s
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if !eq.bands.is_empty() {
                     if widgets::fl_button(ui, t, "Flat", None, crate::fl::Face::Up, 22.0).on_hover_text("Remove every band (undo brings them back)").clicked() {
-                        let mut c = set(&name);
+                        let mut c = set(name);
                         if let Command::SetEq { clear, .. } = &mut c {
                             *clear = true;
                         }
                         out.push(c);
                     }
                     if widgets::fl_button(ui, t, "On", Some(eq.on), if eq.on { crate::fl::Face::On } else { crate::fl::Face::Up }, 22.0).on_hover_text("Hear it with or without this EQ").clicked() {
-                        let mut c = set(&name);
+                        let mut c = set(name);
                         if let Command::SetEq { on, .. } = &mut c {
                             *on = Some(!eq.on);
                         }
@@ -83,7 +81,19 @@ pub fn card_for(ui: &mut Ui, t: &Theme, eq: &Eq, name: &str, key: u32, title: &s
         if widgets::folded(ui) {
             return;
         }
-        graph(ui, t, eq, &name, color, sample_rate as f32, st, &mut out);
+        editor(ui, t, eq, name, heard, color, sample_rate, st, &mut out);
+    });
+    out
+}
+
+/// The EQ itself, for a card or anywhere else: the graph, the bands and the picked band's
+/// controls. What it asks for is `set_eq` commands on `name`.
+#[allow(clippy::too_many_arguments)]
+pub fn editor(ui: &mut Ui, t: &Theme, eq: &Eq, name: &str, heard: &str, color: Color32, sample_rate: u32, st: &mut State, out: &mut Vec<Command>) {
+    let name = name.to_string();
+    st.sel = st.sel.min(eq.bands.len().saturating_sub(1));
+    {
+        graph(ui, t, eq, &name, color, sample_rate as f32, st, out);
         // The bands, and the one picked.
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
@@ -172,8 +182,7 @@ pub fn card_for(ui: &mut Ui, t: &Theme, eq: &Eq, name: &str, key: u32, title: &s
             });
         });
         ui.label(RichText::new(format!("Drag a point · wheel on it for width · double-click adds · right-click removes. {heard}")).font(fonts::ui(11.0)).color(t.dim));
-    });
-    out
+    }
 }
 
 fn band_text(b: &EqBand) -> String {

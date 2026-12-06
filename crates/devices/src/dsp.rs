@@ -275,17 +275,20 @@ mod tests {
 
 /// A track's parametric EQ as filters, one per band that changes the sound.
 pub fn eq_coefs(eq: &aquafire_studio_model::Eq, sr: f32) -> Vec<Coefs> {
+    eq.active_bands().map(|b| band_coefs(b, sr)).collect()
+}
+
+/// The filter one band is.
+pub fn band_coefs(b: &aquafire_studio_model::EqBand, sr: f32) -> Coefs {
     use aquafire_studio_model::BandKind as K;
-    eq.active_bands()
-        .map(|b| match b.kind {
-            K::LowCut => Coefs::highpass(sr, b.hz, b.q),
-            K::HighCut => Coefs::lowpass(sr, b.hz, b.q),
-            K::Bell => Coefs::peaking(sr, b.hz, b.q, b.db),
-            K::Notch => Coefs::notch(sr, b.hz, b.q),
-            K::LowShelf => Coefs::shelf_q(sr, b.hz, b.q, b.db, false),
-            K::HighShelf => Coefs::shelf_q(sr, b.hz, b.q, b.db, true),
-        })
-        .collect()
+    match b.kind {
+        K::LowCut => Coefs::highpass(sr, b.hz, b.q),
+        K::HighCut => Coefs::lowpass(sr, b.hz, b.q),
+        K::Bell => Coefs::peaking(sr, b.hz, b.q, b.db),
+        K::Notch => Coefs::notch(sr, b.hz, b.q),
+        K::LowShelf => Coefs::shelf_q(sr, b.hz, b.q, b.db, false),
+        K::HighShelf => Coefs::shelf_q(sr, b.hz, b.q, b.db, true),
+    }
 }
 
 /// Runs a whole channel through the filters in place.
@@ -299,6 +302,20 @@ pub fn eq_run(coefs: &[Coefs], io: &mut [f32]) {
 mod eq_tests {
     use super::*;
     use aquafire_studio_model::{BandKind, Eq, EqBand};
+
+    #[test]
+    fn a_tone_from_before_its_eq_was_parametric_sounds_the_same() {
+        let sr = 48_000.0;
+        let old = r#"{"eq":{"low_cut_hz":110.0,"bass_db":9.0,"mid_db":2.0,"mid_hz":900.0,"treble_db":-3.0,"high_cut_hz":7000.0}}"#;
+        let tone: aquafire_studio_model::tone::Tone = serde_json::from_str(old).unwrap();
+        let was = [Coefs::highpass(sr, 110.0, 0.707), Coefs::low_shelf(sr, 120.0, 9.0), Coefs::peaking(sr, 900.0, 0.8, 2.0), Coefs::high_shelf(sr, 3200.0, -3.0), Coefs::lowpass(sr, 7000.0, 0.707)];
+        let now = eq_coefs(&tone.eq, sr);
+        assert_eq!(now.len(), 5);
+        for hz in [30.0, 80.0, 120.0, 400.0, 900.0, 2500.0, 5000.0, 9000.0, 15_000.0] {
+            let (a, b): (f32, f32) = (was.iter().map(|c| c.response_db(sr, hz)).sum(), now.iter().map(|c| c.response_db(sr, hz)).sum());
+            assert!((a - b).abs() < 0.001, "{hz} Hz: {a} dB before, {b} dB now");
+        }
+    }
 
     fn level_db(x: &[f32]) -> f32 {
         gain_to_db((x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt() * std::f32::consts::SQRT_2)
