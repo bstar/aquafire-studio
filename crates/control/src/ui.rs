@@ -25,7 +25,7 @@ const fn s(group: &'static str, name: &'static str, args: &'static [&'static str
 
 pub const COMMANDS: &[Spec] = &[
     // Layout
-    s("Layout", "mode", &["mode"], "Switch the right-hand column's tab: tone (the Sound tab), arrange, practice, record, mix or chat.", r#"{"cmd":"mode","mode":"tone"}"#),
+    s("Layout", "mode", &["mode"], "Switch the right-hand column's tab: tone (the Sound tab), arrange, practice, record, mix or producer (chat means the same).", r#"{"cmd":"mode","mode":"tone"}"#),
     s("Layout", "select_track", &["track?"], "Open a track's card (name or id); no track closes it. Same as clicking the track's name.", r#"{"cmd":"select_track","track":"Guitar"}"#),
     s("Layout", "select_group", &["group?"], "Open a group's card (name or id); no group closes it.", r#"{"cmd":"select_group","group":"Drums"}"#),
     s("Layout", "select", &["track", "from", "to?"], "Select in the lanes: the clip at FROM, or the range FROM–TO (bars or any position: \"Chorus 1\", \"1:23.5\").", r#"{"cmd":"select","track":"Guitar","from":33,"to":41}"#),
@@ -59,11 +59,11 @@ pub const COMMANDS: &[Spec] = &[
     s("Settings", "input", &["port"], "Guitar input port (from app_state's audio.inputs). Not while recording.", r#"{"cmd":"input","port":"capture_FL"}"#),
     s("Settings", "reset_glitches", &[], "Reset the glitch (xrun) counter.", r#"{"cmd":"reset_glitches"}"#),
     // Assistant
-    s("Assistant", "chat_send", &["text"], "Ask the assistant, as if typed into the chat. While it is working the message is queued and asked when it finishes (`state`: assistant.queued).", r#"{"cmd":"chat_send","text":"loop the chorus"}"#),
+    s("Assistant", "chat_send", &["text"], "Ask the producer (the assistant), as if typed into the Producer tab. While it is working the message is queued and asked when it finishes (`state`: assistant.queued).", r#"{"cmd":"chat_send","text":"loop the chorus"}"#),
     s("Assistant", "assistant_model", &["model"], "The model the assistant runs on, from the next message: fable (the default, the most capable), opus, sonnet or haiku. Remembered. `state` shows it as assistant.model.", r#"{"cmd":"assistant_model","model":"fable"}"#),
     s("Assistant", "chat_stop", &[], "Stop the assistant's turn. Queued messages go back into the input.", r#"{"cmd":"chat_stop"}"#),
     s("Assistant", "chat_unqueue", &["index?"], "Take a queued message (0 is the next one; none for all) out of the queue and back into the input.", r#"{"cmd":"chat_unqueue","index":0}"#),
-    s("Assistant", "chat_open", &["open"], "Show the Chat tab (the conversation, over the whole column), or go back to the tab it was opened from.", r#"{"cmd":"chat_open","open":true}"#),
+    s("Assistant", "chat_open", &["open"], "Show the Producer tab (the grading card and the conversation, over the whole column), or go back to the tab it was opened from.", r#"{"cmd":"chat_open","open":true}"#),
     s("Assistant", "chat_new", &[], "Start a new chat (the old one is archived).", r#"{"cmd":"chat_new"}"#),
     s("Assistant", "chat_undo_last", &[], "Undo the assistant's last turn.", r#"{"cmd":"chat_undo_last"}"#),
     // Bounce

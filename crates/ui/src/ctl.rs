@@ -218,7 +218,7 @@ impl App {
         let ctx = self.repaint.lock().ok().and_then(|g| g.clone());
         match cmd {
             UiCmd::Mode { mode } => {
-                let i = MODES.iter().position(|(n, m)| n.eq_ignore_ascii_case(mode.trim()) || mode_key(n, *m).eq_ignore_ascii_case(mode.trim()) || (*m == crate::Mode::Tone && mode.trim().eq_ignore_ascii_case("selected track"))).ok_or_else(|| format!("no mode called {mode:?}: tone (the Sound tab), arrange, practice, record, mix or chat"))?;
+                let i = MODES.iter().position(|(n, m)| n.eq_ignore_ascii_case(mode.trim()) || mode_key(n, *m).eq_ignore_ascii_case(mode.trim()) || (*m == crate::Mode::Tone && mode.trim().eq_ignore_ascii_case("selected track")) || (*m == crate::Mode::Chat && mode.trim().eq_ignore_ascii_case("chat"))).ok_or_else(|| format!("no mode called {mode:?}: tone (the Sound tab), arrange, practice, record, mix or chat"))?;
                 self.mode = MODES[i].1;
             }
             UiCmd::SelectTrack { track } => {

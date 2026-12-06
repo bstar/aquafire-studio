@@ -1413,6 +1413,26 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
         lane_painter.rect_filled(r, CornerRadius { nw: 3, ne: 3, sw: 0, se: 0 }, fill);
     }
 
+    // The producer's marks: a flag at the lane's left edge over the bars to listen to again.
+    let mut flags: Vec<(Rect, usize, u32, aquafire_studio_model::Mark)> = Vec::new();
+    for (i, tr) in s.tracks.iter().enumerate().filter(|(_, tr)| !tr.grades.is_empty()) {
+        let x0 = lanes_left + col_ix[i] as f32 * col_w - off + 2.0;
+        if x0 + 8.0 < lanes_area.left() || x0 > lanes_area.right() || cols[col_ix[i]] != Col::Track(i) {
+            continue;
+        }
+        for (take, m) in tr.marks() {
+            let (ya, yb) = (y_of(m.t_s), y_of(m.end_s));
+            let r = Rect::from_min_max(Pos2::new(x0, ya + 0.5), Pos2::new(x0 + 7.0, (yb - 0.5).max(ya + 5.0)));
+            let c = crate::producer::mark_color(t, m.kind);
+            if m.dismissed.is_some() {
+                lane_painter.rect_stroke(r, CornerRadius::same(2), Stroke::new(1.0, c.gamma_multiply(0.45)), egui::StrokeKind::Inside);
+            } else {
+                lane_painter.rect_filled(r, CornerRadius::same(2), c);
+            }
+            flags.push((r, i, take, m));
+        }
+    }
+
     // Record: a strip per take where a run made more than one (the picked one strong), and the
     // take being recorded as a dashed outline growing down to the playhead.
     let mut strips: Vec<(Rect, String, u32)> = Vec::new();
@@ -2028,6 +2048,48 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
         if hit.clicked() {
             actions.push(Action::PickTake { track, take });
         }
+    }
+    // The producer's marks take their clicks too: click to go there, right-click to dismiss.
+    for (r, i, take, m) in flags {
+        let tr = &s.tracks[i];
+        let r = r.expand2(Vec2::new(2.0, 0.0)).intersect(lanes_area);
+        if r.width() <= 0.0 || r.height() <= 0.0 {
+            continue;
+        }
+        let id = ui.make_persistent_id(("producer_mark", tr.id, (m.t_s * 1000.0) as i64, m.kind.label()));
+        let said = match &m.dismissed {
+            Some(why) if why.is_empty() => format!("{} (take {take})\nDismissed. Right-click to count it again", m.text),
+            Some(why) => format!("{} (take {take})\nDismissed: {why}. Right-click to count it again", m.text),
+            None => format!("{} (take {take})\nClick to go there. Right-click if it is not a fault", m.text),
+        };
+        let hit = ui.interact(r, id, Sense::click()).on_hover_text(said);
+        if hit.hovered() {
+            lane_painter.rect_stroke(r, CornerRadius::same(2), Stroke::new(1.5, t.bright), egui::StrokeKind::Outside);
+        }
+        if hit.clicked() {
+            actions.push(Action::Locate(s.s_to_bar(m.t_s)));
+        }
+        hit.context_menu(|ui| {
+            ui.set_min_width(300.0);
+            ui.label(egui::RichText::new(&m.text).font(fonts::ui(12.0)).color(t.bright));
+            if m.dismissed.is_some() {
+                if ui.button("Count it again").clicked() {
+                    actions.push(Action::Run(crate::producer::dismiss(s, tr, &m, "", true)));
+                    ui.close();
+                }
+                return;
+            }
+            let mut why: String = ui.data(|d| d.get_temp(id)).unwrap_or_default();
+            ui.label(egui::RichText::new("Not a fault? It is left out of every take's score here. Say why: the producer learns from it.").font(fonts::ui(12.0)).color(t.dim));
+            let edit = ui.add(egui::TextEdit::singleline(&mut why).hint_text("Reason").desired_width(280.0));
+            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if ui.button("Dismiss").clicked() || enter {
+                actions.push(Action::Run(crate::producer::dismiss(s, tr, &m, &why, false)));
+                why.clear();
+                ui.close();
+            }
+            ui.data_mut(|d| d.insert_temp(id, why));
+        });
     }
     // A right-click on a point of the volume line takes it out.
     let ride_hit = resp.secondary_clicked().then(|| resp.interact_pointer_pos()).flatten().and_then(|p| Some((ride_edit?, ride_point_at(p)?)));

@@ -27,6 +27,7 @@ mod keys;
 mod kit;
 mod lanes;
 mod master;
+mod producer;
 mod profiles;
 mod stack;
 mod stage;
@@ -115,7 +116,7 @@ const MODES: [(&str, Mode); 6] = [
     ("Practice", Mode::Practice),
     ("Record", Mode::Record),
     ("Mix", Mode::Mix),
-    ("Chat", Mode::Chat),
+    ("Producer", Mode::Chat),
 ];
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
@@ -495,6 +496,7 @@ pub struct App {
     bouncing: Bouncing,
     /// The track picked in the lane headers (its card leads the inspector).
     selected_track: Option<u32>,
+    producer: producer::State,
     /// The selected track's volume line is edited in its lane.
     rides_edit: bool,
     /// The notes played so far in the MIDI take being recorded.
@@ -651,6 +653,7 @@ impl App {
             t3k: T3k { signed_in: t3k3::signed_in(), ..Default::default() },
             bouncing: Bouncing::default(),
             selected_track: None,
+            producer: producer::State::default(),
             rec_notes: Vec::new(),
             pick_sent: None,
             tone_synced: None,
@@ -2904,6 +2907,27 @@ impl App {
         let (content_h, bottoms): (f32, Vec<f32>) = ui.data(|d| d.get_temp(layout_id)).unwrap_or((f32::INFINITY, Vec::new()));
         // The Chat tab is the conversation over the whole column; no other tab shows it.
         if self.mode == Mode::Chat {
+        // The grading card heads the tab when the song has recorded takes.
+        let mut area = area;
+        if let Some(song) = self.snap.song.clone()
+            && let Some(tr) = producer::track_for(&song, self.selected_track)
+        {
+            let list_h = (area.height() * 0.42 - 110.0).max(140.0);
+            let top = ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| producer::panel(ui, &t, &song, tr, list_h, &mut self.producer));
+            area.min.y = (top.response.rect.bottom() + 8.0).min(area.bottom() - 160.0);
+            for a in top.inner {
+                match a {
+                    producer::Action::Run(c) => self.quick(c),
+                    producer::Action::Grade(c) => self.run(vec![(c, Who::You)], "Grading…"),
+                    producer::Action::Locate(bar) => self.quick(Command::Locate { bar: bar.into() }),
+                    producer::Action::Ask(q) => self.ask(q),
+                    producer::Action::Pick(id) => {
+                        self.selected_group = None;
+                        self.selected_track = Some(id);
+                    }
+                }
+            }
+        }
         let suggestions: &[&str] = if self.snap.song.is_none() { &["Import a song", "What can you do?"] } else { &["Name the sections", "What's in the chorus?", "Loop the solo"] };
         let backend = match self.ai.backend {
             aquafire_studio_ai::Backend::Claude => format!("Claude · {}", self.ai.model.as_deref().map(aquafire_studio_ai::model_name).unwrap_or("default")),
