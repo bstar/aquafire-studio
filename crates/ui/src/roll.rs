@@ -3,7 +3,7 @@
 //! a step of the grid. Click to write a hit, right-click to remove one, drag to move. The
 //! track's feel is not shown here: this is the part as written (with each hit's own nudge).
 //! A keyboard track opens in the same editor: its keys are the columns, low to high, and a
-//! note is as long as the key is held (drag its lower edge).
+//! note is as long as the key is held (drag its upper or lower edge: where it starts or ends).
 
 use crate::fonts;
 use crate::lanes;
@@ -126,9 +126,15 @@ fn black_key(key: u8) -> bool {
 enum Drag {
     /// A keyboard note's lower edge: the note, and how long it is now held (beats).
     Len { t_s: f64, key: u8, beats: f64 },
+    /// A keyboard note's upper edge: the note, and the beat it now starts on (it still ends
+    /// where it did).
+    Start { t_s: f64, key: u8, beat: f64 },
     None,
-    /// Moving the selection: where the pointer went down, and how far it has gone.
-    Move { from: Pos2, beats: f64, cols: i32, free: bool },
+    /// Moving the selection: where the pointer went down, the beat the grabbed note is
+    /// written on (that note lands on the grid), and how far it has gone.
+    Move { from: Pos2, anchor: f64, beats: f64, cols: i32, free: bool },
+    /// Dragging the playhead in the bar rail: the beat it was last put on.
+    Seek { last: f64 },
     Box { a: Pos2, b: Pos2 },
     Paint { col: usize, last: i64 },
     Vel,
@@ -595,8 +601,12 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View, st: &mut State) -> Vec<Action> {
         let c = col_at(p.x);
         notes.iter().filter(|n| col_of(n.key) == Some(c)).filter(|n| (y_of(v.beat_of(n.t_s)) - 1.0..=y_of(v.beat_of(n.t_s)) + h_of(n)).contains(&p.y)).max_by(|a, b| a.t_s.total_cmp(&b.t_s)).copied()
     };
-    // The lower edge of a keyboard note, where its length is dragged.
+    // The lower edge of a keyboard note, where its end is dragged, and the upper edge, where
+    // its start is (a note too short for both has the lower one).
     let on_edge = |n: &Note, p: Pos2| pitched && p.y >= y_of(v.beat_of(n.t_s)) + h_of(n) - (h_of(n) * 0.35).min(7.0);
+    let on_top = |n: &Note, p: Pos2| pitched && h_of(n) >= 14.0 && p.y <= y_of(v.beat_of(n.t_s)) + (h_of(n) * 0.3).min(6.0);
+    // The playhead goes where the pointer is: on the grid, or anywhere with Shift.
+    let seek_beat = |y: f32, free: bool| (if free { beat_at(y) } else { (beat_at(y) / step).round() * step }).max(first_beat);
     // The hits the strength strip shows.
     let shown: Vec<Note> = if !st.sel.is_empty() { v.selected(st) } else { notes.iter().filter(|n| st.column.is_some_and(|k| col_of(k) == col_of(n.key))).copied().collect() };
     let set_vel = |p: Pos2, st: &mut State, out: &mut Vec<Action>| {
@@ -616,7 +626,7 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View, st: &mut State) -> Vec<Action> {
         let bar_n = (b / bpb).floor();
         let under = note_under(p);
         st.hover = format!("bar {} · beat {:.2} · {}{}", bar_n as i64 + 1, b - bar_n * bpb + 1.0, short(&c.name), under.map_or(String::new(), |n| format!(" · {}{}", n.vel, if n.nudge_ms != 0.0 { format!(" · {:+.0} ms", n.nudge_ms) } else { String::new() }) + &if pitched { format!(" · held {:.2} beats", held(&n)) } else if n.len_s > 0.0 { format!(" · stopped after {:.2} s", n.len_s) } else { String::new() }));
-        if under.is_some_and(|n| on_edge(&n, p)) && st.drag == Drag::None {
+        if under.is_some_and(|n| on_edge(&n, p) || on_top(&n, p)) && st.drag == Drag::None {
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
         }
         // Alt + wheel: how hard the hit under the pointer is.
@@ -643,9 +653,11 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View, st: &mut State) -> Vec<Action> {
         && over
         && let Some(p) = pos
     {
-        if rail.contains(p) {
-            let b = (beat_at(p.y) / step).round() * step;
-            out.push(Action::Locate(v.bar_of_beat(b).max(v.bar_of_beat(first_beat))));
+        if rail.contains(p) || (mods.alt && grid.contains(p)) {
+            // The playhead: a click puts it there, a drag takes it along.
+            let b = seek_beat(p.y, mods.shift);
+            out.push(Action::Locate(v.bar_of_beat(b)));
+            st.drag = Drag::Seek { last: b };
         } else if strip.contains(p) {
             st.drag = Drag::Vel;
         } else if grid.contains(p) && !cols.is_empty() {
@@ -668,9 +680,11 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View, st: &mut State) -> Vec<Action> {
                     }
                     if on_edge(&n, p) {
                         st.drag = Drag::Len { t_s: n.t_s, key: n.key, beats: held(&n) };
+                    } else if on_top(&n, p) {
+                        st.drag = Drag::Start { t_s: n.t_s, key: n.key, beat: v.beat_of(n.t_s) };
                     } else {
                         out.push(Action::Hit(n.key, n.vel));
-                        st.drag = Drag::Move { from: p, beats: 0.0, cols: 0, free: false };
+                        st.drag = Drag::Move { from: p, anchor: v.beat_of(n.t_s), beats: 0.0, cols: 0, free: false };
                     }
                 }
             } else if mods.command {
@@ -685,7 +699,7 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View, st: &mut State) -> Vec<Action> {
                     out.push(v.edit(st, Vec::new(), vec![NoteIn { bar: v.bar_of_beat(beat), key, vel, nudge_ms: 0.0, stop_s: new_stop }], st.paint));
                     out.push(Action::Hit(key, vel));
                     st.sel = vec![(v.s_of(beat), key)];
-                    st.drag = if st.paint { Drag::Paint { col: c, last: cell } } else { Drag::Move { from: p, beats: 0.0, cols: 0, free: false } };
+                    st.drag = if st.paint { Drag::Paint { col: c, last: cell } } else { Drag::Move { from: p, anchor: beat, beats: 0.0, cols: 0, free: false } };
                 }
             }
         }
@@ -694,15 +708,43 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View, st: &mut State) -> Vec<Action> {
         && let Some(p) = pos
     {
         match &mut st.drag {
-            Drag::Move { from, beats, cols: dc, free } => {
+            Drag::Move { from, anchor, beats, cols: dc, free } => {
                 let raw = ((p.y - from.y) / zoom) as f64;
                 *free = mods.shift;
-                *beats = if (p.y - from.y).abs() < 4.0 { 0.0 } else if mods.shift { raw } else { (raw / step).round() * step };
+                // The grabbed note's start lands on a step, wherever it was before.
+                *beats = if (p.y - from.y).abs() < 4.0 { 0.0 } else if mods.shift { raw } else { ((*anchor + raw) / step).round() * step - *anchor };
+                if beats.abs() < 1e-9 {
+                    *beats = 0.0;
+                }
                 *dc = if cols.is_empty() { 0 } else { col_at(p.x) as i32 - col_at(from.x) as i32 };
             }
             Drag::Len { t_s, beats, .. } => {
-                let raw = beat_at(p.y) - v.beat_of(*t_s);
-                *beats = if mods.shift { raw.max(0.03125) } else { ((raw / step).round() * step).max(step) };
+                // The end lands on a step (the start stays where it is).
+                let start = v.beat_of(*t_s);
+                let mut end = if mods.shift { beat_at(p.y) } else { (beat_at(p.y) / step).round() * step };
+                if !mods.shift && end < start + step * 0.25 {
+                    end = ((start + step * 0.25) / step).ceil() * step;
+                }
+                *beats = (end - start).max(0.03125);
+            }
+            Drag::Start { t_s, key, beat } => {
+                // The start lands on a step; the end stays where it is.
+                let (t0, k0) = (*t_s, *key);
+                if let Some(n) = notes.iter().find(|n| n.key == k0 && (n.t_s - t0).abs() < 1e-3) {
+                    let end = v.beat_of(n.t_s) + held(n);
+                    let mut b = if mods.shift { beat_at(p.y) } else { (beat_at(p.y) / step).round() * step };
+                    if !mods.shift && b > end - step * 0.25 {
+                        b = ((end - step * 0.25) / step).floor() * step;
+                    }
+                    *beat = b.min(end - 0.03125).max(first_beat.max(v.beat_of(0.0)));
+                }
+            }
+            Drag::Seek { last } => {
+                let b = seek_beat(p.y.clamp(body.top(), body.bottom()), mods.shift);
+                if (b - *last).abs() > 1e-6 {
+                    *last = b;
+                    out.push(Action::Locate(v.bar_of_beat(b)));
+                }
             }
             Drag::Box { b, .. } => *b = p,
             Drag::Paint { col, last } => {
@@ -722,7 +764,7 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View, st: &mut State) -> Vec<Action> {
             Drag::None => {}
         }
         // Dragging past the top or bottom scrolls.
-        if st.drag != Drag::None && st.drag != Drag::Vel {
+        if st.drag != Drag::None && st.drag != Drag::Vel && !matches!(st.drag, Drag::Seek { .. }) {
             if p.y > body.bottom() - 24.0 {
                 st.top_beat += 0.25;
             } else if p.y < body.top() + 24.0 {
@@ -745,6 +787,16 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View, st: &mut State) -> Vec<Action> {
                     let which: Vec<NoteAt> = if st.sel.len() > 1 { v.selected(st).iter().map(|n| v.at(n)).collect() } else { grabbed.map(|n| v.at(n)).into_iter().collect() };
                     out.push(Action::Run(Command::SetNoteLength { track: v.name(), notes: which, beats }));
                     st.len_beats = beats;
+                }
+            }
+            Drag::Start { t_s, key, beat } => {
+                if let Some(n) = notes.iter().find(|n| n.key == key && (n.t_s - t_s).abs() < 1e-3).copied()
+                    && (v.beat_of(n.t_s) - beat).abs() > 1e-6
+                {
+                    let end = v.beat_of(n.t_s) + held(&n);
+                    st.sel = vec![(v.s_of(beat), key)];
+                    st.len_beats = end - beat;
+                    out.push(v.edit(st, vec![v.at(&n)], vec![NoteIn { bar: v.bar_of_beat(beat), key, vel: n.vel, nudge_ms: 0.0, stop_s: (end - beat) * song.beat_s() }], false));
                 }
             }
             Drag::Box { a, b } => {
@@ -889,7 +941,11 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View, st: &mut State) -> Vec<Action> {
             Some((t_s, key, h)) if (n.key == key && (n.t_s - t_s).abs() < 1e-3) || (sel && st.sel.len() > 1) => h,
             _ => h_of(n),
         };
-        let r = block_h(c, beat, h);
+        // While its upper edge is dragged a note shows its new start, ending where it did.
+        let r = match st.drag {
+            Drag::Start { t_s, key, beat: b } if n.key == key && (n.t_s - t_s).abs() < 1e-3 => block_h(c, b, (((beat + held(n) - b) as f32) * zoom - 1.0).max(5.0)),
+            _ => block_h(c, beat, h),
+        };
         let k = n.vel as f32 / 127.0;
         let fade = if sel && ghost.is_some() { 0.35 } else { 1.0 };
         p.rect_filled(r, CornerRadius::same(3), v.color.gamma_multiply(0.26 * fade));
@@ -949,12 +1005,21 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View, st: &mut State) -> Vec<Action> {
     let y = y_of(play_beat);
     if (body.top()..body.bottom()).contains(&y) {
         p.line_segment([Pos2::new(rail.left(), y), Pos2::new(grid.right(), y)], Stroke::new(1.5, t.bright));
+        // Its handle in the bar rail: that is where it is dragged.
+        let x = rail.right();
+        p.add(egui::Shape::convex_polygon(vec![Pos2::new(x - 11.0, y - 6.0), Pos2::new(x - 11.0, y + 6.0), Pos2::new(x, y)], t.bright, Stroke::NONE));
+    }
+    if pos.is_some_and(|q| over && rail.contains(q)) || matches!(st.drag, Drag::Seek { .. }) {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+        if st.hover.is_empty() {
+            st.hover = "Click or drag here to put the playhead · Alt+click a step does the same · Shift: off the grid".into();
+        }
     }
     if v.playing {
         ui.ctx().request_repaint();
     }
     if notes.is_empty() {
-        p.text(grid.center(), Align2::CENTER_CENTER, if pitched { "No notes yet: click a step under a key to write a note, drag its lower edge for its length" } else { "No notes yet: click a step to write a hit" }, fonts::ui(14.0), t.dim);
+        p.text(grid.center(), Align2::CENTER_CENTER, if pitched { "No notes yet: click a step under a key to write a note, drag its upper or lower edge for where it starts and ends" } else { "No notes yet: click a step to write a hit" }, fonts::ui(14.0), t.dim);
     }
     out
 }
