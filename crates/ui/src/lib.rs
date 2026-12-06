@@ -840,8 +840,13 @@ impl App {
     /// Runs a quick command on the UI thread (falls back to a worker if a job holds the engine).
     /// Picking a track recorded here puts its tone in use. Other tracks leave the tone alone.
     fn follow_track_tone(&mut self) {
-        let pick = self.selected_track.filter(|id| {
-            self.snap.song.as_ref().and_then(|s| s.track(*id)).is_some_and(|t| t.source == aquafire_studio_model::Source::Recorded && t.midi.is_none())
+        let recorded = |t: &aquafire_studio_model::Track| t.source == aquafire_studio_model::Source::Recorded && t.midi.is_none();
+        let pick = self.selected_track.filter(|id| self.snap.song.as_ref().and_then(|s| s.track(*id)).is_some_and(recorded));
+        // A picked group whose stack has a tone: the tone is reached through one of its tracks.
+        let pick = pick.or_else(|| {
+            let s = self.snap.song.as_ref()?;
+            let g = self.selected_group.filter(|_| self.selected_track.is_none())?;
+            s.members(g).find(|t| recorded(t) && s.tone_group(t).is_some()).map(|t| t.id)
         });
         if pick == self.tone_synced {
             return;
@@ -890,6 +895,11 @@ impl App {
 
     /// The Kit view shows: the Tone tab with a drum track picked (a drum track's sound is its
     /// kit, as a guitar track's is its tone).
+    /// The picked track plays through its group's tone: the tone is shown on the group.
+    fn tone_on_group(&self) -> bool {
+        self.snap.song.as_deref().is_some_and(|s| self.selected_track.and_then(|id| s.track(id)).is_some_and(|t| s.tone_group(t).is_some()))
+    }
+
     fn kit_view_shows(&self) -> bool {
         self.mode == Mode::Tone && self.snap.song.as_deref().is_some_and(|s| self.selected_track.and_then(|id| s.track(id)).is_some_and(|t| t.is_drums()))
     }
@@ -1014,6 +1024,10 @@ impl App {
             },
             starred: &self.starred,
             owner: self.snap.tone_track.and_then(|(id, own)| self.snap.song.as_ref()?.track(id).map(|tr| (tr.name.as_str(), own))),
+            group: self.snap.tone_track.and_then(|(id, _)| {
+                let s = self.snap.song.as_ref()?;
+                s.tone_group(s.track(id)?).map(|g| g.name.as_str())
+            }),
         };
         let acts = tone::workbench(ui, &mut self.tone_ui, &v);
         for a in acts {
@@ -3085,36 +3099,20 @@ impl App {
                         let album = self.snap.tone.album.clone();
                         let mut own_cards = true;
                         if tr.midi.is_none() {
-                            let grouped = song.group_of(tr).filter(|g| g.stack.is_some());
-                            let of = grouped.map_or(stack::Of::Track(tr), stack::Of::Group);
-                            for cmd in stack::header(ui, &t, song, of, &album, &mut self.stack_ui) {
-                                track_acts.push(track::Action::Run(cmd));
+                            if let Some(g) = song.group_of(tr).filter(|g| g.stack.is_some()) {
+                                // The stack is the group's: none of it shows on the track.
+                                let (cmds, show, open) = stack::under_group(ui, &t, song, g, tr, &mut self.stack_ui);
+                                track_acts.extend(cmds.into_iter().map(track::Action::Run));
+                                if open {
+                                    track_acts.push(track::Action::ShowGroup(g.id));
+                                }
+                                own_cards = show;
+                            } else {
+                                for cmd in stack::header(ui, &t, song, stack::Of::Track(tr), &album, &mut self.stack_ui) {
+                                    track_acts.push(track::Action::Run(cmd));
+                                }
                             }
                             ui.add_space(CARD_GAP);
-                            if let Some(g) = grouped {
-                                // The group's tape, EQ and compressor, edited from any of its tracks.
-                                let gt = stack::stand_in(g, tr);
-                                ui.push_id(("group_stack", g.id), |ui| {
-                                    for cmd in tape::card_ui(ui, &t, &gt, color, &now) {
-                                        track_acts.push(track::Action::Run(cmd));
-                                    }
-                                    ui.add_space(CARD_GAP);
-                                    for cmd in eq::card_ui(ui, &t, &gt, color, song.sample_rate, &mut self.eq_ui) {
-                                        track_acts.push(track::Action::Run(cmd));
-                                    }
-                                    ui.add_space(CARD_GAP);
-                                    let sv = strip::View { t: &t, song, track: &gt, color, editing: false, range: None };
-                                    for a in strip::cards(ui, &sv, true) {
-                                        if let strip::Action::Run(cmd) = a {
-                                            track_acts.push(track::Action::Run(cmd));
-                                        }
-                                    }
-                                });
-                                let (cmds, show) = stack::own(ui, &t, song, tr, &mut self.stack_ui);
-                                track_acts.extend(cmds.into_iter().map(track::Action::Run));
-                                ui.add_space(CARD_GAP);
-                                own_cards = show;
-                            }
                         }
                         if own_cards {
                             for cmd in tape::card_ui(ui, &t, tr, color, &now) {
@@ -3152,6 +3150,38 @@ impl App {
                 {
                     let color = song.members(g.id).next().map(|tr| lanes::track_color(&t, tr)).unwrap_or(t.accent);
                     track_acts = track::group_card_ui(ui, &track::GroupView { t: &t, song, group: g, color }, &mut self.group_ui);
+                    ui.add_space(CARD_GAP);
+                } else if let Some(song) = self.snap.song.as_deref()
+                    && let Some(g) = self.selected_group.and_then(|id| song.group(id))
+                    && in_sound
+                    && g.stack.is_some()
+                    && let Some(like) = song.members(g.id).find(|m| m.midi.is_none())
+                {
+                    // The group's stack: its tape, EQ and compressor here, its tone below.
+                    let color = lanes::track_color(&t, like);
+                    let album = self.snap.tone.album.clone();
+                    let now = tape::Now { playing: self.transport.playing(), play_s: self.play_s(), len_s: song.length_s, src: None };
+                    for cmd in stack::header(ui, &t, song, stack::Of::Group(g), &album, &mut self.stack_ui) {
+                        track_acts.push(track::Action::Run(cmd));
+                    }
+                    ui.add_space(CARD_GAP);
+                    let gt = stack::stand_in(g, like);
+                    ui.push_id(("group_stack", g.id), |ui| {
+                        for cmd in tape::card_ui(ui, &t, &gt, color, &now) {
+                            track_acts.push(track::Action::Run(cmd));
+                        }
+                        ui.add_space(CARD_GAP);
+                        for cmd in eq::card_ui(ui, &t, &gt, color, song.sample_rate, &mut self.eq_ui) {
+                            track_acts.push(track::Action::Run(cmd));
+                        }
+                        ui.add_space(CARD_GAP);
+                        let sv = strip::View { t: &t, song, track: &gt, color, editing: false, range: None };
+                        for a in strip::cards(ui, &sv, true) {
+                            if let strip::Action::Run(cmd) = a {
+                                track_acts.push(track::Action::Run(cmd));
+                            }
+                        }
+                    });
                     ui.add_space(CARD_GAP);
                 }
                 if let (Some(sel), Some(song)) = (self.selection, self.snap.song.as_deref())
@@ -3192,6 +3222,8 @@ impl App {
                     Mode::Tone if kit_shows => plugin_scope(ui, |ui| self.kit_workbench(ui, false)),
                     // A keyboard track's sound is its Keys card above: no guitar tone.
                     Mode::Tone if keys_shows => {}
+                    // A track whose tone is its group's shows none: it is on the group.
+                    Mode::Tone if self.tone_on_group() => {}
                     Mode::Tone => plugin_scope(ui, |ui| self.tone_workbench(ui)),
                     Mode::Record => {
                         // The guitar's way in: its port, meters and monitoring.

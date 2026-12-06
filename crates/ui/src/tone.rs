@@ -187,6 +187,8 @@ pub struct View<'a> {
     pub starred: &'a std::collections::BTreeSet<String>,
     /// The track whose tone this is, and whether it has settings of its own yet.
     pub owner: Option<(&'a str, bool)>,
+    /// The group whose stack holds this tone, when one does.
+    pub group: Option<&'a str>,
 }
 
 /// The phaser's colour: between the pedal's magenta and the compressor's blue.
@@ -390,6 +392,10 @@ fn header(ui: &mut Ui, st: &mut State, v: &View, out: &mut Vec<Action>) {
                 out.push(set("favourite", json!(!fav)));
             }
             match v.owner {
+                Some(_) if v.group.is_some() => {
+                    ui.label(RichText::new(format!("Group {}'s tone", v.group.unwrap_or_default())).font(fonts::semi(12.0)).color(t.accent));
+                    dim(ui, t, "part of the group's stack · every guitar in the group plays through it");
+                }
                 Some((name, true)) => {
                     ui.label(RichText::new(format!("{name}'s own tone")).font(fonts::semi(12.0)).color(t.accent));
                     dim(ui, t, "changes stay on this track · its takes play through it");
