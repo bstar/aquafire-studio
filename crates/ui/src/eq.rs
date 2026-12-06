@@ -25,7 +25,7 @@ const GRAPH_H: f32 = 150.0;
 const GRID_HZ: [f32; 10] = [20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10_000.0, 20_000.0];
 
 pub(crate) fn set(track: &str) -> Command {
-    Command::SetEq { track: track.to_string(), on: None, bands: None, band: None, kind: None, hz: None, db: None, q: None, band_on: None, remove: false, clear: false }
+    Command::SetEq { track: track.to_string(), on: None, gain_db: None, bands: None, band: None, kind: None, hz: None, db: None, q: None, band_on: None, remove: false, clear: false }
 }
 
 fn hz_text(hz: f32) -> String {
@@ -60,8 +60,8 @@ pub fn card_for(ui: &mut Ui, t: &Theme, eq: &Eq, name: &str, key: u32, title: &s
             widgets::card_fold(ui, t, title, true);
             ui.label(RichText::new(eq.summary()).font(fonts::ui(12.0)).color(t.dim));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if !eq.bands.is_empty() {
-                    if widgets::fl_button(ui, t, "Flat", None, crate::fl::Face::Up, 22.0).on_hover_text("Remove every band (undo brings them back)").clicked() {
+                if !eq.is_unset() {
+                    if widgets::fl_button(ui, t, "Flat", None, crate::fl::Face::Up, 22.0).on_hover_text("Remove every band and put the level back at 0 (undo brings them back)").clicked() {
                         let mut c = set(name);
                         if let Command::SetEq { clear, .. } = &mut c {
                             *clear = true;
@@ -94,6 +94,13 @@ pub fn editor(ui: &mut Ui, t: &Theme, eq: &Eq, name: &str, heard: &str, color: C
     st.sel = st.sel.min(eq.bands.len().saturating_sub(1));
     {
         graph(ui, t, eq, &name, color, sample_rate as f32, st, out);
+        if let Some(v) = level(ui, t, eq.gain_db, if eq.on { color } else { t.dim }) {
+            let mut c = set(&name);
+            if let Command::SetEq { gain_db, .. } = &mut c {
+                *gain_db = Some(v);
+            }
+            out.push(c);
+        }
         // The bands, and the one picked.
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
@@ -190,6 +197,34 @@ fn band_text(b: &EqBand) -> String {
     format!("{} · {}{db} · Q {:.2}{}", b.kind.label(), hz_text(b.hz), b.q, if b.on { "" } else { " · off" })
 }
 
+/// The EQ's level out: a slider from −24 to +24 dB with 0 in the middle. Drag it, wheel
+/// over it for tenths, double-click for 0.
+fn level(ui: &mut Ui, t: &Theme, db: f32, color: Color32) -> Option<f32> {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::click_and_drag());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::ResizeHorizontal).on_hover_text("The level out of the EQ: slide it down to take back what the boosts added. Double-click for 0 dB.");
+    let p = ui.painter_at(rect);
+    p.text(Pos2::new(rect.left(), rect.center().y), egui::Align2::LEFT_CENTER, "LEVEL", fonts::semi(10.0), t.dim);
+    p.text(Pos2::new(rect.right(), rect.center().y), egui::Align2::RIGHT_CENTER, format!("{db:+.1} dB"), fonts::mono(11.0), if db.abs() >= 0.05 { t.bright } else { t.dim });
+    let row = egui::Rect::from_min_max(Pos2::new(rect.left() + 48.0, rect.top()), Pos2::new(rect.right() - 68.0, rect.bottom()));
+    let pos = (db + EQ_MAX_DB) / (2.0 * EQ_MAX_DB);
+    crate::fl::slider(&p, t, row, 0.5, pos.clamp(0.0, 1.0), color, 4.0, Vec2::new(10.0, 16.0));
+    let mut to = None;
+    if resp.double_clicked() {
+        to = Some(0.0);
+    } else if let (Some(m), true) = (resp.interact_pointer_pos(), resp.dragged() || resp.drag_started()) {
+        let v = (((m.x - row.left()) / row.width()).clamp(0.0, 1.0) * 2.0 - 1.0) * EQ_MAX_DB;
+        // It catches at 0.
+        to = Some(if v.abs() < 0.4 { 0.0 } else { (v * 10.0).round() / 10.0 });
+    } else if resp.hovered() {
+        let dy = ui.input(|i| i.smooth_scroll_delta.y);
+        if dy != 0.0 {
+            ui.input_mut(|i| i.smooth_scroll_delta.y = 0.0);
+            to = Some(((db + dy.signum() * 0.1) * 10.0).round() / 10.0);
+        }
+    }
+    to.map(|v| v.clamp(-EQ_MAX_DB, EQ_MAX_DB)).filter(|v| (v - db).abs() > 0.01)
+}
+
 /// Where a cut's or a notch's point stands, in dB, for its Q: a cut's is the height of its
 /// curve at the corner (−3 dB at the usual slope, a bump above 0), a notch's is 0 at Q 1.
 fn q_db(b: &EqBand) -> f32 {
@@ -238,7 +273,7 @@ fn graph(ui: &mut Ui, t: &Theme, eq: &Eq, name: &str, color: Color32, sr: f32, s
         }
     }
     // The curve: what the bands that are on add up to (dimmed while the EQ is off).
-    let shown = Eq { on: true, bands: eq.bands.clone() };
+    let shown = Eq { on: true, bands: eq.bands.clone(), gain_db: eq.gain_db };
     let coefs = dsp::eq_coefs(&shown, sr);
     let ink = if eq.on { color } else { t.dim };
     let steps = inner.width().max(2.0) as usize / 2;

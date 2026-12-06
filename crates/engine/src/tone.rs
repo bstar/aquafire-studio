@@ -6,7 +6,7 @@
 
 use serde::Serialize;
 use aquafire_studio_devices::{self as dev, CaptureInfo, Loaded, Swap, ToneHost, ToneParams, ToneProcessor};
-use aquafire_studio_model::eq::MAX_BANDS;
+use aquafire_studio_model::eq::{EQ_MAX_DB, MAX_BANDS};
 use aquafire_studio_model::tone::{self as mt, AMPS_DIR, CABS_DIR, Rig, StackKnob, Tone};
 use aquafire_studio_model::{BandKind, Eq, EqBand};
 use std::path::{Path, PathBuf};
@@ -623,6 +623,7 @@ fn clamp(t: &mut Tone) {
         c.input_db = c.input_db.clamp(-24.0, 24.0);
         c.output_db = c.output_db.clamp(-40.0, 24.0);
     }
+    t.eq.gain_db = t.eq.gain_db.clamp(-EQ_MAX_DB, EQ_MAX_DB);
     t.eq.bands.truncate(MAX_BANDS);
     for b in &mut t.eq.bands {
         *b = b.clamped();

@@ -29,6 +29,11 @@ impl Default for Coefs {
 impl Coefs {
     pub const IDENTITY: Coefs = Coefs { b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0 };
 
+    /// No filter, only a level change: so an EQ's level out runs (and draws) with its bands.
+    pub fn gain(db: f32) -> Coefs {
+        Coefs { b0: db_to_gain(db), ..Coefs::IDENTITY }
+    }
+
     fn norm(b0: f32, b1: f32, b2: f32, a0: f32, a1: f32, a2: f32) -> Coefs {
         Coefs { b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0 }
     }
@@ -275,7 +280,11 @@ mod tests {
 
 /// A track's parametric EQ as filters, one per band that changes the sound.
 pub fn eq_coefs(eq: &aquafire_studio_model::Eq, sr: f32) -> Vec<Coefs> {
-    eq.active_bands().map(|b| band_coefs(b, sr)).collect()
+    let mut out: Vec<Coefs> = eq.active_bands().map(|b| band_coefs(b, sr)).collect();
+    if eq.on && eq.has_gain() {
+        out.push(Coefs::gain(eq.gain_db));
+    }
+    out
 }
 
 /// The filter one band is.
@@ -317,6 +326,23 @@ mod eq_tests {
         }
     }
 
+    #[test]
+    fn an_eqs_level_turns_the_whole_of_it_down() {
+        let sr = 48_000.0;
+        let eq = Eq { on: true, bands: vec![EqBand::new(BandKind::Bell, 1000.0, 6.0)], gain_db: -4.0 };
+        let flat = Eq { gain_db: 0.0, ..eq.clone() };
+        let at = |e: &Eq, hz: f32| eq_coefs(e, sr).iter().map(|c| c.response_db(sr, hz)).sum::<f32>();
+        for hz in [60.0, 1000.0, 8000.0] {
+            assert!((at(&eq, hz) - at(&flat, hz) + 4.0).abs() < 0.001);
+        }
+        let mut x = vec![0.5f32; 64];
+        eq_run(&eq_coefs(&Eq { on: true, bands: Vec::new(), gain_db: -6.0 }, sr), &mut x);
+        assert!((x[40] - 0.5 * db_to_gain(-6.0)).abs() < 1e-6);
+        // Off, or at 0, it is not there.
+        assert!(eq_coefs(&Eq { on: false, ..eq.clone() }, sr).is_empty());
+        assert!(!Eq { on: true, bands: Vec::new(), gain_db: 0.0 }.active());
+    }
+
     fn level_db(x: &[f32]) -> f32 {
         gain_to_db((x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt() * std::f32::consts::SQRT_2)
     }
@@ -328,7 +354,7 @@ mod eq_tests {
     #[test]
     fn each_kind_of_band_does_what_it_says() {
         let sr = 48_000.0;
-        let eq = |b: EqBand| Eq { on: true, bands: vec![b] };
+        let eq = |b: EqBand| Eq { on: true, bands: vec![b], gain_db: 0.0 };
         let at = |e: &Eq, hz: f32| eq_coefs(e, sr).iter().map(|c| c.response_db(sr, hz)).sum::<f32>();
         let bell = eq(EqBand { q: 2.0, ..EqBand::new(BandKind::Bell, 1000.0, 6.0) });
         assert!((at(&bell, 1000.0) - 6.0).abs() < 0.05 && at(&bell, 100.0).abs() < 0.3 && at(&bell, 10_000.0).abs() < 0.3);

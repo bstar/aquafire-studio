@@ -111,23 +111,31 @@ pub struct Eq {
     pub on: bool,
     #[serde(default)]
     pub bands: Vec<EqBand>,
+    /// The level out of the EQ, dB (±[`EQ_MAX_DB`]): to take back what boosts added.
+    #[serde(default)]
+    pub gain_db: f32,
 }
 
 impl Default for Eq {
     fn default() -> Eq {
-        Eq { on: true, bands: Vec::new() }
+        Eq { on: true, bands: Vec::new(), gain_db: 0.0 }
     }
 }
 
 impl Eq {
     /// Nothing set at all: not worth saving.
     pub fn is_unset(&self) -> bool {
-        self.on && self.bands.is_empty()
+        self.on && self.bands.is_empty() && self.gain_db == 0.0
     }
 
     /// Whether it changes the sound.
     pub fn active(&self) -> bool {
-        self.on && self.bands.iter().any(|b| b.active())
+        self.on && (self.bands.iter().any(|b| b.active()) || self.has_gain())
+    }
+
+    /// Whether its level out is off 0 dB.
+    pub fn has_gain(&self) -> bool {
+        self.gain_db.abs() >= 0.05
     }
 
     /// The bands that change the sound, in order.
@@ -139,6 +147,9 @@ impl Eq {
     pub fn sound_key(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
+        if self.on && self.has_gain() {
+            self.gain_db.to_bits().hash(&mut h);
+        }
         for b in self.active_bands() {
             b.kind.hash(&mut h);
             b.hz.to_bits().hash(&mut h);
@@ -169,12 +180,13 @@ impl Eq {
     /// In a few words, for a status line: "3 bands", "off", "flat".
     pub fn summary(&self) -> String {
         let n = self.bands.iter().filter(|b| b.active()).count();
-        if n == 0 {
+        let level = if self.has_gain() { format!(" · level {:+.1} dB", self.gain_db) } else { String::new() };
+        if n == 0 && level.is_empty() {
             "flat".into()
-        } else if !self.on {
-            format!("off · {n} band{}", if n == 1 { "" } else { "s" })
+        } else if n == 0 {
+            format!("{}no bands{level}", if self.on { "" } else { "off · " })
         } else {
-            format!("{n} band{}", if n == 1 { "" } else { "s" })
+            format!("{}{n} band{}{level}", if self.on { "" } else { "off · " }, if n == 1 { "" } else { "s" })
         }
     }
 }

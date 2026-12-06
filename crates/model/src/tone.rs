@@ -195,7 +195,7 @@ pub fn amp_stack() -> Vec<EqBand> {
 }
 
 fn tone_eq_default() -> Eq {
-    Eq { on: true, bands: amp_stack() }
+    Eq { on: true, bands: amp_stack(), gain_db: 0.0 }
 }
 
 /// An amp-style knob over the tone's parametric EQ: each moves the first band of its kind,
@@ -294,6 +294,7 @@ fn tone_eq<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Eq, D::Error> {
     struct File {
         on: Option<bool>,
         bands: Option<Vec<EqBand>>,
+        gain_db: f32,
         low_cut_hz: Option<f32>,
         bass_db: Option<f32>,
         mid_db: Option<f32>,
@@ -302,7 +303,8 @@ fn tone_eq<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Eq, D::Error> {
         high_cut_hz: Option<f32>,
     }
     let f = File::deserialize(d)?;
-    let mut eq = Eq { on: f.on.unwrap_or(true), bands: f.bands.clone().unwrap_or_else(amp_stack) };
+    let level = if f.gain_db.is_finite() { f.gain_db.clamp(-crate::eq::EQ_MAX_DB, crate::eq::EQ_MAX_DB) } else { 0.0 };
+    let mut eq = Eq { on: f.on.unwrap_or(true), bands: f.bands.clone().unwrap_or_else(amp_stack), gain_db: level };
     if f.bands.is_none() {
         for (knob, v, lo, hi) in [
             (StackKnob::LowCut, f.low_cut_hz, 20.0, 500.0),
@@ -518,7 +520,7 @@ mod tests {
 
     #[test]
     fn the_amp_knobs_move_their_bands_and_add_missing_ones() {
-        let mut eq = Eq { on: true, bands: vec![EqBand::new(BandKind::Bell, 2000.0, 3.0), EqBand::new(BandKind::HighCut, 8000.0, 0.0)] };
+        let mut eq = Eq { on: true, bands: vec![EqBand::new(BandKind::Bell, 2000.0, 3.0), EqBand::new(BandKind::HighCut, 8000.0, 0.0)], gain_db: 0.0 };
         assert_eq!(StackKnob::Bass.get(&eq), None);
         StackKnob::Bass.set(&mut eq, 4.0).unwrap();
         StackKnob::LowCut.set(&mut eq, 90.0).unwrap();

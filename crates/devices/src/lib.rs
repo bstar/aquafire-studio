@@ -177,7 +177,8 @@ pub struct ToneParams {
     pub amp: SlotParams,
     pub dc: f32,
     pub eq_on: bool,
-    pub eq: [Coefs; MAX_BANDS],
+    /// The bands, then the EQ's level out.
+    pub eq: [Coefs; MAX_BANDS + 1],
     pub cab_on: bool,
     pub cab_a: f32,
     pub cab_b: f32,
@@ -262,7 +263,10 @@ impl ToneParams {
             eq_on: e.on,
             eq: {
                 // Each band keeps its place, so its filter keeps its state as others change.
-                let mut eq = [Coefs::IDENTITY; MAX_BANDS];
+                let mut eq = [Coefs::IDENTITY; MAX_BANDS + 1];
+                if e.has_gain() {
+                    eq[MAX_BANDS] = Coefs::gain(e.gain_db);
+                }
                 for (c, b) in eq.iter_mut().zip(&e.bands) {
                     if b.active() {
                         *c = dsp::band_coefs(&aquafire_studio_model::EqBand { hz: b.hz.min(sr * 0.45), ..*b }, sr);
@@ -387,7 +391,7 @@ pub struct ToneProcessor {
     comp: Compressor,
     phaser: Phaser,
     boost: [Biquad; 2],
-    eq: [Biquad; MAX_BANDS],
+    eq: [Biquad; MAX_BANDS + 1],
     dc: [DcBlock; 2],
     spread: Spreader,
     delay: Delay,

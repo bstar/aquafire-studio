@@ -206,9 +206,12 @@ fn set(path: &str, v: serde_json::Value) -> Action {
 
 /// What the EQ editor asks for (`set_eq` on "tone"), as the tone's own setting.
 fn eq_action(c: &Command) -> Option<Action> {
-    let Command::SetEq { on, band, kind, hz, db, q, band_on, remove, clear, .. } = c else {
+    let Command::SetEq { on, gain_db, band, kind, hz, db, q, band_on, remove, clear, .. } = c else {
         return None;
     };
+    if let Some(v) = gain_db {
+        return Some(set("eq.gain_db", num(*v)));
+    }
     if *clear {
         return Some(set("eq.bands", json!([])));
     }
@@ -875,7 +878,8 @@ fn editor(ui: &mut Ui, st: &mut State, v: &View, out: &mut Vec<Action>, b: Block
                 let mut cmds = Vec::new();
                 crate::eq::editor(ui, t, &tn.eq, "tone", "Heard as you play, and on the track's recorded guitar.", col, v.sample_rate, &mut st.eq, &mut cmds);
                 out.extend(cmds.iter().filter_map(eq_action));
-                if tn.eq.bands != amp_stack() && widgets::pill_small(ui, t, "Back to the amp's five").on_hover_text("Low cut, bass, middle, treble and high cut, all flat").clicked() {
+                if (tn.eq.bands != amp_stack() || tn.eq.gain_db != 0.0) && widgets::pill_small(ui, t, "Back to the amp's five").on_hover_text("Low cut, bass, middle, treble and high cut, all flat, and the level at 0").clicked() {
+                    out.push(set("eq.gain_db", json!(0.0)));
                     out.push(set("eq.bands", serde_json::to_value(amp_stack()).unwrap_or_default()));
                 }
             }

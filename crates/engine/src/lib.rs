@@ -333,11 +333,14 @@ pub enum Command {
     /// before its fader. Up to 8 bands. `on` switches the whole EQ. `bands` replaces them all.
     /// Or one band: `band` is its number (1-based; one past the last adds a band), with any of
     /// `kind` (low_cut, low_shelf, bell, high_shelf, high_cut, notch), `hz` 20–20000, `db` ±24,
-    /// `q` 0.1–20, `band_on`; `remove` takes it out. `clear` removes every band.
+    /// `q` 0.1–20, `band_on`; `remove` takes it out. `clear` removes every band. `gain_db` (±24)
+    /// is the level out of the whole EQ.
     SetEq {
         track: String,
         #[serde(default)]
         on: Option<bool>,
+        #[serde(default)]
+        gain_db: Option<f32>,
         #[serde(default)]
         bands: Option<Vec<aquafire_studio_model::EqBand>>,
         #[serde(default)]
@@ -2174,7 +2177,8 @@ impl Engine {
                             Command::SetMasterCompressor { on: None, threshold_db, ratio, attack_ms, release_ms, makeup_db } => Some(format!("master:comp:{}{}{}{}{}", threshold_db.is_some(), ratio.is_some(), attack_ms.is_some(), release_ms.is_some(), makeup_db.is_some())),
                             Command::SetMasterLimiter { on: None, push_db, ceiling_db, release_ms } => Some(format!("master:lim:{}{}{}", push_db.is_some(), ceiling_db.is_some(), release_ms.is_some())),
                             Command::SetTape { track, on: None, drive, saturation, bias, speed_ips: None, warmth, wow, flutter, hiss, mix, level_db, reset: false } => Some(format!("tape:{}:{}{}{}{}{}{}{}{}{}", track.to_lowercase(), drive.is_some(), saturation.is_some(), bias.is_some(), warmth.is_some(), wow.is_some(), flutter.is_some(), hiss.is_some(), mix.is_some(), level_db.is_some())),
-                            Command::SetEq { track, on: None, bands: None, band: Some(b), kind: None, band_on: None, remove: false, clear: false, .. } => Some(format!("eq:{}:{b}", track.to_lowercase())),
+                            Command::SetEq { track, on: None, gain_db: Some(_), bands: None, band: None, remove: false, clear: false, .. } => Some(format!("eq:{}:level", track.to_lowercase())),
+                            Command::SetEq { track, on: None, gain_db: None, bands: None, band: Some(b), kind: None, band_on: None, remove: false, clear: false, .. } => Some(format!("eq:{}:{b}", track.to_lowercase())),
                             Command::SetDrumReverb { track, kind: None, amount, decay_s, predelay_ms, tone } => Some(format!("dverb:{}:{}{}{}{}", track.to_lowercase(), amount.is_some(), decay_s.is_some(), predelay_ms.is_some(), tone.is_some())),
                             Command::SetDrumShape { track, part, attack, sustain, ring_hz, ring_db, send, gate, squeeze } => Some(format!("dshape:{}:{}:{}{}{}{}{}{}{}", track.to_lowercase(), part.to_lowercase(), attack.is_some(), sustain.is_some(), ring_hz.is_some(), ring_db.is_some(), send.is_some(), gate.is_some(), squeeze.is_some())),
                             Command::SetKitMic { track, mic, level, mute: None, solo: None, flip: None, pan, model: None, distance: None, position: None } if level.is_some() != pan.is_some() => Some(format!("dmic:{}:{}:{}", track.to_lowercase(), mic.to_lowercase(), pan.is_some())),
@@ -2551,7 +2555,7 @@ impl Engine {
                 })?;
                 format!("{name} {db:+.1} dB")
             }
-            Command::SetEq { track, on, bands, band, kind, hz, db, q, band_on, remove, clear } => {
+            Command::SetEq { track, on, gain_db, bands, band, kind, hz, db, q, band_on, remove, clear } => {
                 use aquafire_studio_model::{BandKind, EqBand, eq::MAX_BANDS};
                 let kind = match kind {
                     Some(k) => Some(BandKind::parse(k).ok_or_else(|| Error::Invalid(format!("no band kind called {k}: low_cut, low_shelf, bell, high_shelf, high_cut, notch")))?),
@@ -2572,12 +2576,16 @@ impl Engine {
                     };
                     if *clear {
                         eq.bands.clear();
+                        eq.gain_db = 0.0;
                     }
                     if let Some(b) = bands {
                         eq.bands = b.iter().map(|b| b.clamped()).collect();
                     }
                     if let Some(v) = on {
                         eq.on = *v;
+                    }
+                    if let Some(v) = gain_db.filter(|v| v.is_finite()) {
+                        eq.gain_db = v.clamp(-aquafire_studio_model::eq::EQ_MAX_DB, aquafire_studio_model::eq::EQ_MAX_DB);
                     }
                     if let Some(n) = band {
                         let n = *n;
@@ -6401,7 +6409,7 @@ mod tests {
         let src = Arc::new(project::Audio { sample_rate: 48_000, channels: vec![tone] });
         e.audio.insert(0, src.clone());
         let rms = |a: &Audio| (a.channels[0][24_000..].iter().map(|v| v * v).sum::<f32>() / 24_000.0).sqrt();
-        let set = |band: Option<usize>, kind: Option<&str>, hz: Option<f32>, on: Option<bool>| Command::SetEq { track: "bass".into(), on, bands: None, band, kind: kind.map(String::from), hz, db: None, q: None, band_on: None, remove: false, clear: false };
+        let set = |band: Option<usize>, kind: Option<&str>, hz: Option<f32>, on: Option<bool>| Command::SetEq { track: "bass".into(), on, gain_db: None, bands: None, band, kind: kind.map(String::from), hz, db: None, q: None, band_on: None, remove: false, clear: false };
         assert_eq!(e.execute(set(Some(1), Some("low_cut"), Some(1000.0), None), Who::You).unwrap(), "Bass EQ: 1 band");
         assert!(e.execute(set(Some(3), None, Some(1000.0), None), Who::You).is_err(), "bands are added one at a time");
         // A bounce waits for it.
@@ -6444,7 +6452,7 @@ mod tests {
         e.audio.insert(0, src.clone());
         e.publish();
         assert!(e.render.load().live_strips.is_empty(), "nothing to run: the track has no stack");
-        let cut = |hz: f32| Command::SetEq { track: "bass".into(), on: None, bands: None, band: Some(1), kind: Some("low_cut".into()), hz: Some(hz), db: None, q: None, band_on: None, remove: false, clear: false };
+        let cut = |hz: f32| Command::SetEq { track: "bass".into(), on: None, gain_db: None, bands: None, band: Some(1), kind: Some("low_cut".into()), hz: Some(hz), db: None, q: None, band_on: None, remove: false, clear: false };
         let heard = |e: &Engine| {
             let state = e.render.load_full();
             let t = render::Transport::default();
