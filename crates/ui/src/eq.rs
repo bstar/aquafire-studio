@@ -181,13 +181,24 @@ pub fn editor(ui: &mut Ui, t: &Theme, eq: &Eq, name: &str, heard: &str, color: C
                 }
             });
         });
-        ui.label(RichText::new(format!("Drag a point · wheel on it for width · double-click adds · right-click removes. {heard}")).font(fonts::ui(11.0)).color(t.dim));
+        ui.label(RichText::new(format!("Drag a point (up and down is gain; on a cut or notch, its Q) · wheel on it for width · double-click adds · right-click removes. {heard}")).font(fonts::ui(11.0)).color(t.dim));
     }
 }
 
 fn band_text(b: &EqBand) -> String {
     let db = if b.kind.has_gain() { format!(" {:+.1} dB", b.db) } else { String::new() };
     format!("{} · {}{db} · Q {:.2}{}", b.kind.label(), hz_text(b.hz), b.q, if b.on { "" } else { " · off" })
+}
+
+/// Where a cut's or a notch's point stands, in dB, for its Q: a cut's is the height of its
+/// curve at the corner (−3 dB at the usual slope, a bump above 0), a notch's is 0 at Q 1.
+fn q_db(b: &EqBand) -> f32 {
+    (20.0 * b.q.max(EQ_MIN_Q).log10()).clamp(-EQ_MAX_DB, EQ_MAX_DB)
+}
+
+/// The Q that puts such a point at `db`.
+fn q_at(db: f32) -> f32 {
+    10f32.powf(db / 20.0).clamp(EQ_MIN_Q, EQ_MAX_Q)
 }
 
 /// The command that adds band number `at + 1`.
@@ -242,8 +253,9 @@ fn graph(ui: &mut Ui, t: &Theme, eq: &Eq, name: &str, color: Color32, sr: f32, s
         p.add(egui::Shape::convex_polygon(vec![w[0], w[1], Pos2::new(w[1].x, zero), Pos2::new(w[0].x, zero)], ink.gamma_multiply(0.12), Stroke::NONE));
     }
     p.add(egui::Shape::line(pts, Stroke::new(2.0, ink)));
-    // A point per band: on the curve's own gain for a bell or shelf, on the 0 line otherwise.
-    let node = |b: &EqBand| Pos2::new(x_of(b.hz), y_of(if b.kind.has_gain() { b.db } else { 0.0 }));
+    // A point per band: at its gain for a bell or shelf; a cut's sits on the curve at its
+    // corner and a notch's by its width, so up and down is their Q.
+    let node = |b: &EqBand| Pos2::new(x_of(b.hz), y_of(if b.kind.has_gain() { b.db } else { q_db(b) }));
     let pointer = resp.hover_pos().or_else(|| resp.interact_pointer_pos());
     let near = pointer.and_then(|m| eq.bands.iter().enumerate().map(|(i, b)| (i, node(b).distance(m))).filter(|(_, d)| *d < 14.0).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i));
     for (i, b) in eq.bands.iter().enumerate() {
@@ -265,11 +277,14 @@ fn graph(ui: &mut Ui, t: &Theme, eq: &Eq, name: &str, color: Color32, sr: f32, s
         && let Some(b) = eq.bands.get(i)
     {
         let (f, g) = (hz_at(m.x), db_at(m.y));
-        if (f / b.hz - 1.0).abs() > 0.002 || (b.kind.has_gain() && (g - b.db).abs() > 0.05) {
+        let nq = q_at(g);
+        let moved = if b.kind.has_gain() { (g - b.db).abs() > 0.05 } else { (nq / b.q - 1.0).abs() > 0.01 };
+        if (f / b.hz - 1.0).abs() > 0.002 || moved {
             let mut c = set(name);
-            if let Command::SetEq { band, hz, db, .. } = &mut c {
+            if let Command::SetEq { band, hz, db, q, .. } = &mut c {
                 (*band, *hz) = (Some(i + 1), Some(f));
                 *db = b.kind.has_gain().then_some(g);
+                *q = (!b.kind.has_gain()).then_some(nq);
             }
             out.push(c);
         }
