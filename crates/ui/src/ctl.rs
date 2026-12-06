@@ -20,6 +20,7 @@ fn mode_key(label: &str, mode: crate::Mode) -> String {
 pub(crate) enum UiCmd {
     Mode { mode: String },
     SelectTrack { track: Option<Value> },
+    Producer { track: Option<Value> },
     SelectGroup { group: Option<Value> },
     Select { track: Value, from: Pos, to: Option<Pos> },
     ClearSelection,
@@ -220,6 +221,18 @@ impl App {
             UiCmd::Mode { mode } => {
                 let i = MODES.iter().position(|(n, m)| n.eq_ignore_ascii_case(mode.trim()) || mode_key(n, *m).eq_ignore_ascii_case(mode.trim()) || (*m == crate::Mode::Tone && mode.trim().eq_ignore_ascii_case("selected track")) || (*m == crate::Mode::Chat && mode.trim().eq_ignore_ascii_case("chat"))).ok_or_else(|| format!("no mode called {mode:?}: tone (the Sound tab), arrange, practice, record, mix or chat"))?;
                 self.mode = MODES[i].1;
+            }
+            UiCmd::Producer { track } => {
+                let id = track.as_ref().map(|t| self.track_named(t)).transpose()?;
+                let song = self.snap.song.clone().ok_or("no song is open")?;
+                if let Some(id) = id
+                    && !song.track(id).is_some_and(crate::producer::gradable)
+                {
+                    return Err("the producer works on a recorded track with takes, or on the whole song (no track)".into());
+                }
+                self.producer.sync(self.snap.song_dir.as_deref(), &song, self.selected_track);
+                self.producer.scope = id;
+                self.show_chat(true);
             }
             UiCmd::SelectTrack { track } => {
                 self.selected_group = None;
@@ -710,6 +723,7 @@ impl App {
                 "inputs": self.audio.inputs().iter().map(|d| d.name.clone()).collect::<Vec<_>>(),
                 "error": st.error,
             },
+            "producer": self.snap.song.as_deref().map(|s| json!({ "song": s.name, "track": self.producer.track(s).map(|t| t.name.clone()), "working_on": self.producer.about(s) })),
             "assistant": {
                 "busy": self.chat_busy(),
                 "queued": self.chat_queue.iter().collect::<Vec<_>>(),

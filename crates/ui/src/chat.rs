@@ -272,6 +272,8 @@ pub struct View<'a> {
     pub backend: &'a str,
     /// The model in use, when it can be chosen (Claude): the header's label is then a menu.
     pub model: Option<&'a str>,
+    /// What the producer is on ("Rhythm L in Song"), said in the empty input.
+    pub about: &'a str,
 }
 
 const INPUT_H: f32 = 72.0;
@@ -429,7 +431,7 @@ fn input_box(ui: &mut Ui, v: &View, input_rect: egui::Rect, input: &mut String, 
                     ui.add(
                         egui::TextEdit::multiline(input)
                             .id(id)
-                            .hint_text(RichText::new(if v.busy { "Working… Enter queues your next message" } else { "Say what you want…  (Enter sends, Shift+Enter for a new line, ↑ for earlier requests)" }).color(t.dim))
+                            .hint_text(RichText::new(if v.busy { "Working… Enter queues your next message".to_string() } else if v.about.is_empty() { "Say what you want…  (Enter sends, Shift+Enter for a new line, ↑ for earlier requests)".to_string() } else { format!("Ask the producer about {}…  (Enter sends, Shift+Enter for a new line)", v.about) }).color(t.dim))
                             .font(fonts::ui(13.0))
                             .text_color(t.lt)
                             .frame(egui::Frame::NONE)

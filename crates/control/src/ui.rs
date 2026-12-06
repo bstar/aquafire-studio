@@ -59,6 +59,7 @@ pub const COMMANDS: &[Spec] = &[
     s("Settings", "input", &["port"], "Guitar input port (from app_state's audio.inputs). Not while recording.", r#"{"cmd":"input","port":"capture_FL"}"#),
     s("Settings", "reset_glitches", &[], "Reset the glitch (xrun) counter.", r#"{"cmd":"reset_glitches"}"#),
     // Assistant
+    s("Assistant", "producer", &["track?"], "Show the Producer tab on one recorded track of the open song (its takes, grades and critiques), or with no track on the whole song (every recorded track side by side). Requests typed there are taken as about that (`state`: producer).", r#"{"cmd":"producer","track":"Rhythm L"}"#),
     s("Assistant", "chat_send", &["text"], "Ask the producer (the assistant), as if typed into the Producer tab. While it is working the message is queued and asked when it finishes (`state`: assistant.queued).", r#"{"cmd":"chat_send","text":"loop the chorus"}"#),
     s("Assistant", "assistant_model", &["model"], "The model the assistant runs on, from the next message: fable (the default, the most capable), opus, sonnet or haiku. Remembered. `state` shows it as assistant.model.", r#"{"cmd":"assistant_model","model":"fable"}"#),
     s("Assistant", "chat_stop", &[], "Stop the assistant's turn. Queued messages go back into the input.", r#"{"cmd":"chat_stop"}"#),

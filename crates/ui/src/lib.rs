@@ -1299,6 +1299,12 @@ impl App {
         };
         let picked = self.selected_track.and_then(|id| self.snap.song.as_deref().and_then(|s| s.track(id))).map(|t| format!("the track {} (its card is open)", t.name));
         let picked = picked.or_else(|| self.selected_group.and_then(|id| self.snap.song.as_deref().and_then(|s| s.group(id))).map(|g| format!("the group {} (its card is open)", g.name)));
+        // In the Producer tab the scope is said first: questions are about it unless they name something else.
+        let scope = (self.mode == Mode::Chat).then(|| self.snap.song.as_deref().map(|s| format!("the Producer tab is working on {}: take the request as about that unless it names something else", self.producer.about(s)))).flatten();
+        let picked = match (scope, picked) {
+            (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+            (a, b) => a.or(b),
+        };
         let sel = match (sel, picked) {
             (Some(a), Some(b)) => Some(format!("{a}; also {b}")),
             (a, b) => a.or(b),
@@ -2909,35 +2915,38 @@ impl App {
         let (content_h, bottoms): (f32, Vec<f32>) = ui.data(|d| d.get_temp(layout_id)).unwrap_or((f32::INFINITY, Vec::new()));
         // The Chat tab is the conversation over the whole column; no other tab shows it.
         if self.mode == Mode::Chat {
-        // The grading card heads the tab when the song has recorded takes.
+        // The producer's card heads the tab: the song, and the whole song or one track of it.
         let mut area = area;
-        if let Some(song) = self.snap.song.clone()
-            && let Some(tr) = producer::track_for(&song, self.selected_track)
-        {
-            let list_h = (area.height() * 0.42 - 110.0).max(140.0);
-            let grading = self.busy.as_deref() == Some(GRADING);
-            let top = ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| producer::panel(ui, &t, &song, tr, list_h, grading, &mut self.producer));
-            area.min.y = (top.response.rect.bottom() + 8.0).min(area.bottom() - 160.0);
-            for a in top.inner {
-                match a {
-                    producer::Action::Run(c) => self.quick(c),
-                    producer::Action::Grade(c) => self.run(vec![(c, Who::You)], GRADING),
-                    producer::Action::Locate(bar) => self.quick(Command::Locate { bar: bar.into() }),
-                    producer::Action::Ask(q) => self.ask(q),
-                    producer::Action::Pick(id) => {
-                        self.selected_group = None;
-                        self.selected_track = Some(id);
+        let mut about = String::new();
+        let mut on_track = false;
+        if let Some(song) = self.snap.song.clone() {
+            self.producer.sync(self.snap.song_dir.as_deref(), &song, self.selected_track);
+            if song.tracks.iter().any(producer::gradable) {
+                let list_h = (area.height() * 0.42 - 150.0).max(120.0);
+                let grading = self.busy.as_deref() == Some(GRADING);
+                let top = ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| producer::panel(ui, &t, &song, list_h, grading, &mut self.producer));
+                area.min.y = (top.response.rect.bottom() + 8.0).min(area.bottom() - 160.0);
+                for a in top.inner {
+                    match a {
+                        producer::Action::Run(c) => self.quick(c),
+                        producer::Action::Grade(c) => self.run(vec![(c, Who::You)], GRADING),
+                        producer::Action::GradeAll(cs) => self.run(cs.into_iter().map(|c| (c, Who::You)).collect(), GRADING),
+                        producer::Action::Locate(bar) => self.quick(Command::Locate { bar: bar.into() }),
+                        producer::Action::Ask(q) => self.ask(q),
+                        producer::Action::Pick(id) => self.producer.scope = id,
                     }
                 }
             }
+            about = self.producer.about(&song);
+            on_track = self.producer.track(&song).is_some();
         }
-        let suggestions: &[&str] = if self.snap.song.is_none() { &["Import a song", "What can you do?"] } else { &["Name the sections", "What's in the chorus?", "Loop the solo"] };
+        let suggestions: &[&str] = if self.snap.song.is_none() { &["Import a song", "What can you do?"] } else if on_track { &["Which take is best?", "What should I work on?", "Loop the weakest bars"] } else { &["Name the sections", "What's in the chorus?", "Loop the solo"] };
         let backend = match self.ai.backend {
             aquafire_studio_ai::Backend::Claude => format!("Claude · {}", self.ai.model.as_deref().map(aquafire_studio_ai::model_name).unwrap_or("default")),
             aquafire_studio_ai::Backend::Codex => "Codex (one-shot)".to_string(),
         };
         let queued: Vec<String> = self.chat_queue.iter().cloned().collect();
-        let view = chat::View { t: &t, chat: &self.chat, busy: self.chat_busy(), queued: &queued, can_undo_last: self.can_undo_last_turn(), suggestions, backend: &backend, model: (self.ai.backend == aquafire_studio_ai::Backend::Claude).then(|| self.ai.model.as_deref().unwrap_or_default()) };
+        let view = chat::View { t: &t, chat: &self.chat, busy: self.chat_busy(), queued: &queued, can_undo_last: self.can_undo_last_turn(), suggestions, about: &about, backend: &backend, model: (self.ai.backend == aquafire_studio_ai::Backend::Claude).then(|| self.ai.model.as_deref().unwrap_or_default()) };
         let chat_acts = chat::panel(ui, area, &view, &mut self.chat_input, true);
         for a in chat_acts {
             match a {
