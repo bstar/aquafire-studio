@@ -443,7 +443,7 @@ pub fn card_ui(ui: &mut Ui, v: &View, st: &mut State, in_sound: bool) -> Vec<Act
 
     // Notes: the part it plays.
     let n = tr.notes().len();
-    if !in_sound {
+    {
         card(ui, t, |ui| {
             ui.horizontal(|ui| {
                 widgets::card_fold(ui, t, "Notes", true);
