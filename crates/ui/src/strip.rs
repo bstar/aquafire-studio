@@ -37,7 +37,8 @@ fn reverb() -> Command {
 /// The lowest the send knob goes before it is off.
 const SEND_MIN: f32 = -40.0;
 
-/// `sound`: the Sound tab's card (the compressor); otherwise the Mix tab's (reverb send, volume line).
+/// `sound`: the Sound tab's card (the compressor; for a MIDI track the level and reverb too);
+/// otherwise the Mix tab's (level, reverb send, volume line).
 pub fn cards(ui: &mut Ui, v: &View, sound: bool) -> Vec<Action> {
     let (t, tr) = (v.t, v.track);
     let mut out = Vec::new();
@@ -107,12 +108,15 @@ pub fn cards(ui: &mut Ui, v: &View, sound: bool) -> Vec<Action> {
         ui.add_space(crate::CARD_GAP);
     }
 
-    // ── Level: the track's fader and pan ──
+    // ── Level: the track's fader, pan and spread ──
+    // A keyboard or drum track's sound is shaped in one place: these show in Sound too.
+    let in_sound = sound;
+    let sound = sound && !tr.is_midi();
     if !sound {
         card(ui, t, |ui| {
             ui.horizontal(|ui| {
                 widgets::card_fold(ui, t, "Level", true);
-                ui.label(RichText::new(format!("{:+.1} dB · pan {}", tr.gain_db, aquafire_studio_model::pan_label(tr.pan)).replace('-', "−")).font(fonts::ui(12.0)).color(t.dim));
+                ui.label(RichText::new(format!("{:+.1} dB · pan {}{}", tr.gain_db, aquafire_studio_model::pan_label(tr.pan), if tr.strip.spread > 0.0 { format!(" · spread {:.0}%", tr.strip.spread * 100.0) } else { String::new() }).replace('-', "−")).font(fonts::ui(12.0)).color(t.dim));
             });
             if widgets::folded(ui) {
                 return;
@@ -123,6 +127,12 @@ pub fn cards(ui: &mut Ui, v: &View, sound: bool) -> Vec<Action> {
                 }
                 if let Some(pan) = knob(ui, t, "Pan", tr.pan, -1.0, 1.0, 0.0, &aquafire_studio_model::pan_label(tr.pan), v.color) {
                     out.push(Action::Run(Command::SetPan { track: name.clone(), pan }));
+                }
+                let spread = (tr.strip.spread * 100.0).round();
+                if let Some(x) = knob(ui, t, "Spread", spread, 0.0, 100.0, 0.0, &if spread > 0.0 { format!("{spread:.0}%") } else { "off".into() }, if spread > 0.0 { v.color } else { t.dim })
+                    && x.round() != spread
+                {
+                    out.push(Action::Run(Command::SetSpread { track: name.clone(), percent: x.round() }));
                 }
             });
         });
@@ -214,7 +224,7 @@ pub fn cards(ui: &mut Ui, v: &View, sound: bool) -> Vec<Action> {
 
     // ── Volume line ──
     let rides = &tr.strip.rides;
-    if !sound {
+    if !in_sound {
         card(ui, t, |ui| {
             ui.horizontal(|ui| {
                 widgets::card_fold(ui, t, "Volume line", true);

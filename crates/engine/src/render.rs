@@ -104,8 +104,10 @@ pub struct RenderMidi {
     pub eq: aquafire_studio_model::Eq,
     /// The track's tape machine, for an offline render.
     pub tape: aquafire_studio_model::Tape,
-    /// Its compressor and reverb send, for an offline render.
+    /// Its compressor, spread and reverb send, for an offline render.
     pub post: crate::eq::Post,
+    /// Its stack while its instrument plays live: after the instrument, before the fader.
+    pub strip: Option<crate::strip::Attached>,
 }
 
 impl RenderMidi {
@@ -202,6 +204,14 @@ fn play_midi(state: &RenderState, transport: &Transport, left: &mut [f32], right
         }
         let (l, r) = (&mut live.l[..n], &mut live.r[..n]);
         live.inst.run(&live.events, l, r);
+        if let Some(s) = &m.strip
+            && let Ok(mut run) = s.run.slot.try_lock()
+        {
+            run.enter(s.epoch);
+            for (a, b) in l.chunks_mut(1024).zip(r.chunks_mut(1024)) {
+                run.process(&s.params, false, a, b);
+            }
+        }
         if m.gain > 0.0 {
             let (gl, gr) = (m.gain * m.pan[0], m.gain * m.pan[1]);
             // Its ride follows the song: where this block plays from, or the playhead.

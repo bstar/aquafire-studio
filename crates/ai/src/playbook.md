@@ -81,6 +81,7 @@ Sections need not cover the song. To give an uncovered stretch a section, use ad
 ## An uneven track (compressor) and a dry one (reverb)
 
 - set_compressor evens a track out: a vocal that jumps out or gets lost, a bass with some notes louder, a clean guitar. Start with threshold_db -18, ratio 3, attack_ms 10, release_ms 150 and lower the threshold until the loud parts come down 3–6 dB; add makeup_db to bring the level back. Slower attack (30) keeps the punch of picked notes and drum hits. High-gain guitars are already compressed by the amp: leave them.
+- Width: set_spread (percent 0–100) makes a track wider and stays the same in mono; it works on a mono synth patch too. 20–40 for pads and keyboards; leave bass, kick and lead vocal at 0. Keyboard and drum tracks take set_send, set_spread, EQ and compressor like any track.
 - Reverb: the song has one reverb (set_reverb) and each track sends to it (set_send), so everything sits in the same room. A vocal: plate or hall, decay_s 1.8–2.5, predelay_ms 30–60 so the words stay up front, send -14 to -10. A guitar solo: hall, send -12. Rhythm guitars and bass: little or none. Darker ("tone" 0.3) sits behind the mix, brighter stands out.
 - Set the reverb once for the song, then give each track its own send. level_db turns all of it up or down at once.
 - A drum part has its own reverb inside the kit (set_drum_mix); send it to the song's reverb only for a shared room.

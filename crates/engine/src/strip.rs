@@ -77,6 +77,8 @@ pub struct SendParams {
 pub struct Params {
     pub stages: [StageParams; 2],
     pub send: Option<SendParams>,
+    /// How wide the track is made, 0 to 1.
+    pub spread: f32,
 }
 
 impl Params {
@@ -84,7 +86,7 @@ impl Params {
         let group = c.group.as_ref().map(|g| StageParams::of(&g.tape, &g.eq, &g.comp, sample_rate)).unwrap_or_default();
         let own = StageParams::of(&c.tape, &c.eq, &c.post.comp, sample_rate);
         let send = c.post.send.as_ref().map(|(send, r)| SendParams { kind: r.kind.index(), decay_s: r.decay_s, pre_ms: r.predelay_ms, tone: r.tone, gain: send * 10f32.powf(r.level_db / 20.0) });
-        Params { stages: [group, own], send }
+        Params { stages: [group, own], send, spread: c.post.spread }
     }
 }
 
@@ -201,6 +203,7 @@ pub(crate) struct StripRun {
     stages: [StageRun; 2],
     verb: SendReverb,
     verb_set: Option<SendParams>,
+    spread: crate::eq::Spread,
     /// How much of the live sound is in (0 or less = the kept audio plays, 1 = all live).
     pub w: f32,
     epoch: u32,
@@ -238,6 +241,9 @@ impl StripRun {
                 Some(false) => self.w = self.w.min(0.0),
                 None => {}
             }
+        }
+        if p.spread > 0.0 {
+            self.spread.run(p.spread, l, r);
         }
         if let Some(s) = p.send {
             if self.verb_set != Some(s) {
@@ -314,7 +320,7 @@ pub(crate) struct StripLive {
 
 impl StripLive {
     pub fn new(sample_rate: u32) -> StripLive {
-        let run = StripRun { stages: [StageRun::new(sample_rate), StageRun::new(sample_rate)], verb: SendReverb::new(sample_rate as f32, 0, 1.0, 0.0, 0.5, 0.0), verb_set: None, w: 0.0, epoch: 0, sample_rate };
+        let run = StripRun { stages: [StageRun::new(sample_rate), StageRun::new(sample_rate)], verb: SendReverb::new(sample_rate as f32, 0, 1.0, 0.0, 0.5, 0.0), spread: crate::eq::Spread::new(sample_rate), verb_set: None, w: 0.0, epoch: 0, sample_rate };
         StripLive { run: Arc::new(LiveStrip { slot: Mutex::new(run) }), building: [None, None], has: [false; 2], failed: false, sample_rate, epoch: 0, live: false, leaving: None, used: Instant::now() }
     }
 
@@ -420,7 +426,7 @@ mod tests {
             group: Some(Stage { tape: Tape::default(), eq: eq(800.0, 6.0), comp }),
             tape: Tape::default(),
             eq: eq(3000.0, -9.0),
-            post: Post { comp, send: Some((0.5, Reverb::default().clamped())) },
+            post: Post { comp, send: Some((0.5, Reverb::default().clamped())), spread: 0.0 },
         };
         let want = crate::eq::run(&src, &chain);
         assert_eq!(want.channels.len(), 2);

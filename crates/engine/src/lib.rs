@@ -313,6 +313,12 @@ pub enum Command {
         #[serde(default)]
         db: Option<f32>,
     },
+    /// How wide a track is made, 0 (as it is) to 100 percent: its sides come up and a mono
+    /// sound gets width, adding up to the same sound in mono.
+    SetSpread {
+        track: String,
+        percent: f32,
+    },
     /// The song's reverb, which every track's send feeds: `kind` room, plate, hall, chamber or
     /// gated; `decay_s` 0.2–8; `predelay_ms` 0–120; `tone` 0 dark … 1 bright; `level_db` its
     /// return level.
@@ -2236,6 +2242,7 @@ impl Engine {
                             Command::SetRides { track, stroke: Some(k), .. } => Some(format!("rides:{}:{k}", track.to_lowercase())),
                             Command::SetCompressor { track, on: None, threshold_db, ratio, attack_ms, release_ms, makeup_db } => Some(format!("comp:{}:{}{}{}{}{}", track.to_lowercase(), threshold_db.is_some(), ratio.is_some(), attack_ms.is_some(), release_ms.is_some(), makeup_db.is_some())),
                             Command::SetSend { track, db: Some(_) } => Some(format!("send:{}", track.to_lowercase())),
+                            Command::SetSpread { track, .. } => Some(format!("spread:{}", track.to_lowercase())),
                             Command::SetReverb { kind: None, decay_s, predelay_ms, tone, level_db } => Some(format!("verb:{}{}{}{}", decay_s.is_some(), predelay_ms.is_some(), tone.is_some(), level_db.is_some())),
                             Command::EditNotes { track, stroke: Some(k), .. } => Some(format!("notes:{}:{k}", track.to_lowercase())),
                             Command::SetVelocity { track, .. } => Some(format!("vel:{}", track.to_lowercase())),
@@ -2986,6 +2993,19 @@ impl Engine {
                     Ok((name, *c))
                 })?;
                 format!("{name} compressor: {}", c.summary())
+            }
+            Command::SetSpread { track, percent } => {
+                if !(0.0..=100.0).contains(percent) {
+                    return Err(Error::Invalid("percent is 0 (as it is) to 100".into()));
+                }
+                let name = self.edit(|s| {
+                    let id = Self::find_track(s, track)?;
+                    let t = s.track_mut(id).unwrap();
+                    t.strip.spread = percent / 100.0;
+                    t.strip.tidy();
+                    Ok(t.name.clone())
+                })?;
+                if *percent > 0.0 { format!("{name} spread {percent:.0}%") } else { format!("{name} spread off") }
             }
             Command::SetSend { track, db } => {
                 let (name, v) = self.edit(|s| {
@@ -5286,7 +5306,7 @@ impl Engine {
                     Arc::new(m.feel.place(&m.notes, s.bar1_offset_s, s.beat_s(), sr))
                 };
                 let player = if live { self.players.get(&t.id).cloned() } else { None };
-                Some(render::RenderMidi { owner, gain, pan, notes, kit, keys, player, input: input == Some(t.id), frozen: false, mix: instrument::mix_of(&m.mix), eq: t.eq.clone(), tape: t.tape.clone(), post: eq::Post::of(s, t) })
+                Some(render::RenderMidi { owner, gain, pan, notes, kit, keys, player, input: input == Some(t.id), frozen: false, mix: instrument::mix_of(&m.mix), eq: t.eq.clone(), tape: t.tape.clone(), post: eq::Post::of(s, t), strip: None })
             })
             .collect()
     }
@@ -5627,6 +5647,17 @@ impl Engine {
         let dry: Vec<Arc<Audio>> = tracks.iter().map(|t| t.audio.clone()).collect();
         let behind = self.eq.lock().unwrap().apply(s, &mut tracks, false, self.audition.is_none());
         let mut live_tones = live_tones;
+        // An instrument that plays live (a keyboard; a kit until its render is in) goes
+        // through its track's stack as it plays.
+        for m in midi.iter_mut().filter(|m| m.player.is_some() && !m.frozen) {
+            let (Some(t), Some(chain)) = (s.tracks.get(m.owner), eq::Chain::of(s, m.owner)) else { continue };
+            let l = self.live_strips.entry(t.id).or_insert_with(|| strip::StripLive::new(s.sample_rate));
+            let params = Arc::new(strip::Params::of(&chain, s.sample_rate));
+            l.follow(&params);
+            l.poll();
+            l.used = std::time::Instant::now();
+            m.strip = Some(strip::Attached { params, run: l.run.clone(), epoch: l.epoch });
+        }
         let live_strips = if self.audition.is_none() { live_strip_tracks(&mut self.live_strips, s, &tracks, &dry, &behind, &mut live_tones, &live_drums) } else { Vec::new() };
         let focus = self.focus.as_ref().map(|f| {
             if let Some((a, b)) = self.focus_mixes(f) {
@@ -5734,7 +5765,7 @@ impl Engine {
             bpm: s.bpm,
             bar1_offset_s: s.bar1_offset_s,
             bars: s.bar_count(),
-            tracks: s.tracks.iter().map(|t| format!("{} ({:?}, {:+.1} dB{}{}{})", t.name, t.role, t.gain_db, if t.mute { ", muted" } else { "" }, if t.solo { ", solo" } else { "" }, s.group_of(t).map(|g| format!(", in group {}", g.name)).unwrap_or_default()) + &t.midi.as_ref().map(|m| format!(", MIDI drums playing {}{}, {} notes{}", m.instrument.label(), m.profile.as_ref().map(|p| format!(" (kit profile {p})")).unwrap_or_default(), m.notes.len(), drum_mix_text(&m.mix))).unwrap_or_default() + &if t.eq.bands.is_empty() { String::new() } else { format!(", EQ {}", t.eq.describe()) } + &if t.tape.on { format!(", tape {}", t.tape.describe()) } else { String::new() } + &if t.strip.comp.on { format!(", compressor {:.0} dB {:.1}:1", t.strip.comp.threshold_db, t.strip.comp.ratio) } else { String::new() } + &t.strip.send_db.map(|d| format!(", reverb send {d:+.1} dB")).unwrap_or_default() + &if t.strip.rides.is_empty() { String::new() } else { format!(", {}", t.strip.summary()) }).collect(),
+            tracks: s.tracks.iter().map(|t| format!("{} ({:?}, {:+.1} dB{}{}{})", t.name, t.role, t.gain_db, if t.mute { ", muted" } else { "" }, if t.solo { ", solo" } else { "" }, s.group_of(t).map(|g| format!(", in group {}", g.name)).unwrap_or_default()) + &t.midi.as_ref().map(|m| format!(", MIDI drums playing {}{}, {} notes{}", m.instrument.label(), m.profile.as_ref().map(|p| format!(" (kit profile {p})")).unwrap_or_default(), m.notes.len(), drum_mix_text(&m.mix))).unwrap_or_default() + &if t.eq.bands.is_empty() { String::new() } else { format!(", EQ {}", t.eq.describe()) } + &if t.tape.on { format!(", tape {}", t.tape.describe()) } else { String::new() } + &if t.strip.comp.on { format!(", compressor {:.0} dB {:.1}:1", t.strip.comp.threshold_db, t.strip.comp.ratio) } else { String::new() } + &t.strip.send_db.map(|d| format!(", reverb send {d:+.1} dB")).unwrap_or_default() + &if t.strip.spread > 0.0 { format!(", spread {:.0}%", t.strip.spread * 100.0) } else { String::new() } + &if t.strip.rides.is_empty() { String::new() } else { format!(", {}", t.strip.summary()) }).collect(),
             sections: s.sections.clone(),
             sync: s.sync.clone(),
             clips: s.tracks.iter().filter_map(|t| describe_clips(s, t, self.file_len(t.id)).map(|d| format!("{}: {d}", t.name))).collect(),
@@ -6639,6 +6670,10 @@ mod tests {
         let rms = |a: &Audio| (a.channels[0][24_000..48_000].iter().map(|v| v * v).sum::<f32>() / 24_000.0).sqrt();
         assert!(rms(&now[0].audio) < rms(&src) * 0.7);
         e.execute(Command::SetSend { track: "Vox".into(), db: None }, Who::You).unwrap();
+        assert_eq!(e.execute(Command::SetSpread { track: "Vox".into(), percent: 60.0 }, Who::You).unwrap(), "Vox spread 60%");
+        assert!((e.song.as_ref().unwrap().tracks[0].strip.spread - 0.6).abs() < 1e-6);
+        assert!(e.execute(Command::SetSpread { track: "Vox".into(), percent: 140.0 }, Who::You).is_err());
+        assert_eq!(e.execute(Command::SetSpread { track: "Vox".into(), percent: 0.0 }, Who::You).unwrap(), "Vox spread off");
         e.execute(Command::SetCompressor { track: "Vox".into(), on: Some(false), threshold_db: None, ratio: None, attack_ms: None, release_ms: None, makeup_db: None }, Who::You).unwrap();
         assert!(Arc::ptr_eq(&e.render.load().tracks[0].audio, &src));
         assert!(e.execute(Command::SetReverb { kind: Some("cave".into()), decay_s: None, predelay_ms: None, tone: None, level_db: None }, Who::You).is_err());

@@ -72,7 +72,7 @@ impl Stage {
     }
 
     fn key(&self) -> u64 {
-        let post = Post { comp: self.comp, send: None };
+        let post = Post { comp: self.comp, send: None, spread: 0.0 };
         self.eq.sound_key() ^ self.tape.sound_key().rotate_left(17) ^ post.key().rotate_left(31)
     }
 }
@@ -83,15 +83,49 @@ pub struct Post {
     pub comp: Compressor,
     /// The send (linear) and the song's reverb.
     pub send: Option<(f32, Reverb)>,
+    /// How wide the track is made, 0 to 1 (before the send).
+    pub spread: f32,
+}
+
+/// Makes a track wider: its sides are turned up, and its middle above the bass is put on the
+/// two sides a moment later with opposite signs, so a mono sound gets width too. Left plus
+/// right is the same as before.
+pub struct Spread {
+    buf: Vec<f32>,
+    w: usize,
+    low: f32,
+    a: f32,
+}
+
+impl Spread {
+    pub fn new(sample_rate: u32) -> Spread {
+        let sr = sample_rate.max(8_000) as f32;
+        Spread { buf: vec![0.0; (sr * 0.013) as usize], w: 0, low: 0.0, a: 1.0 - (-std::f32::consts::TAU * 250.0 / sr).exp() }
+    }
+
+    /// In place; `amount` 0 to 1. Realtime-safe.
+    pub fn run(&mut self, amount: f32, l: &mut [f32], r: &mut [f32]) {
+        let (side, k) = (1.0 + amount, 0.6 * amount);
+        for (a, b) in l.iter_mut().zip(r.iter_mut()) {
+            let (m, s) = ((*a + *b) * 0.5, (*a - *b) * 0.5);
+            self.low += self.a * (m - self.low);
+            let d = self.buf[self.w];
+            self.buf[self.w] = m - self.low;
+            self.w = (self.w + 1) % self.buf.len();
+            let s = s * side + k * d;
+            *a = m + s;
+            *b = m - s;
+        }
+    }
 }
 
 impl Post {
     pub fn of(song: &Song, t: &Track) -> Post {
-        Post { comp: t.strip.comp, send: t.strip.send_db.map(|db| (10f32.powf(db / 20.0), song.reverb.clamped())) }
+        Post { comp: t.strip.comp, send: t.strip.send_db.map(|db| (10f32.powf(db / 20.0), song.reverb.clamped())), spread: t.strip.spread.clamp(0.0, 1.0) }
     }
 
     pub fn active(&self) -> bool {
-        self.comp.on || self.send.is_some()
+        self.comp.on || self.send.is_some() || self.spread > 0.0
     }
 
     fn key(&self) -> u64 {
@@ -106,17 +140,27 @@ impl Post {
         if let Some((g, r)) = &self.send {
             (g.to_bits(), r.sound_key()).hash(&mut h);
         }
+        if self.spread > 0.0 {
+            ("spread", self.spread.to_bits()).hash(&mut h);
+        }
         if self.active() { h.finish() | 1 } else { 0 }
     }
 
-    /// Compresses `channels` and adds the reverb. One channel with a send becomes two: the
-    /// reverb is stereo.
+    /// Compresses `channels`, spreads them and adds the reverb. One channel with a spread
+    /// or a send becomes two.
     pub fn run(&self, sample_rate: u32, channels: &mut Vec<Vec<f32>>) {
         if channels.is_empty() {
             return;
         }
         if self.comp.on {
             crate::master::compress(&self.comp, sample_rate, channels);
+        }
+        if self.spread > 0.0 {
+            if channels.len() == 1 {
+                channels.push(channels[0].clone());
+            }
+            let (a, b) = channels.split_at_mut(1);
+            Spread::new(sample_rate).run(self.spread, &mut a[0], &mut b[0]);
         }
         if let Some((send, r)) = &self.send {
             let gain = send * 10f32.powf(r.level_db / 20.0);
@@ -314,13 +358,28 @@ mod tests {
     }
 
     #[test]
+    fn a_spread_widens_a_mono_sound_and_adds_up_to_it_in_mono() {
+        let mono: Vec<f32> = (0..4800).map(|i| (i as f32 * 0.13).sin() * 0.5 + (i as f32 * 0.011).sin() * 0.3).collect();
+        let (mut l, mut r) = (mono.clone(), mono.clone());
+        Spread::new(48_000).run(1.0, &mut l, &mut r);
+        let side: f32 = l.iter().zip(&r).map(|(a, b)| (a - b).abs()).sum();
+        assert!(side > 100.0, "the sides differ: {side}");
+        assert!(l.iter().zip(&r).zip(&mono).all(|((a, b), m)| ((a + b) * 0.5 - m).abs() < 1e-5), "left plus right is the sound as it was");
+        // In the strip: one channel becomes two, and no spread leaves it alone.
+        let mut ch = vec![mono.clone()];
+        Post { comp: Compressor::default(), send: None, spread: 0.5 }.run(48_000, &mut ch);
+        assert_eq!(ch.len(), 2);
+        assert!(!Post { comp: Compressor::default(), send: None, spread: 0.0 }.active());
+    }
+
+    #[test]
     fn a_send_adds_a_stereo_reverb_under_the_track_and_a_tail_after_it() {
         let sr = 48_000usize;
         for kind in aquafire_studio_model::ReverbKind::ALL {
             let (decay_s, predelay_ms) = kind.defaults();
             let mut dry = noise(sr * 2).iter().map(|v| v * 0.25).collect::<Vec<_>>();
             dry.extend(vec![0.0; sr]);
-            let post = Post { comp: Compressor::default(), send: Some((1.0, Reverb { kind, decay_s, predelay_ms, ..Default::default() })) };
+            let post = Post { comp: Compressor::default(), spread: 0.0, send: Some((1.0, Reverb { kind, decay_s, predelay_ms, ..Default::default() })) };
             let mut ch = vec![dry.clone()];
             post.run(sr as u32, &mut ch);
             assert_eq!(ch.len(), 2, "the reverb is stereo");
@@ -342,7 +401,7 @@ mod tests {
     #[test]
     fn the_compressor_turns_loud_parts_down_and_leaves_quiet_ones() {
         let tone = |a: f32| (0..48_000).map(|i| (i as f32 * 0.06).sin() * a).collect::<Vec<f32>>();
-        let post = Post { comp: Compressor { on: true, threshold_db: -20.0, ratio: 4.0, ..Default::default() }, send: None };
+        let post = Post { comp: Compressor { on: true, threshold_db: -20.0, ratio: 4.0, ..Default::default() }, send: None, spread: 0.0 };
         let (mut loud, mut quiet) = (vec![tone(0.5)], vec![tone(0.02), tone(0.02)]);
         post.run(48_000, &mut loud);
         post.run(48_000, &mut quiet);

@@ -30,6 +30,10 @@ pub struct Strip {
     /// is none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub send_db: Option<f32>,
+    /// How wide the track is made, 0 (as it is) to 1: its sides are turned up and a mono
+    /// sound is given some, in a way that adds up to the same sound in mono.
+    #[serde(default, skip_serializing_if = "crate::is_zero")]
+    pub spread: f32,
 }
 
 fn comp_unset(c: &Compressor) -> bool {
@@ -59,6 +63,7 @@ impl Strip {
         }
         self.rides = out;
         self.send_db = self.send_db.filter(|v| v.is_finite()).map(|v| v.clamp(-40.0, 6.0));
+        self.spread = if self.spread.is_finite() { self.spread.clamp(0.0, 1.0) } else { 0.0 };
     }
 
     /// The ride's level at `t_s`, dB (0 with no rides).
