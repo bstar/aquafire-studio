@@ -390,7 +390,7 @@ pub fn card_ui(ui: &mut Ui, t: &Theme, tr: &Track, color: Color32, now: &Now) ->
             put(&mut c, x);
             out.push(c);
         }
-        let keys = if tr.is_keys() { " A keys part hears it in a bounce only." } else { "" };
+        let keys = if tr.is_keys() { " A keys part plays through it late by the machine's delay; its bounce is in time." } else { "" };
         dim(ui, t, &format!("The track printed to analogue tape, before its EQ: Drive and Saturation thicken and round the peaks, Warmth and a slower speed soften the top. The loudness stays as it was; Level changes it. Heard as you move it while the song plays (the first time a few seconds after it is switched on).{keys}"));
     });
     out

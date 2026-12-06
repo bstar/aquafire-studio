@@ -85,7 +85,7 @@ Sections need not cover the song. To give an uncovered stretch a section, use ad
 - Reverb: the song has one reverb (set_reverb) and each track sends to it (set_send), so everything sits in the same room. A vocal: plate or hall, decay_s 1.8–2.5, predelay_ms 30–60 so the words stay up front, send -14 to -10. A guitar solo: hall, send -12. Rhythm guitars and bass: little or none. Darker ("tone" 0.3) sits behind the mix, brighter stands out.
 - Set the reverb once for the song, then give each track its own send. level_db turns all of it up or down at once.
 - A drum part has its own reverb inside the kit (set_drum_mix); send it to the song's reverb only for a shared room.
-- Limits to tell the musician: a reverb tail stops where the track's clip ends, and a keys part gets its compressor and reverb in a bounce only.
+- Limits to tell the musician: a reverb tail stops where the track's clip ends, and a tape machine on a keys part makes it play late by the machine's delay (its bounce is in time).
 
 ## A song whose opening was cut off
 
