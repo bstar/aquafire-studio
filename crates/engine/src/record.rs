@@ -88,6 +88,9 @@ impl MidiPlacer {
 /// Passes shorter than this are dropped (a stop just after a loop wrap).
 const MIN_TAKE_S: f64 = 0.5;
 
+/// Louder than this in a lead-in (−40 dBFS) is playing, not the noise of an open input.
+const PLAYED: f32 = 0.01;
+
 /// Delay line for the positions: longer than any round trip we run with.
 const DELAY: usize = 8192;
 
@@ -96,7 +99,8 @@ const RING_FRAMES: usize = 48_000 * 4;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Frame {
-    /// Song frame this input sample belongs to (already latency-compensated), or [`NONE`].
+    /// Song frame this input sample belongs to (already latency-compensated; with [`LEAD`]
+    /// set in a take's lead-in), or [`NONE`].
     pub pos: u64,
     pub di: f32,
     pub l: f32,
@@ -127,8 +131,6 @@ impl Capture {
             self.delay[self.w % DELAY] = pos[i];
             let p = self.delay[(self.w + DELAY - lat) % DELAY];
             self.w = (self.w + 1) % DELAY;
-            // A lead-in is recorded like the song after it.
-            let p = if p == NONE { NONE } else { p & !LEAD };
             if self.tx.push(Frame { pos: p, di: di[i], l: l[i], r: r[i] }).is_err() {
                 lost += 1;
             }
@@ -168,6 +170,10 @@ pub struct TakeDone {
     pub di: PathBuf,
     pub start_frame: u64,
     pub frames: u64,
+    /// How many of its first frames are the lead-in, before where the pass starts.
+    pub lead_frames: u64,
+    /// The first frame of the lead-in with playing in it, if any was played there.
+    pub played_frame: Option<u64>,
     pub peak_db: f32,
     /// What was heard, for playing it back straight away.
     pub audio: Arc<Audio>,
@@ -237,6 +243,8 @@ struct Open {
     dry: hound::WavWriter<std::io::BufWriter<std::fs::File>>,
     start: u64,
     last: u64,
+    lead: u64,
+    played: Option<u64>,
     l: Vec<f32>,
     r: Vec<f32>,
     peak: f32,
@@ -271,6 +279,8 @@ impl Writer {
             self.close();
             return;
         }
+        let lead = f.pos & LEAD != 0;
+        let f = Frame { pos: f.pos & !LEAD, ..f };
         if let Some(o) = &self.open
             && f.pos != o.last + 1
         {
@@ -299,6 +309,12 @@ impl Writer {
         }
         let o = self.open.as_mut().unwrap();
         o.last = f.pos;
+        if lead {
+            if o.played.is_none() && f.di.abs().max(f.l.abs()).max(f.r.abs()) > PLAYED {
+                o.played = Some(o.l.len() as u64);
+            }
+            o.lead = o.l.len() as u64 + 1;
+        }
         let ok = o.wet.write_sample(f.l).and_then(|_| o.wet.write_sample(f.r)).and_then(|_| o.dry.write_sample(f.di));
         if let Err(e) = ok {
             let _ = self.events.send(Event::Error(format!("writing {}: {e}", o.file.display())));
@@ -333,6 +349,8 @@ impl Writer {
             di: o.di,
             start_frame: o.start,
             frames,
+            lead_frames: o.lead,
+            played_frame: o.played,
             peak_db: 20.0 * o.peak.max(1e-6).log10(),
             audio,
         }));
@@ -354,7 +372,7 @@ fn open(s: Session, start: u64) -> Result<Open, String> {
     let wet = create(&file, 2)?;
     let dry = create(&di, 1)?;
     let cap = (s.sample_rate as usize) * 30;
-    Ok(Open { number, file, di, wet, dry, start, last: start.wrapping_sub(1), l: Vec::with_capacity(cap), r: Vec::with_capacity(cap), peak: 0.0, session: s })
+    Ok(Open { number, file, di, wet, dry, start, last: start.wrapping_sub(1), lead: 0, played: None, l: Vec::with_capacity(cap), r: Vec::with_capacity(cap), peak: 0.0, session: s })
 }
 
 /// Free space where the song is, as minutes of recording (stereo tone + mono DI, 32-bit float).
@@ -458,6 +476,7 @@ mod tests {
             assert_eq!((t.start_frame, t.frames), (300, 1200), "the take starts with its lead-in");
             assert_eq!(t.audio.channels[0][0], 300.0);
             assert_eq!(t.audio.channels[0][200], 500.0);
+            assert_eq!((t.lead_frames, t.played_frame), (200, Some(0)), "and says how much of it is lead-in");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

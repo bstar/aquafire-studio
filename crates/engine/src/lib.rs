@@ -2037,6 +2037,10 @@ impl Engine {
         let t = s.track(d.track).ok_or_else(|| Error::NoTrack(d.track.to_string()))?;
         let sr = s.sample_rate as f64;
         let id = t.takes.iter().map(|k| k.id).max().unwrap_or(0) + 1;
+        // The lead-in is in the take, but only what was played of it is in the clip: the bars
+        // before a punch-in stay as they were unless the player came in early.
+        let lead_s = d.played_frame.map_or(d.lead_frames, |p| p.saturating_sub((0.03 * sr) as u64)).min(d.frames) as f64 / sr;
+        let early_s = d.lead_frames as f64 / sr - lead_s;
         let take = Take {
             id,
             number: d.number,
@@ -2045,6 +2049,7 @@ impl Engine {
             di: Some(d.di),
             start_s: d.start_frame as f64 / sr,
             len_s: d.frames as f64 / sr,
+            lead_s,
             tone: self.tone.tone.name.clone(),
             // With monitoring off nothing was heard, so the file is silent: no key, and the
             // clean guitar is played through the tone instead.
@@ -2052,11 +2057,16 @@ impl Engine {
             level_db: Some(self.tone.rig.monitor_db),
             peak_db: d.peak_db,
         };
+        // The lead-in is in the take, but only what was played of it is in the clip: the bars
+        // before a punch-in stay as they were unless the player came in early.
         let heard = self.tone.tone.clone();
         let longest = t.group(d.group).map(|k| k.len_s).fold(take.len_s, f64::max);
         let pick = take.len_s >= longest * 0.9;
-        let (a, b) = (self.bar_of(take.start_s), self.bar_of(take.end_s()));
+        let (a, b) = (self.bar_of(take.start_s + lead_s), self.bar_of(take.end_s()));
         let mut label = format!("{}: take {} recorded (bars {a}–{b})", t.name, take.number);
+        if early_s > 0.0 {
+            label.push_str(&format!(", coming in {:.2} s early", early_s));
+        }
         if !pick {
             label.push_str(", a short last pass: the full one before it still plays");
         }
@@ -3393,6 +3403,7 @@ impl Engine {
                     return Err(Error::Invalid("the bars to copy run past the end of the song".into()));
                 }
                 let was = self.bar_of(at);
+                let lead_in = self.song.as_ref().is_some_and(|s| at < s.bar1_offset_s - clip_edit::EPS);
                 self.edit(|s| {
                     s.insert_time(at, len, from);
                     Ok(())
@@ -3400,6 +3411,7 @@ impl Engine {
                 self.recompute_activity();
                 match from {
                     Some(f) => format!("All tracks: {bars} bar(s) copied from bar {} put in at bar {was}; everything after moved later", self.bar_of(f + if f >= at { len } else { 0.0 })),
+                    None if lead_in => format!("All tracks: {bars} empty bar(s) put in before bar 1; everything after moved later, and the bar numbers stay with the music"),
                     None => format!("All tracks: {bars} empty bar(s) put in at bar {was}; everything after moved later"),
                 }
             }
@@ -5643,9 +5655,10 @@ impl Engine {
                 let frames = p.count_in_bars as f64 * s.bar_s() * sr;
                 let gap = p.loop_gap_beats * s.bar_s() / s.beats_per_bar as f64 * sr;
                 let each = p.count_in_each_pass && frames > 0.0;
-                // What is recorded ahead of a take: the gap, or the last half bar of a count-in
-                // that comes before every pass.
-                let lead = if gap > 0.0 { gap } else if each { 0.5 * s.bar_s() * sr } else { 0.0 };
+                // What is recorded ahead of a take, for coming in early: the gap, the last half
+                // bar of a count-in that comes before every pass, or the last bar of one that
+                // comes once.
+                let lead = if gap > 0.0 { gap } else if each { 0.5 * s.bar_s() * sr } else { frames.min(s.bar_s() * sr) };
                 render::CountIn { frames, wrap: if each { frames } else { gap }, lead, grid }
             }),
         }));
@@ -6072,6 +6085,8 @@ mod tests {
             di: format!("audio/Gtr/take-{number}-di.wav").into(),
             start_frame: (start_s * 48_000.0) as u64,
             frames,
+            lead_frames: 0,
+            played_frame: None,
             peak_db: -6.0,
             audio: Arc::new(Audio { sample_rate: 48_000, channels: vec![vec![0.1; frames as usize]; 2] }),
         }
@@ -6187,7 +6202,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("audio/Gtr")).unwrap();
         project::write_wav(&dir.join("audio/Gtr/take-1.wav"), &Audio { sample_rate: 48_000, channels: vec![x.clone()] }).unwrap();
         project::write_wav(&dir.join("audio/Gtr/take-1-di.wav"), &Audio { sample_rate: 48_000, channels: vec![x] }).unwrap();
-        let take = Take { id: 1, number: 1, group: 1, file: "audio/Gtr/take-1.wav".into(), di: Some("audio/Gtr/take-1-di.wav".into()), start_s: 0.0, len_s: 0.1, tone: String::new(), tone_key: None, level_db: Some(0.0), peak_db: 0.0 };
+        let take = Take { id: 1, number: 1, group: 1, file: "audio/Gtr/take-1.wav".into(), di: Some("audio/Gtr/take-1-di.wav".into()), start_s: 0.0, len_s: 0.1, lead_s: 0.0, tone: String::new(), tone_key: None, level_db: Some(0.0), peak_db: 0.0 };
         e.edit(|s| {
             let t = s.tracks.iter_mut().find(|t| t.name == "Gtr").unwrap();
             t.clips = Some(vec![Clip::of_take(&take)]);
@@ -6674,6 +6689,31 @@ mod tests {
     }
 
     #[test]
+    fn a_take_plays_from_where_the_playing_starts_in_its_lead_in() {
+        let mut e = Engine::new(std::env::temp_dir().join("aquafire-studio-no-album"));
+        e.set_autosave(false);
+        e.song = Some(Arc::new(empty_song()));
+        e.song_dir = Some(std::env::temp_dir());
+        e.execute(Command::AddTrack { name: "Gtr".into(), kind: None }, Who::You).unwrap();
+        let id = e.armed().unwrap();
+        let clip = |e: &Engine| e.song.as_ref().unwrap().track(id).unwrap().clips.clone().unwrap();
+        // A bar of lead-in (2 s at 120) before a pass from 8 s, with nothing played in it:
+        // the take holds it, the clip starts with the pass.
+        let quiet = record::TakeDone { lead_frames: 96_000, ..take_done(id, 1, 1, 6.0, 10.0) };
+        e.add_take(quiet).unwrap();
+        let c = clip(&e);
+        assert_eq!((c.len(), c[0].start_s, c[0].src_s, c[0].len_s), (1, 8.0, 2.0, 8.0));
+        // Coming in half a second early: the clip starts just ahead of the first note.
+        let early = record::TakeDone { lead_frames: 96_000, played_frame: Some(72_000), ..take_done(id, 2, 2, 6.0, 10.0) };
+        let said = e.add_take(early).unwrap();
+        assert!(said.contains("coming in 0.53 s early"), "{said}");
+        let c = clip(&e);
+        assert!((c[0].start_s - 7.47).abs() < 1e-9 && (c[0].src_s - 1.47).abs() < 1e-9 && (c[0].end_s() - 16.0).abs() < 1e-9, "{c:?}");
+        let k = &e.song.as_ref().unwrap().track(id).unwrap().takes[1];
+        assert_eq!((k.start_s, k.len_s), (6.0, 10.0));
+    }
+
+    #[test]
     fn takes_play_where_they_were_recorded_and_can_be_picked_deleted_and_undone() {
         let mut e = Engine::new(std::env::temp_dir().join("aquafire-studio-no-album"));
         e.set_autosave(false);
@@ -6851,7 +6891,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("audio/gtr")).unwrap();
         let mut e = Engine::new(dir.join("album"));
         e.set_autosave(false);
-        let take = |id: u32, file: &str| Take { id, number: id, group: 1, file: file.into(), di: None, start_s: 0.0, len_s: 16.5, tone: String::new(), tone_key: None, level_db: Some(0.0), peak_db: -6.0 };
+        let take = |id: u32, file: &str| Take { id, number: id, group: 1, file: file.into(), di: None, start_s: 0.0, len_s: 16.5, lead_s: 0.0, tone: String::new(), tone_key: None, level_db: Some(0.0), peak_db: -6.0 };
         let track = |id: u32, name: &str, source: Source, takes: Vec<Take>| Track { id, name: name.into(), role: Role::Guitar, source, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: None, takes, group_id: None, midi: None, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default(), reference: None, grades: Vec::new(), dismissed: Vec::new() };
         let mut song = empty_song();
         song.tracks = vec![track(1, "Guitar", Source::Stem, vec![]), track(2, "Rhythm", Source::Recorded, vec![take(1, "audio/gtr/take-1.wav"), take(2, "audio/gtr/take-2.wav")])];
@@ -6910,7 +6950,7 @@ mod tests {
         let mut tone = aquafire_studio_model::tone::Tone::default();
         tone.amp.on = false;
         tone.gate.on = false;
-        let take = Take { id: 1, number: 1, group: 1, file: "audio/gtr/take-1.wav".into(), di: Some("audio/gtr/take-1-di.wav".into()), start_s: 0.0, len_s: 0.5, tone: String::new(), tone_key: None, level_db: Some(0.0), peak_db: 0.0 };
+        let take = Take { id: 1, number: 1, group: 1, file: "audio/gtr/take-1.wav".into(), di: Some("audio/gtr/take-1-di.wav".into()), start_s: 0.0, len_s: 0.5, lead_s: 0.0, tone: String::new(), tone_key: None, level_db: Some(0.0), peak_db: 0.0 };
         let mut song = empty_song();
         song.tracks = vec![Track { eq: Default::default(), tape: Default::default(), strip: Default::default(), reference: None, grades: Vec::new(), dismissed: Vec::new(), id: 1, name: "Gtr".into(), role: Role::Guitar, source: Source::Recorded, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(Vec::new()), takes: vec![take], group_id: None, midi: None, tab: None, tone: Some(tone) }];
         e.song = Some(Arc::new(song));
@@ -6959,7 +6999,7 @@ mod tests {
         let mut tone = aquafire_studio_model::tone::Tone::default();
         tone.amp.on = false;
         tone.gate.on = false;
-        let take = Take { id: 1, number: 1, group: 1, file: "audio/gtr/take-1.wav".into(), di: Some("audio/gtr/take-1-di.wav".into()), start_s: 0.0, len_s: 0.5, tone: String::new(), tone_key: None, level_db: Some(-6.0), peak_db: 0.0 };
+        let take = Take { id: 1, number: 1, group: 1, file: "audio/gtr/take-1.wav".into(), di: Some("audio/gtr/take-1-di.wav".into()), start_s: 0.0, len_s: 0.5, lead_s: 0.0, tone: String::new(), tone_key: None, level_db: Some(-6.0), peak_db: 0.0 };
         let mut song = empty_song();
         song.click.enabled = false;
         song.tracks = vec![Track { eq: Default::default(), tape: Default::default(), strip: Default::default(), reference: None, grades: Vec::new(), dismissed: Vec::new(), id: 1, name: "Gtr".into(), role: Role::Guitar, source: Source::Recorded, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::of_take(&take)]), takes: vec![take], group_id: None, midi: None, tab: None, tone: Some(tone.clone()) }];

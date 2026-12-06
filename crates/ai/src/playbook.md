@@ -195,6 +195,12 @@ them. Give the stretch a tempo section instead.
 The click and the ruler follow a tempo section; a count-in into it is on its tempo. Bar
 numbers, sections, loops and the drum editor's grid stay on the song's tempo.
 
+Coming in early: what is played in the last bar of a count-in is recorded with the take (a
+slide or a pickup into the first note), and the take's clip starts where that playing starts.
+A pass that starts at the song's first sample has no room for it. If the musician says the
+start of a part is cut off there, offer insert_bars with at_bar "0s" and bars 1: an empty bar
+at the top on every track, bar numbers staying with the music.
+
 Copying a track: duplicate_track makes a whole copy of a track (audio, takes, notes, settings) right after it; with settings_only it makes an empty track with the same sound (tone, tape, EQ, level, pan, kit or synth), which is the way to set up a second part that should sound like the first.
 
 ## A keyboard part: writing notes, fixing timing

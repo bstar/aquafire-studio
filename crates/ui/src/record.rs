@@ -227,11 +227,22 @@ fn now_card(ui: &mut Ui, v: &View, out: &mut Vec<Action>) {
                 }
             }
         });
+        // Coming in early needs room before where the pass starts: at the top of the song
+        // there is none until a bar is put in.
+        let from_s = v.loop_bars.map_or(v.play_s, |(a, _)| s.bar_to_s(a)).max(0.0);
+        if v.recording.is_none() && from_s < s.bar_s() * 0.25 {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("This pass starts at the song's first sample: nothing played before it can be kept.").font(fonts::ui(12.0)).color(t.orange));
+                if widgets::pill_small(ui, t, "Add a bar before the song").on_hover_text("An empty bar at the very top, on every track: everything moves a bar later and the bar numbers stay with the music.\nA slide or a pickup into the first note then has somewhere to go. One undo step").clicked() {
+                    out.push(Action::Run(Command::InsertBars { at_bar: aquafire_studio_engine::Pos::At("0s".into()), bars: 1.0, copy_from: None }));
+                }
+            });
+        }
         note(
             ui,
             t,
             &format!(
-                "Record (R) starts after the count-in. With a loop on, every pass is kept as a new take; without one it records from the playhead until you stop (Space). Takes are lined up using the measured {:.2} ms round trip.",
+                "Record (R) starts after the count-in. What you play in its last bar is kept, so you can come in early: a slide or a pickup into the first note. With a loop on, every pass is kept as a new take; without one it records from the playhead until you stop (Space). Takes are lined up using the measured {:.2} ms round trip.",
                 v.round_trip_ms
             ),
         );

@@ -694,6 +694,10 @@ pub struct Note {
     pub nudge_ms: f32,
 }
 
+pub(crate) fn is_zero64(v: &f64) -> bool {
+    *v == 0.0
+}
+
 pub(crate) fn is_zero(v: &f32) -> bool {
     *v == 0.0
 }
@@ -828,6 +832,11 @@ pub struct Take {
     pub di: Option<PathBuf>,
     pub start_s: f64,
     pub len_s: f64,
+    /// How much of its start is a lead-in nobody played in (the click before the pass): the
+    /// take's clip starts after it, so the bars before a punch-in stay as they were. The
+    /// clip's top edge can still be dragged up over it.
+    #[serde(default, skip_serializing_if = "is_zero64")]
+    pub lead_s: f64,
     /// The tone it was recorded with.
     #[serde(default)]
     pub tone: String,
@@ -881,7 +890,8 @@ impl Clip {
     }
     /// All of a take, where it was recorded.
     pub fn of_take(t: &Take) -> Clip {
-        Clip { start_s: t.start_s, src_s: 0.0, len_s: t.len_s, take: Some(t.id), ..Clip::whole(0.0) }
+        let lead = t.lead_s.clamp(0.0, t.len_s);
+        Clip { start_s: t.start_s + lead, src_s: lead, len_s: t.len_s - lead, take: Some(t.id), ..Clip::whole(0.0) }
     }
     pub fn end_s(&self) -> f64 {
         self.start_s + self.len_s
@@ -1429,10 +1439,13 @@ impl Song {
     /// takes from there on move later, and the song's sections stretch or move with them (a
     /// section that starts exactly at `at_s` grows to take in the new room). With `copy_from_s`
     /// the new room is filled with a copy of what plays (audio and drum notes) from that time
-    /// on, as it was before the edit; without it the room is empty.
+    /// on, as it was before the edit; without it the room is empty. Room put in before bar 1
+    /// makes the lead-in longer rather than moving the bar lines against the music: bar 1 is
+    /// still the same music after it.
     pub fn insert_time(&mut self, at_s: f64, len_s: f64, copy_from_s: Option<f64>) {
         use clip_edit::EPS;
         let (at_bar, bars) = (self.s_to_bar(at_s), len_s / self.bar_s());
+        let lead_in = at_s < self.bar1_offset_s - EPS;
         let later = |t: f64| if t >= at_s - EPS { t + len_s } else { t };
         for t in &mut self.tracks {
             if let Some(clips) = &mut t.clips {
@@ -1477,7 +1490,9 @@ impl Song {
             }
             if let Some(tab) = &mut t.tab {
                 let later_bar = |b: &mut f64| {
-                    if *b >= at_bar - 1e-6 {
+                    if lead_in && *b < at_bar - 1e-6 {
+                        *b -= bars;
+                    } else if !lead_in && *b >= at_bar - 1e-6 {
                         *b += bars;
                     }
                 };
@@ -1486,14 +1501,20 @@ impl Song {
             }
         }
         for s in &mut self.sections {
-            if s.start_bar > at_bar + 1e-6 {
-                s.start_bar += bars;
-            }
-            if s.end_bar > at_bar + 1e-6 {
-                s.end_bar += bars;
+            // In the lead-in the bar lines move with the music, so it is what comes before
+            // the new room that gets other bar numbers.
+            for b in [&mut s.start_bar, &mut s.end_bar] {
+                if lead_in && *b <= at_bar + 1e-6 {
+                    *b -= bars;
+                } else if !lead_in && *b > at_bar + 1e-6 {
+                    *b += bars;
+                }
             }
         }
         self.move_tempo(|t| if t > at_s + EPS { t + len_s } else { t });
+        if lead_in {
+            self.bar1_offset_s += len_s;
+        }
         self.length_s += len_s;
     }
     /// Time of the start of `bar` (1-based; fractional bars allowed).
@@ -1957,6 +1978,29 @@ mod tests {
 
     fn total(c: &[Clip]) -> f64 {
         c.iter().map(|c| c.len_s).sum()
+    }
+
+    #[test]
+    fn room_put_in_before_bar_1_makes_the_lead_in_longer() {
+        let mut s = song();
+        s.bpm = 120.0;
+        s.beats_per_bar = 4;
+        s.bar1_offset_s = 0.5;
+        s.length_s = 100.0;
+        let mut t: Track = serde_json::from_str(r#"{"id":1,"name":"Drums","role":"drums","source":"stem","file":"a.wav","gain_db":0.0,"pan":0.0,"mute":false,"solo":false}"#).unwrap();
+        t.clips = Some(vec![Clip::whole(100.0)]);
+        s.tracks.push(t);
+        s.sections = vec![
+            Section { name: "Lead-in".into(), start_bar: 0.75, end_bar: 1.0, note: String::new() },
+            Section { name: "Intro".into(), start_bar: 1.0, end_bar: 5.0, note: String::new() },
+        ];
+        // A bar at the song's first sample: the music moves 2 s later and bar 1 with it.
+        s.insert_time(0.0, 2.0, None);
+        let got: Vec<(f64, f64, f64)> = s.tracks[0].clips().iter().map(|c| (c.start_s, c.src_s, c.len_s)).collect();
+        assert_eq!(got, vec![(2.0, 0.0, 100.0)]);
+        assert_eq!((s.bar1_offset_s, s.length_s), (2.5, 102.0));
+        assert_eq!((s.sections[0].start_bar, s.sections[0].end_bar), (-0.25, 1.0));
+        assert_eq!((s.sections[1].start_bar, s.sections[1].end_bar), (1.0, 5.0));
     }
 
     #[test]

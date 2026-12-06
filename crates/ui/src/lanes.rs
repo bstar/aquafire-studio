@@ -1239,8 +1239,9 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
         if tr.is_midi()
             && let Some(first) = tr.notes().iter().map(|n| n.t_s).reduce(f64::min)
         {
-            // The part as one clip, from the bar of its first hit to the end of the song.
-            let from = s.bar_to_s(s.s_to_bar(first).floor().max(1.0));
+            // The part as one clip, from the bar of its first hit (which may be before bar 1,
+            // or a note played early, just before the top of the song) to the end of the song.
+            let from = s.bar_to_s(s.s_to_bar(first).floor()).max(0.0).min(first.max(0.0));
             let r = Rect::from_min_max(Pos2::new(x0, y_of(from) + 1.0), Pos2::new(x0 + w, body.bottom() - 1.0));
             let k = if dimmed { 0.5 } else { 1.0 };
             lane_painter.rect_filled(r, CornerRadius::same(3), crate::theme::mix(t.bg, color, 0.38 * k));
