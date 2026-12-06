@@ -139,6 +139,16 @@ pub struct Track {
     /// Volume rides, the compressor and the reverb send.
     #[serde(default, skip_serializing_if = "Strip::is_unset")]
     pub strip: Strip,
+    /// The stem this recorded track is measured against when its takes are graded
+    /// ([`grade`]): the id of that track.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<u32>,
+    /// How its takes measured up, one per graded take.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grades: Vec<Grade>,
+    /// Critiques dismissed on this track: what its takes are not held to.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dismissed: Vec<Dismissal>,
 }
 
 /// The notes of a MIDI track and what plays them.
@@ -739,6 +749,33 @@ pub struct Group {
 }
 
 impl Track {
+    /// How take `id` measured up, if it was graded.
+    pub fn grade(&self, id: u32) -> Option<&Grade> {
+        self.grades.iter().find(|g| g.take == id)
+    }
+    /// A voice: its takes are graded on pitch as well as timing.
+    pub fn is_voice(&self) -> bool {
+        matches!(self.role, Role::LeadVocal | Role::BackingVocal)
+    }
+    /// The marks of the takes that play, each with the take's number, where they fall in
+    /// the song now (a clip can have moved its take), in time order. Dismissed ones too.
+    pub fn marks(&self) -> Vec<(u32, Mark)> {
+        let mut out = Vec::new();
+        for c in self.clips().iter().filter(|c| !c.mute) {
+            let Some(k) = c.take.and_then(|id| self.take(id)) else { continue };
+            let Some(g) = self.grade(k.id) else { continue };
+            // A time in the song when the take was graded, to where the clip plays it now.
+            let shift = c.start_s - (k.start_s + c.src_s);
+            for m in &g.marks {
+                let (a, b) = (m.t_s + shift, m.end_s + shift);
+                if b > c.start_s && a < c.end_s() {
+                    out.push((k.number, Mark { t_s: a.max(c.start_s), end_s: b.min(c.end_s()), ..m.clone() }));
+                }
+            }
+        }
+        out.sort_by(|a, b| a.1.t_s.total_cmp(&b.1.t_s));
+        out
+    }
     pub fn is_midi(&self) -> bool {
         self.midi.is_some()
     }
@@ -882,6 +919,8 @@ pub use feel::{FEEL_DRUMS, FEEL_PRESETS, Feel, Grid, SwingOn};
 pub mod pattern;
 pub use pattern::{Pattern, PatternNote};
 pub mod tab;
+pub mod grade;
+pub use grade::{Dismissal, Grade, Mark, MarkKind};
 pub use tab::{Tab, TabChord, TabNote, TabPart};
 
 pub mod clip_edit {

@@ -222,6 +222,9 @@ pub fn import_zip(zip_path: &Path, album_dir: &Path) -> Result<(PathBuf, Song), 
             tab: None,
             tone: None,
             eq: Default::default(), tape: Default::default(), strip: Default::default(),
+            reference: None,
+            grades: Vec::new(),
+            dismissed: Vec::new(),
         });
     }
     tracks.sort_by_key(|t| (t.role.order(), t.name.clone()));

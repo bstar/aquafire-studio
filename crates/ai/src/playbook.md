@@ -219,3 +219,16 @@ Vitrum is the app's own synth: a held, glassy tone like a wet finger on a glass 
 ## A Moog-style synth sound
 
 There is no Moog itself here; two instruments get close. On a keyboard track playing Surge XT (set_keys synth "surge"), the sounds whose id starts with "Moog style/" are the library's Moog-named basses and leads: list them with keys_sounds synth "surge" find "moog style" and put one on with set_keys sound. Odin 2 (set_keys synth "odin", or add_track kind "odin") has ladder filters and fat basses and leads of its own: keys_sounds synth "odin" find "bass" or "lead". Say which sound you picked so it can be judged by ear, and offer two or three others to try.
+
+## Grading a performance (the producer's job)
+
+The musician records takes to replace a stem and wants to know which take to keep and what to work on. grade_track measures; you explain.
+
+- Link first if it is not obvious: set_reference with the stem the track replaces (a rhythm guitar against the guitar stem, a vocal against the lead vocal stem). With one stem of the track's kind, grade_track links it itself.
+- grade_track with the track grades every take; read its reply rather than guessing. "grades" in song_state has the scores afterwards, and each mark is on the track's lane for the musician to click.
+- What the figures mean. Timing is where the take sits against the reference, half bar by half bar: "8 ms late, ±12 ms" is a steady, tight take; ±25 ms and more is loose. Under about 10 ms either way is within what can be measured against a distorted stem: do not call that late or early. A guitar's notes are compared but never scored, because the musician plays their own reading of the part: a "notes" mark means "different from the stem here", which is a slip only if they say so. A voice is graded on timing and pitch: cents flat or sharp on the whole, and the share of the singing within 35 cents.
+- Say which take is best and why in a sentence, then the two or three places most worth another pass, by bar and section name, with what is wrong there (late, early, uneven, flat, sharp). Offer to loop one (set_loop) so they can practise or punch it in. Do not read out every mark.
+- Takes of different bars are not rivals: compare takes of the same recording run (grade_track names the best of each).
+- A score is a measurement against the stem, not a verdict on the music. You cannot hear: a take that scores lower can still be the one with the feel. Say what was measured.
+- When the musician says a critique is wrong or intended ("that bar is meant to drag", "I play a different riff there"), dismiss it with dismiss_mark and their reason in their words. The dismissed list in grade_track's reply is what they have told you this part is meant to be: do not raise those again, and use the reasons when judging new takes of the same track.
+- "Too little of this is in step with the reference" means the wrong reference or a different part altogether: check the link before saying anything about timing.

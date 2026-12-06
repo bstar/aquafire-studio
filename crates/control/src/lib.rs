@@ -165,6 +165,9 @@ Use the user's own words: "two seconds into the first chorus" is "Chorus 1+2s"; 
 - {"cmd":"pick_take","track":NAME,"take":N}                        Record: take N plays where it was recorded ("record" in song_state lists the takes)
 - {"cmd":"delete_take","track":NAME,"take":N}                      Record: remove take N (undo brings it back)
 - {"cmd":"listen_take","track":NAME,"take":N}                      Record: play take N on its own, once
+- {"cmd":"set_reference","track":NAME,"to":NAME}   Producer: links a recorded track to the stem it replaces (to: the stem's name), the reference its takes are graded against (null unlinks). "grades" in song_state shows the link
+- {"cmd":"grade_track","track":NAME,"take":N}   Producer: grades the takes of a recorded track against its reference (all of them, or take N) and keeps the grades on the track. Per take: a score out of 100; timing (ms behind or ahead of the reference on the whole, how far it moves around that, the share of half bars within 25 ms; a guitar's clean signal is what is timed, where it was kept); for an instrument, how alike the notes are per beat (differences are marked as possible slips and never scored: the player's own reading of the part is not a fault); for a voice, pitch (cents sharp or flat on the whole, the share of singing within 35 cents; an octave apart counts as the same note). It also leaves marks on the track's lane at the bars to listen to again (early, late, uneven, missed, notes, sharp, flat, pitch) and names the best take of each recording run. With no reference linked it uses the only stem of the track's kind. Not undone; grading again replaces the grades. Takes about a second per take of a whole song
+- {"cmd":"dismiss_mark","track":NAME,"bar":N,"kind":"late","reason":"laid back on purpose"}   Producer: dismisses the critiques at bar N of a graded track as not faults (all there, or one kind), with the musician's reason. Nothing of that sort is held against any take of the track over those bars from then on, the scores are measured again without them, and the reasons are listed by grade_track: read them as what the musician wants this part to be. "restore":true counts them again
 Pick the fade by what the user wants: "fade the vocal out two seconds into Chorus 1" is fade out from "Chorus 1+2s" to the end of a fade length (2–4 s unless they give one, e.g. to "Chorus 1+5s"); "fade it and clip it", "fade and cut the rest" or "get rid of the tail" all mean one fade command: it already clips. "The rest" means the rest of that section unless the user says the song; the part comes back in later sections. Use "levels" to check where the part plays again and say so ("the vocal comes back at Verse 2, bar 65"). Use set_fades only to shape the existing edges of a clip. A fade can't span a gap or an existing split; split work into one fade per clip if it must. Fades go to silence; there is no partial volume ride yet (say so if asked to "duck" or "bring down" a part over time, and offer a fade or set_clip_gain on a split-out piece instead).
 Cuts and splits get a tiny automatic declick, so they never pop; use set_fades for audible fades. To "clip out" a part (e.g. the original guitar in bars 33–40), use cut_region; to keep it for later, use mute_region. After a cut, add short fades (10–50 ms) only if asked or if the cut lands mid-note.
 
@@ -299,6 +302,12 @@ fn brief(e: &Engine) -> Value {
         "reverb": s.reverb.summary(),
         "practice": sum.as_ref().map(|x| serde_json::to_value(&x.practice).unwrap_or_default()),
         "record": serde_json::to_value(e.record_summary()).unwrap_or_default(),
+        "grades": s.tracks.iter().filter(|t| t.reference.is_some() || !t.grades.is_empty()).map(|t| json!({
+            "track": t.name,
+            "reference": t.reference.and_then(|r| s.track(r)).map(|r| r.name.clone()),
+            "takes": t.grades.iter().map(|g| json!({ "take": t.take(g.take).map(|k| k.number), "plays": t.picked(g.take), "summary": g.summary(), "open_marks": g.marks.iter().filter(|m| m.dismissed.is_none()).count() })).collect::<Vec<_>>(),
+            "dismissed": t.dismissed.iter().map(|d| json!({ "bars": format!("{}–{}", s.s_to_bar(d.t_s).floor(), s.s_to_bar(d.end_s - 1e-6).floor()), "kind": d.kind.label(), "reason": d.reason })).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
         "tabs": s.tracks.iter().filter_map(|t| t.tab.as_ref().map(|tab| json!({
             "track": t.name,
             "key": tab.key,

@@ -6,6 +6,7 @@
 //!   grid, linear drift and the tempo that would remove it, per-20 s median offsets.
 //! - [`downbeat`]: which eighth-note phase is beat 1 (kick-weighted), and where bar 1 falls.
 //! - [`sections`]: song sections from which stems play in each 4-bar phrase.
+//! - [`grade`]: a recorded take against the stem it replaces: timing, notes, sung pitch.
 //!
 //! Everything here is pure computation on mono `f32` samples, so it is tested without audio
 //! hardware and runs off the audio thread.
@@ -13,6 +14,7 @@
 pub mod repeats;
 pub mod drums;
 pub mod kitmatch;
+pub mod grade;
 
 use rustfft::{FftPlanner, num_complex::Complex};
 use aquafire_studio_model::{Role, Section};

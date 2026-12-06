@@ -22,6 +22,7 @@ pub mod render;
 pub mod strip;
 pub mod tone;
 mod reamp;
+mod grade;
 
 use arc_swap::ArcSwap;
 use render::{RenderState, RenderTrack, Transport};
@@ -1009,6 +1010,41 @@ pub enum Command {
     DeleteTake { track: String, take: u32 },
     /// Record: plays one take on its own, once, from where it starts.
     ListenTake { track: String, take: u32 },
+    /// Producer: links a recorded track to the stem it replaces (`to`, a track with audio of
+    /// its own), the reference its takes are graded against. null unlinks it.
+    SetReference {
+        track: String,
+        #[serde(default)]
+        to: Option<String>,
+    },
+    /// Producer: grades the takes of a recorded track (or one, by its number) against its
+    /// reference and keeps the grades on the track: a score out of 100, timing (where the
+    /// take sits against the reference, half bar by half bar; a guitar's clean signal is
+    /// timed where it was kept), for an instrument how alike the notes are (differences are
+    /// marked as possible slips, never scored: the part may be the player's own reading),
+    /// for a voice the sung pitch in cents; marks at the bars to listen to again, and the
+    /// best take of each recording run. A track with no reference linked uses the only stem
+    /// of its kind. Grades are not undone; grading again replaces them.
+    GradeTrack {
+        track: String,
+        #[serde(default)]
+        take: Option<u32>,
+    },
+    /// Producer: dismisses the critiques at `bar` on a graded track as not faults (all of
+    /// them there, or one `kind`: early, late, uneven, missed, notes, sharp, flat, pitch),
+    /// with the `reason`. Nothing of that sort is held against any take of the track over
+    /// that stretch from then on, and the scores are measured again without it. `restore`
+    /// counts them again.
+    DismissMark {
+        track: String,
+        bar: f64,
+        #[serde(default)]
+        kind: Option<String>,
+        #[serde(default)]
+        reason: Option<String>,
+        #[serde(default)]
+        restore: bool,
+    },
     /// Practice: bars of click (0–4) before playback starts; `each_pass` also counts in before
     /// every pass of the loop. Practice settings apply only in Practice mode and are not undone.
     SetCountIn { bars: u32, #[serde(default)] each_pass: Option<bool> },
@@ -1136,7 +1172,7 @@ impl Command {
     }
     /// Practice settings: saved with the song but not undo steps.
     fn is_setting(&self) -> bool {
-        matches!(self, Command::SetCountIn { .. } | Command::SetLoopGap { .. } | Command::SetPracticePart { .. } | Command::SetPartLevel { .. } | Command::SetSpeed { .. } | Command::TrackTone { .. } | Command::ClearTrackTone { .. })
+        matches!(self, Command::SetCountIn { .. } | Command::SetLoopGap { .. } | Command::SetPracticePart { .. } | Command::SetPartLevel { .. } | Command::SetSpeed { .. } | Command::TrackTone { .. } | Command::ClearTrackTone { .. } | Command::GradeTrack { .. } | Command::DismissMark { .. })
     }
 }
 
@@ -2072,7 +2108,8 @@ impl Engine {
             .flat_map(|t| {
                 t.takes.iter().map(move |k| {
                     let plays = if t.picked(k.id) { " (plays)" } else { "" };
-                    format!("{} take {}: bars {}–{}, {:.1} s{plays}", t.name, k.number, fmt_bar(s.s_to_bar(k.start_s)), fmt_bar(s.s_to_bar(k.end_s())), k.len_s)
+                    let graded = t.grade(k.id).map(|g| format!(", graded {}", g.score)).unwrap_or_default();
+                    format!("{} take {}: bars {}–{}, {:.1} s{plays}{graded}", t.name, k.number, fmt_bar(s.s_to_bar(k.start_s)), fmt_bar(s.s_to_bar(k.end_s())), k.len_s)
                 })
             })
             .collect();
@@ -3595,7 +3632,7 @@ impl Engine {
                 };
                 let midi = instrument.map(|instrument| Midi { instrument, notes: Vec::new(), mix: Default::default(), profile: None, feel: Default::default() });
                 let id = s.tracks.iter().map(|t| t.id).max().map_or(0, |m| m + 1);
-                let track = Track { id, name: name.to_string(), role, source: Source::Recorded, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(Vec::new()), takes: Vec::new(), group_id: None, midi, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default() };
+                let track = Track { id, name: name.to_string(), role, source: Source::Recorded, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(Vec::new()), takes: Vec::new(), group_id: None, midi, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default(), reference: None, grades: Vec::new(), dismissed: Vec::new() };
                 self.edit(|song| {
                     song.tracks.push(track);
                     Ok(())
@@ -4852,6 +4889,7 @@ impl Engine {
                     let t = song.track_mut(id).unwrap();
                     let was_playing = t.picked(k.id);
                     t.takes.retain(|x| x.id != k.id);
+                    t.grades.retain(|g| g.take != k.id);
                     let clips = t.clips.get_or_insert_with(Vec::new);
                     clips.retain(|c| c.take != Some(k.id));
                     if was_playing && let Some(n) = t.takes.iter().rev().find(|x| x.group == k.group).cloned() {
@@ -4867,6 +4905,9 @@ impl Engine {
                 let then = instead.map(|n| format!("; take {n} plays")).unwrap_or_default();
                 format!("{}: take {} deleted{then}", self.track_name(id), k.number)
             }
+            Command::SetReference { track, to } => self.set_reference(track, to.as_deref())?,
+            Command::GradeTrack { track, take } => self.grade_track(track, *take)?,
+            Command::DismissMark { track, bar, kind, reason, restore } => self.dismiss_mark(track, *bar, kind.as_deref(), reason.as_deref(), *restore)?,
             Command::ListenTake { track, take } => {
                 if self.rec.is_some() {
                     return Err(Error::Invalid("stop recording first".into()));
@@ -5350,7 +5391,7 @@ impl Engine {
         // The new track takes the first one's place, so it keeps its role (and colour).
         let role = roles[0];
         let id = s.tracks.iter().map(|t| t.id).max().map_or(0, |m| m + 1);
-        let track = Track { id, name: name.to_string(), role, source: Source::Stem, file: rel.clone(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::whole(audio.seconds())]), takes: Vec::new(), group_id: join, midi: None, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default() };
+        let track = Track { id, name: name.to_string(), role, source: Source::Stem, file: rel.clone(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::whole(audio.seconds())]), takes: Vec::new(), group_id: join, midi: None, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default(), reference: None, grades: Vec::new(), dismissed: Vec::new() };
         self.audio.insert(id, audio);
         let merged: Vec<String> = s.tracks.iter().filter(|t| ids.contains(&t.id)).map(|t| t.name.clone()).collect();
         self.edit(|song| {
@@ -6127,7 +6168,7 @@ mod tests {
         e.set_autosave(false);
         let mut song = empty_song();
         let midi = Midi { instrument: aquafire_studio_model::Instrument::DrumGizmo { kit: "/no/such/kit.xml".into() }, notes: vec![], mix: Default::default(), profile: None, feel: Default::default() };
-        song.tracks = vec![Track { id: 0, name: "Kit".into(), role: Role::Drums, source: Source::Stem, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: None, takes: vec![], group_id: None, midi: Some(midi), tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default() }];
+        song.tracks = vec![Track { id: 0, name: "Kit".into(), role: Role::Drums, source: Source::Stem, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: None, takes: vec![], group_id: None, midi: Some(midi), tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default(), reference: None, grades: Vec::new(), dismissed: Vec::new() }];
         e.song = Some(Arc::new(song));
         e.song_dir = Some(dir.clone());
         (e, dir)
@@ -6372,7 +6413,7 @@ mod tests {
         e.set_autosave(false);
         let mut song = empty_song();
         song.length_s = 1.0;
-        let stem = |id: u32, name: &str, pan: f32, mute: bool| Track { id, name: name.into(), role: Role::Guitar, source: Source::Stem, file: PathBuf::new(), gain_db: -6.0, pan, mute, solo: false, clips: Some(vec![Clip::whole(1.0)]), takes: vec![], group_id: None, midi: None, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default() };
+        let stem = |id: u32, name: &str, pan: f32, mute: bool| Track { id, name: name.into(), role: Role::Guitar, source: Source::Stem, file: PathBuf::new(), gain_db: -6.0, pan, mute, solo: false, clips: Some(vec![Clip::whole(1.0)]), takes: vec![], group_id: None, midi: None, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default(), reference: None, grades: Vec::new(), dismissed: Vec::new() };
         song.tracks = vec![stem(0, "Drums", 0.0, false), stem(1, "Gtr L", -1.0, false), stem(2, "Gtr R", 1.0, true)];
         song.tracks[0].role = Role::Drums;
         e.song = Some(Arc::new(song));
@@ -6402,7 +6443,7 @@ mod tests {
         e.set_autosave(false);
         let mut song = empty_song();
         song.length_s = 1.0;
-        song.tracks = vec![Track { id: 0, name: "Bass".into(), role: Role::Bass, source: Source::Stem, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::whole(1.0)]), takes: vec![], group_id: None, midi: None, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default() }];
+        song.tracks = vec![Track { id: 0, name: "Bass".into(), role: Role::Bass, source: Source::Stem, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::whole(1.0)]), takes: vec![], group_id: None, midi: None, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default(), reference: None, grades: Vec::new(), dismissed: Vec::new() }];
         e.song = Some(Arc::new(song));
         e.song_dir = Some(dir);
         let tone: Vec<f32> = (0..48_000).map(|i| (i as f32 * 100.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5).collect();
@@ -6444,7 +6485,7 @@ mod tests {
         e.set_autosave(false);
         let mut song = empty_song();
         song.length_s = 1.0;
-        song.tracks = vec![Track { id: 0, name: "Bass".into(), role: Role::Bass, source: Source::Stem, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::whole(1.0)]), takes: vec![], group_id: None, midi: None, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default() }];
+        song.tracks = vec![Track { id: 0, name: "Bass".into(), role: Role::Bass, source: Source::Stem, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::whole(1.0)]), takes: vec![], group_id: None, midi: None, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default(), reference: None, grades: Vec::new(), dismissed: Vec::new() }];
         e.song = Some(Arc::new(song));
         e.song_dir = Some(dir);
         let tone: Vec<f32> = (0..48_000).map(|i| (i as f32 * 100.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5).collect();
@@ -6515,7 +6556,7 @@ mod tests {
         e.set_autosave(false);
         let mut song = empty_song();
         song.length_s = 1.0;
-        song.tracks = vec![Track { id: 0, name: "Vox".into(), role: Role::Guitar, source: Source::Stem, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::whole(1.0)]), takes: vec![], group_id: None, midi: None, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default() }];
+        song.tracks = vec![Track { id: 0, name: "Vox".into(), role: Role::Guitar, source: Source::Stem, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::whole(1.0)]), takes: vec![], group_id: None, midi: None, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default(), reference: None, grades: Vec::new(), dismissed: Vec::new() }];
         e.song = Some(Arc::new(song));
         e.song_dir = Some(dir);
         let tone: Vec<f32> = (0..48_000).map(|i| (i as f32 * 220.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5).collect();
@@ -6545,7 +6586,7 @@ mod tests {
         e.set_autosave(false);
         let mut song = empty_song();
         song.length_s = 10.0;
-        song.tracks = vec![Track { id: 0, name: "Vox".into(), role: Role::Guitar, source: Source::Stem, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::whole(10.0)]), takes: vec![], group_id: None, midi: None, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default() }];
+        song.tracks = vec![Track { id: 0, name: "Vox".into(), role: Role::Guitar, source: Source::Stem, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::whole(10.0)]), takes: vec![], group_id: None, midi: None, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default(), reference: None, grades: Vec::new(), dismissed: Vec::new() }];
         e.song = Some(Arc::new(song));
         e.song_dir = Some(std::env::temp_dir());
         let src = Arc::new(project::Audio { sample_rate: 48_000, channels: vec![(0..480_000).map(|i| (i as f32 * 0.05).sin() * 0.25).collect()] });
@@ -6593,7 +6634,7 @@ mod tests {
         let mut e = Engine::new(std::env::temp_dir().join("aquafire-studio-no-album"));
         e.set_autosave(false);
         let mut song = empty_song();
-        let tr = |id: u32, name: &str| Track { id, name: name.into(), role: Role::Guitar, source: Source::Stem, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::whole(1.0)]), takes: vec![], group_id: None, midi: None, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default() };
+        let tr = |id: u32, name: &str| Track { id, name: name.into(), role: Role::Guitar, source: Source::Stem, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::whole(1.0)]), takes: vec![], group_id: None, midi: None, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default(), reference: None, grades: Vec::new(), dismissed: Vec::new() };
         song.tracks = vec![tr(0, "Gtr L"), tr(1, "Drums"), tr(2, "Gtr R"), tr(3, "Bass")];
         e.song = Some(Arc::new(song));
         e.song_dir = Some(std::env::temp_dir());
@@ -6784,6 +6825,75 @@ mod tests {
         assert!(matches!(c, Command::Fade { to: Pos::Bar(_), .. }));
     }
 
+    /// Eighth notes at 120 for 8 bars as plucked tones, each bar on its own root, with bar
+    /// `drag` (from 0) late by `ms`.
+    fn plucked(drag: usize, ms: f64) -> Audio {
+        let sr = 48_000.0f64;
+        let mut x = vec![0.0f32; (16.5 * sr) as usize];
+        for b in 0..8 {
+            for k in 0..8 {
+                let t = 0.1 + b as f64 * 2.0 + k as f64 * 0.25 + if b == drag { ms / 1000.0 } else { 0.0 };
+                let hz = [110.0, 146.83, 164.81, 130.81][b % 4];
+                let a = (t * sr) as usize;
+                for i in 0..(0.22 * sr) as usize {
+                    let s = i as f32 / sr as f32;
+                    x[a + i] += 0.4 * (s * 400.0).min(1.0) * (-s * 9.0).exp() * (1..=4).map(|h| (2.0 * std::f32::consts::PI * hz * h as f32 * s).sin() / h as f32).sum::<f32>();
+                }
+            }
+        }
+        Audio { sample_rate: 48_000, channels: vec![x] }
+    }
+
+    #[test]
+    fn takes_are_graded_against_their_reference_and_a_critique_can_be_dismissed() {
+        let dir = std::env::temp_dir().join(format!("sf-grade-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("audio/gtr")).unwrap();
+        let mut e = Engine::new(dir.join("album"));
+        e.set_autosave(false);
+        let take = |id: u32, file: &str| Take { id, number: id, group: 1, file: file.into(), di: None, start_s: 0.0, len_s: 16.5, tone: String::new(), tone_key: None, level_db: Some(0.0), peak_db: -6.0 };
+        let track = |id: u32, name: &str, source: Source, takes: Vec<Take>| Track { id, name: name.into(), role: Role::Guitar, source, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: None, takes, group_id: None, midi: None, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default(), reference: None, grades: Vec::new(), dismissed: Vec::new() };
+        let mut song = empty_song();
+        song.tracks = vec![track(1, "Guitar", Source::Stem, vec![]), track(2, "Rhythm", Source::Recorded, vec![take(1, "audio/gtr/take-1.wav"), take(2, "audio/gtr/take-2.wav")])];
+        song.tracks[1].clips = Some(vec![Clip::of_take(&song.tracks[1].takes[1])]);
+        e.song = Some(Arc::new(song));
+        e.song_dir = Some(dir.clone());
+        e.audio.insert(1, Arc::new(plucked(99, 0.0)));
+        // Take 1 is with the reference; take 2 drags bar 6 by 45 ms. One in memory, one on disk.
+        e.takes.insert((2, 1), Arc::new(plucked(99, 0.0)));
+        project::write_wav(&dir.join("audio/gtr/take-2.wav"), &plucked(5, 45.0)).unwrap();
+
+        assert!(e.execute(Command::GradeTrack { track: "Guitar".into(), take: None }, Who::You).is_err());
+        let said = e.execute(Command::GradeTrack { track: "Rhythm".into(), take: None }, Who::You).unwrap();
+        assert!(said.starts_with("Rhythm against Guitar") && said.contains("Best of the 2 takes over bars 1 to 9: take 1"), "{said}");
+        assert!(said.contains("bar 6 [late] Bar 6: behind the reference"), "{said}");
+        let t = e.song().unwrap().tracks[1].clone();
+        // With no link, the only stem of its kind was taken and is now linked.
+        assert_eq!(t.reference, Some(1));
+        let (one, two) = (t.grade(1).unwrap().clone(), t.grade(2).unwrap().clone());
+        assert!(one.score >= 98 && two.score < one.score && one.marks.is_empty(), "{} {}", one.score, two.score);
+        // The take that plays shows its marks on the lane.
+        assert_eq!(t.marks().iter().map(|(n, m)| (*n, m.kind)).collect::<Vec<_>>(), vec![(2, aquafire_studio_model::MarkKind::Late)]);
+        // Grades are not an undo step.
+        assert!(e.history.is_empty());
+
+        let said = e.execute(Command::DismissMark { track: "Rhythm".into(), bar: 6.0, kind: None, reason: Some("laid back on purpose".into()), restore: false }, Who::You).unwrap();
+        assert!(said.contains("dismissed at bar 6 (late): laid back on purpose"), "{said}");
+        let t = e.song().unwrap().tracks[1].clone();
+        let after = t.grade(2).unwrap();
+        assert!(after.score > two.score && after.marks.iter().all(|m| m.dismissed.as_deref() == Some("laid back on purpose")), "{after:?}");
+        assert!(e.execute(Command::DismissMark { track: "Rhythm".into(), bar: 2.0, kind: None, reason: None, restore: false }, Who::You).is_err());
+        e.execute(Command::DismissMark { track: "Rhythm".into(), bar: 6.5, kind: None, reason: None, restore: true }, Who::You).unwrap();
+        assert_eq!(e.song().unwrap().tracks[1].grade(2).unwrap().score, two.score);
+
+        e.execute(Command::SetReference { track: "Rhythm".into(), to: None }, Who::You).unwrap();
+        assert!(e.song().unwrap().tracks[1].reference.is_none() && e.history.len() == 1);
+        assert!(e.execute(Command::SetReference { track: "Rhythm".into(), to: Some("Rhythm".into()) }, Who::You).is_err());
+        e.execute(Command::DeleteTake { track: "Rhythm".into(), take: 2 }, Who::You).unwrap();
+        assert!(e.song().unwrap().tracks[1].grade(2).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_take_plays_its_clean_guitar_through_the_tracks_tone() {
         let dir = std::env::temp_dir().join(format!("sf-reamp-{}", std::process::id()));
@@ -6802,7 +6912,7 @@ mod tests {
         tone.gate.on = false;
         let take = Take { id: 1, number: 1, group: 1, file: "audio/gtr/take-1.wav".into(), di: Some("audio/gtr/take-1-di.wav".into()), start_s: 0.0, len_s: 0.5, tone: String::new(), tone_key: None, level_db: Some(0.0), peak_db: 0.0 };
         let mut song = empty_song();
-        song.tracks = vec![Track { eq: Default::default(), tape: Default::default(), strip: Default::default(), id: 1, name: "Gtr".into(), role: Role::Guitar, source: Source::Recorded, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(Vec::new()), takes: vec![take], group_id: None, midi: None, tab: None, tone: Some(tone) }];
+        song.tracks = vec![Track { eq: Default::default(), tape: Default::default(), strip: Default::default(), reference: None, grades: Vec::new(), dismissed: Vec::new(), id: 1, name: "Gtr".into(), role: Role::Guitar, source: Source::Recorded, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(Vec::new()), takes: vec![take], group_id: None, midi: None, tab: None, tone: Some(tone) }];
         e.song = Some(Arc::new(song));
         e.song_dir = Some(dir.clone());
         e.takes.insert((1, 1), Arc::new(silent));
@@ -6852,7 +6962,7 @@ mod tests {
         let take = Take { id: 1, number: 1, group: 1, file: "audio/gtr/take-1.wav".into(), di: Some("audio/gtr/take-1-di.wav".into()), start_s: 0.0, len_s: 0.5, tone: String::new(), tone_key: None, level_db: Some(-6.0), peak_db: 0.0 };
         let mut song = empty_song();
         song.click.enabled = false;
-        song.tracks = vec![Track { eq: Default::default(), tape: Default::default(), strip: Default::default(), id: 1, name: "Gtr".into(), role: Role::Guitar, source: Source::Recorded, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::of_take(&take)]), takes: vec![take], group_id: None, midi: None, tab: None, tone: Some(tone.clone()) }];
+        song.tracks = vec![Track { eq: Default::default(), tape: Default::default(), strip: Default::default(), reference: None, grades: Vec::new(), dismissed: Vec::new(), id: 1, name: "Gtr".into(), role: Role::Guitar, source: Source::Recorded, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::of_take(&take)]), takes: vec![take], group_id: None, midi: None, tab: None, tone: Some(tone.clone()) }];
         e.song = Some(Arc::new(song));
         e.song_dir = Some(dir.clone());
         e.takes.insert((1, 1), Arc::new(silent));
@@ -6903,7 +7013,7 @@ mod tests {
         let mut e = Engine::new(std::env::temp_dir().join("aquafire-studio-no-album"));
         e.set_autosave(false);
         let mut song = empty_song();
-        let tr = |id: u32, name: &str, source| Track { id, name: name.into(), role: Role::Guitar, source, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(Vec::new()), takes: vec![], group_id: None, midi: None, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default() };
+        let tr = |id: u32, name: &str, source| Track { id, name: name.into(), role: Role::Guitar, source, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(Vec::new()), takes: vec![], group_id: None, midi: None, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default(), reference: None, grades: Vec::new(), dismissed: Vec::new() };
         song.tracks = vec![tr(0, "Stem", Source::Stem), tr(1, "Rhythm L", Source::Recorded), tr(2, "Rhythm R", Source::Recorded)];
         e.song = Some(Arc::new(song));
         e.song_dir = Some(std::env::temp_dir());
@@ -6943,7 +7053,7 @@ mod tests {
         let mut e = Engine::new(std::env::temp_dir().join("aquafire-studio-no-album"));
         e.set_autosave(false);
         let mut song = empty_song();
-        let tr = |id: u32, name: &str, pan: f32| Track { id, name: name.into(), role: Role::Guitar, source: Source::Recorded, file: PathBuf::new(), gain_db: 0.0, pan, mute: false, solo: false, clips: Some(Vec::new()), takes: vec![], group_id: None, midi: None, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default() };
+        let tr = |id: u32, name: &str, pan: f32| Track { id, name: name.into(), role: Role::Guitar, source: Source::Recorded, file: PathBuf::new(), gain_db: 0.0, pan, mute: false, solo: false, clips: Some(Vec::new()), takes: vec![], group_id: None, midi: None, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default(), reference: None, grades: Vec::new(), dismissed: Vec::new() };
         song.tracks = vec![tr(1, "Gtr L", -0.6), tr(2, "Gtr R", 0.6), tr(3, "Lead", 0.0)];
         e.song = Some(Arc::new(song));
         e.song_dir = Some(std::env::temp_dir());
@@ -7002,7 +7112,7 @@ mod tests {
     #[test]
     fn an_older_song_with_one_sound_for_a_group_gets_a_group_stack() {
         let mut song = empty_song();
-        let tr = |id: u32, name: &str| Track { id, name: name.into(), role: Role::Guitar, source: Source::Recorded, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(Vec::new()), takes: vec![], group_id: Some(1), midi: None, tab: None, tone: None, eq: Default::default(), tape: aquafire_studio_model::Tape { on: true, ..Default::default() }, strip: Default::default() };
+        let tr = |id: u32, name: &str| Track { id, name: name.into(), role: Role::Guitar, source: Source::Recorded, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(Vec::new()), takes: vec![], group_id: Some(1), midi: None, tab: None, tone: None, eq: Default::default(), tape: aquafire_studio_model::Tape { on: true, ..Default::default() }, strip: Default::default(), reference: None, grades: Vec::new(), dismissed: Vec::new() };
         song.tracks = vec![tr(1, "Gtr L"), tr(2, "Gtr R")];
         let mut v = serde_json::to_value(&song).unwrap();
         v["groups"] = serde_json::json!([{ "id": 1, "name": "Guitars", "shared": true }]);
@@ -7021,7 +7131,7 @@ mod tests {
         let mut e = Engine::new(std::env::temp_dir().join("aquafire-studio-no-album"));
         e.set_autosave(false);
         let mut song = empty_song();
-        let tr = |id: u32, name: &str| Track { id, name: name.into(), role: Role::Guitar, source: Source::Stem, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::whole(1.0)]), takes: vec![], group_id: None, midi: None, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default() };
+        let tr = |id: u32, name: &str| Track { id, name: name.into(), role: Role::Guitar, source: Source::Stem, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::whole(1.0)]), takes: vec![], group_id: None, midi: None, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default(), reference: None, grades: Vec::new(), dismissed: Vec::new() };
         song.tracks = vec![tr(0, "Drums"), tr(1, "Gtr L"), tr(2, "Gtr R"), tr(3, "Bass"), tr(4, "Vox")];
         e.song = Some(Arc::new(song));
         e.song_dir = Some(std::env::temp_dir());
