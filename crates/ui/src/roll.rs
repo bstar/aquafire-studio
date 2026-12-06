@@ -483,7 +483,7 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View, st: &mut State) -> Vec<Action> {
             ((song.s_to_bar(v.play_s) + 1e-6).floor().max(1.0), 1)
         };
         if !pitched {
-        ui.menu_button(egui::RichText::new("Patterns ▾").font(fonts::semi(13.0)).color(t.bright), |ui| {
+        widgets::typing_menu_button(ui, egui::RichText::new("Patterns ▾").font(fonts::semi(13.0)).color(t.bright), |ui| {
             ui.set_min_width(320.0);
             let what = if bars == 1 { format!("bar {from_bar:.0}") } else { format!("bars {from_bar:.0}–{:.0}", from_bar + bars as f64 - 1.0) };
             ui.label(egui::RichText::new(format!("Save {what} as a pattern (from the selection, the loop, or the bar at the playhead)")).font(fonts::ui(12.0)).color(t.dim));
@@ -493,6 +493,7 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View, st: &mut State) -> Vec<Action> {
                     out.push(Action::Run(Command::SavePattern { track: v.name(), name: st.name.trim().to_string(), from_bar, bars }));
                     st.name.clear();
                     st.patterns_at = None;
+                    ui.close();
                 }
             });
             ui.separator();
@@ -505,16 +506,19 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View, st: &mut State) -> Vec<Action> {
                     ui.label(egui::RichText::new(format!("{} · {} bar{}", p.name, p.bars, if p.bars == 1 { "" } else { "s" })).font(fonts::semi(13.0)).color(t.bright));
                     if widgets::pill_small(ui, t, &format!("Stamp at bar {at:.0}")).on_hover_text("Writes it from the bar the playhead is in, replacing what is there").clicked() {
                         out.push(Action::Run(Command::StampPattern { track: v.name(), name: p.name.clone(), at_bar: at, times: None, replace: None }));
+                        ui.close();
                     }
                     if let Some((a, b)) = v.loop_bars
                         && widgets::pill_small(ui, t, "Fill the loop").on_hover_text("Repeats it across the looped bars").clicked()
                     {
                         let times = ((b - a) / p.bars as f64 - 1e-6).ceil().max(1.0) as u32;
                         out.push(Action::Run(Command::StampPattern { track: v.name(), name: p.name.clone(), at_bar: a, times: Some(times), replace: None }));
+                        ui.close();
                     }
                     if widgets::pill_small(ui, t, "Delete").clicked() {
                         out.push(Action::Run(Command::DeletePattern { name: p.name.clone() }));
                         st.patterns_at = None;
+                        ui.close();
                     }
                 });
             }

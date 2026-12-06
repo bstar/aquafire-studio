@@ -690,3 +690,19 @@ pub fn round_off(p: &egui::Painter, r: egui::Rect, radius: f32, top: bool, bg: C
     }
     p.line_segment([Pos2::new(r.left() + rad, y + dir * 0.5), Pos2::new(r.right() - rad, y + dir * 0.5)], Stroke::new(1.0, line));
 }
+
+/// A right-click menu with something to type in. egui's own menus close on any click,
+/// one inside them too, so a click into a text field shut the menu before a letter was
+/// typed. This one closes on a click outside, on Escape, or when its content calls
+/// `ui.close()`: every button in it must.
+pub fn typing_context_menu(resp: &Response, add: impl FnOnce(&mut Ui)) {
+    egui::Popup::context_menu(resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(add);
+}
+
+/// A menu button whose menu has something to type in (see [`typing_context_menu`]).
+pub fn typing_menu_button(ui: &mut Ui, text: egui::RichText, add: impl FnOnce(&mut Ui)) -> Response {
+    egui::containers::menu::MenuButton::new(text)
+        .config(egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside))
+        .ui(ui, add)
+        .0
+}

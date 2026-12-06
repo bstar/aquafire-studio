@@ -104,7 +104,7 @@ pub fn header(ui: &mut Ui, t: &Theme, song: &Song, of: Of, album: &Path, st: &mu
                     }
                 }
             });
-            ui.menu_button(RichText::new("Saved stacks ▾").font(fonts::semi(13.0)).color(ink), |ui| {
+            widgets::typing_menu_button(ui, RichText::new("Saved stacks ▾").font(fonts::semi(13.0)).color(ink), |ui| {
                 ui.set_min_width(300.0);
                 text(ui, "Save this stack in the album, for any song".into(), t.dim);
                 ui.horizontal(|ui| {

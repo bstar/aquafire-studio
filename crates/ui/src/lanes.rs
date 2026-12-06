@@ -725,7 +725,7 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
             actions.push(Action::EditNotes(tr.id));
         }
         let armed_here = Some(tr.id) == armed;
-        nresp.context_menu(|ui| track_menu(ui, t, tr, v.rec.is_some().then_some(armed_here), &mut actions));
+        widgets::typing_context_menu(&nresp, |ui| track_menu(ui, t, tr, v.rec.is_some().then_some(armed_here), &mut actions));
         // The grip (top left): slide the track to a new place. It never groups.
         let grip = Rect::from_min_size(Pos2::new(col.left() + 2.0, col.top() + 7.0), Vec2::new(14.0, 20.0));
         let gresp = ui.interact(grip.intersect(lanes_area), ui.make_persistent_id(("track_grip", tr.id)), Sense::drag()).on_hover_text("Drag to slide this track to a new place.\nIt does not group it.");
@@ -2069,7 +2069,7 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View) -> Vec<Action> {
         if hit.clicked() {
             actions.push(Action::Locate(s.s_to_bar(m.t_s)));
         }
-        hit.context_menu(|ui| {
+        widgets::typing_context_menu(&hit, |ui| {
             ui.set_min_width(300.0);
             ui.label(egui::RichText::new(&m.text).font(fonts::ui(12.0)).color(t.bright));
             if m.dismissed.is_some() {
