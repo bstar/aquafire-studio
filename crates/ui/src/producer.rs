@@ -71,7 +71,7 @@ pub fn dismiss(song: &Song, tr: &Track, m: &Mark, reason: &str, restore: bool) -
     }
 }
 
-pub fn panel(ui: &mut Ui, t: &Theme, song: &Song, tr: &Track, list_h: f32, st: &mut State) -> Vec<Action> {
+pub fn panel(ui: &mut Ui, t: &Theme, song: &Song, tr: &Track, list_h: f32, grading: bool, st: &mut State) -> Vec<Action> {
     let mut out = Vec::new();
     let text = |ui: &mut Ui, s: String, ink| ui.label(RichText::new(s).font(fonts::ui(12.0)).color(ink));
     let reference = tr.reference.and_then(|r| song.track(r));
@@ -107,16 +107,26 @@ pub fn panel(ui: &mut Ui, t: &Theme, song: &Song, tr: &Track, list_h: f32, st: &
             })
             .response
             .on_hover_text("The stem this track replaces: its takes are measured against it");
-            if widgets::pill_small(ui, t, if tr.grades.is_empty() { "Grade takes" } else { "Grade again" })
+            if grading {
+                ui.add(egui::Spinner::new().size(16.0).color(t.accent));
+                ui.label(RichText::new(format!("Grading {} take{}…", tr.takes.len(), if tr.takes.len() == 1 { "" } else { "s" })).font(fonts::semi(13.0)).color(t.accent));
+            } else if widgets::pill_small(ui, t, if tr.grades.is_empty() { "Grade takes" } else { "Grade again" })
                 .on_hover_text("Measures every take against the stem: timing, and pitch for a voice. About a second a take")
                 .clicked()
             {
                 out.push(Action::Grade(Command::GradeTrack { track: tr.name.clone(), take: None }));
             }
-            if !tr.grades.is_empty() && widgets::pill_small(ui, t, "Ask the producer").on_hover_text("Which take is best, and what to work on").clicked() {
+            if !grading && !tr.grades.is_empty() && widgets::pill_small(ui, t, "Ask the producer").on_hover_text("Which take is best, and what to work on").clicked() {
                 out.push(Action::Ask(format!("Look at the grades of {} and tell me which take to keep and what to work on.", tr.name)));
             }
         });
+        if grading {
+            ui.add_space(4.0);
+            text(ui, "Measuring each take against the stem, about a second a take. The scores and marks show here when it is done.".into(), t.dim);
+        }
+        if tr.grades.is_empty() && grading {
+            return;
+        }
         if tr.grades.is_empty() {
             ui.add_space(4.0);
             text(ui, "Not graded yet. Guitar and bass are graded on timing (their own notes are not held against them); a voice on timing and pitch.".into(), t.dim);

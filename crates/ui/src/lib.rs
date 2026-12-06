@@ -108,7 +108,7 @@ const TABS_GAP: f32 = 8.0;
 
 /// Each tab has one job, and a card shows in one tab only: Sound is what the picked track sounds
 /// like, Arrange what is played and when, Practice learning the part, Record getting a take down,
-/// Mix how loud and where, Chat the assistant.
+/// Mix how loud and where, Producer the assistant and its grades.
 const MODES: [(&str, Mode); 6] = [
     // The picked track's sound: a guitar's tone, a drum track's kit. Still "tone" to the CLI.
     ("Sound", Mode::Tone),
@@ -118,6 +118,8 @@ const MODES: [(&str, Mode); 6] = [
     ("Mix", Mode::Mix),
     ("Producer", Mode::Chat),
 ];
+/// What the app says it is busy with while takes are graded.
+const GRADING: &str = "Grading…";
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
 struct Saved {
@@ -2913,12 +2915,13 @@ impl App {
             && let Some(tr) = producer::track_for(&song, self.selected_track)
         {
             let list_h = (area.height() * 0.42 - 110.0).max(140.0);
-            let top = ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| producer::panel(ui, &t, &song, tr, list_h, &mut self.producer));
+            let grading = self.busy.as_deref() == Some(GRADING);
+            let top = ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| producer::panel(ui, &t, &song, tr, list_h, grading, &mut self.producer));
             area.min.y = (top.response.rect.bottom() + 8.0).min(area.bottom() - 160.0);
             for a in top.inner {
                 match a {
                     producer::Action::Run(c) => self.quick(c),
-                    producer::Action::Grade(c) => self.run(vec![(c, Who::You)], "Grading…"),
+                    producer::Action::Grade(c) => self.run(vec![(c, Who::You)], GRADING),
                     producer::Action::Locate(bar) => self.quick(Command::Locate { bar: bar.into() }),
                     producer::Action::Ask(q) => self.ask(q),
                     producer::Action::Pick(id) => {
