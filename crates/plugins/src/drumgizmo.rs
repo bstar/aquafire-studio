@@ -121,7 +121,7 @@ impl DrumGizmo {
         if kit.midimap.is_none() {
             return Err(format!("{} has no MIDI map next to it", kit.name));
         }
-        let world = livi::World::new();
+        let world = crate::world();
         let plugin = world.plugin_by_uri(URI).ok_or("DrumGizmo is not installed (it comes with the dev shell's LV2_PATH)")?;
         let features = world.try_build_features(livi::FeaturesBuilder { min_block_length: 1, max_block_length: MAX_BLOCK }).map_err(|e| format!("DrumGizmo: {e:?}"))?;
         // SAFETY: DrumGizmo is a plain LV2 instrument with no required features; the instance
@@ -144,6 +144,8 @@ impl DrumGizmo {
         let seq = livi::event::LV2AtomSequence::new(&features, SEQ_BYTES);
         let raw = plugin.raw();
         let files = raw.library_uri().and_then(|n| n.as_uri().and_then(crate::window::file_path)).zip(raw.bundle_uri().as_uri().and_then(crate::window::file_path));
+        // The kit loads for seconds from here on: others must not wait for the plugin world.
+        drop(world);
         let channels: Vec<String> = kit.channels.iter().take(OUTPUTS).cloned().collect();
         let control = crate::drummix::Control::new();
         let mix = Some(crate::drummix::DrumMix::new(&channels, sample_rate as f32, control.clone()));

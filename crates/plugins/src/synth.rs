@@ -51,7 +51,7 @@ pub struct Synth {
 
 /// The instruments installed (on the dev shell's `LV2_PATH`): (URI, name).
 pub fn instruments() -> Vec<(String, String)> {
-    let world = livi::World::new();
+    let world = crate::world();
     let mut v: Vec<_> = world.iter_plugins().filter(|p| p.is_instrument()).map(|p| (p.uri(), p.name())).collect();
     v.sort();
     v
@@ -59,7 +59,7 @@ pub fn instruments() -> Vec<(String, String)> {
 
 /// The presets `uri` ships, by label.
 pub fn presets(uri: &str) -> Vec<Preset> {
-    let world = livi::World::new();
+    let world = crate::world();
     let Some(plugin) = world.plugin_by_uri(uri) else { return Vec::new() };
     let raw = world.raw();
     let class = raw.new_uri("http://lv2plug.in/ns/ext/presets#Preset");
@@ -81,7 +81,7 @@ impl Synth {
     /// Makes the instrument `uri`, optionally on one of its presets. Slow (a sampled piano
     /// reads its samples): run it off the audio thread. `offline` is for bounces.
     pub fn load(uri: &str, preset: Option<&str>, sample_rate: u32, offline: bool) -> Result<Synth, String> {
-        let world = livi::World::new();
+        let world = crate::world();
         let plugin = world.plugin_by_uri(uri).ok_or_else(|| format!("{uri} is not installed (instruments come with the dev shell's LV2_PATH)"))?;
         let name = plugin.name();
         let features = world.try_build_features(livi::FeaturesBuilder { min_block_length: 1, max_block_length: MAX_BLOCK }).map_err(|e| format!("{name}: {e:?}"))?;
@@ -136,7 +136,7 @@ impl Synth {
 
     /// Puts the instrument on a sound: LV2 state as Turtle, as [`Synth::state`] gives it.
     pub fn restore(&mut self, ttl: &str) -> Result<(), String> {
-        let world = livi::World::new();
+        let world = crate::world();
         let state = world.state_from_string(&self.features, ttl).map_err(|e| format!("state: {e:?}"))?;
         self.instance.restore_state(&state).map_err(|e| format!("state: {e:?}"))
     }

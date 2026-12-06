@@ -26,12 +26,12 @@ pub struct Tape {
 /// Whether the plugin is on this process's LV2_PATH (looked up once).
 pub fn installed() -> bool {
     static FOUND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FOUND.get_or_init(|| livi::World::new().plugin_by_uri(URI).is_some())
+    *FOUND.get_or_init(|| crate::world().plugin_by_uri(URI).is_some())
 }
 
 impl Tape {
     pub fn load(sample_rate: u32) -> Result<Tape, String> {
-        let world = livi::World::new();
+        let world = crate::world();
         let plugin = world.plugin_by_uri(URI).ok_or("the tape machine (CHOW Tape Model) is not installed: it comes with the dev shell's LV2_PATH")?;
         let features = world.try_build_features(livi::FeaturesBuilder { min_block_length: 1, max_block_length: BLOCK }).map_err(|e| format!("tape: {e:?}"))?;
         let ports: Vec<livi::Port> = plugin.ports().collect();

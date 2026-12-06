@@ -481,12 +481,15 @@ pub fn open(k: KeysSynth, sound: &str, set: &BTreeMap<String, f32>, sample_rate:
             }
         }
     }
-    // These take their state in over the next blocks (the organ rebuilds itself on a worker
-    // and is silent until it has), so run it quietly until it has settled: notes played
-    // before then are cut off or lost.
+    // These take their state in over the next blocks, so run it quietly until it has settled.
+    // The organ rebuilds itself on a worker and is far too quiet until it has (measured: 11 dB
+    // down with no wait, right from 30 ms on; it gets 600). The synths sound the same after
+    // no wait at all as after 600 ms (within what two loads of one sound differ by), so they
+    // get a few blocks: going through sounds must be quick.
+    let settle_ms = if k == KeysSynth::Organ { 600 } else { 60 };
     let (mut l, mut r) = (vec![0.0f32; 512], vec![0.0f32; 512]);
     let t0 = std::time::Instant::now();
-    while t0.elapsed().as_millis() < 600 {
+    while t0.elapsed().as_millis() < settle_ms {
         keys.run(&[], &mut l, &mut r);
         std::thread::sleep(std::time::Duration::from_millis(2));
     }

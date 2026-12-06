@@ -74,3 +74,27 @@ pub fn open_kit(file: &Path, sample_rate: u32, block: usize, offline: bool) -> R
     let kit = kit::kits_in(folder).into_iter().find(|k| k.file == file).map(Ok).unwrap_or_else(|| read_kit(file, None))?;
     Ok(Box::new(DrumGizmo::load(&kit, sample_rate, block, offline, Duration::from_secs(600))?))
 }
+
+struct Shared(livi::World);
+// SAFETY: the world is only ever reached through the lock in `world`, one thread at a time,
+// and lilv keeps nothing per thread.
+unsafe impl Send for Shared {}
+
+/// The installed LV2 plugins, read once for the whole run and shared behind a lock.
+/// Reading them takes over a second (every bundle on `LV2_PATH` is opened), which every
+/// instrument load and every sound change used to pay twice. A plugin installed while the
+/// app runs is seen after a restart.
+pub struct World(std::sync::MutexGuard<'static, Shared>);
+
+impl std::ops::Deref for World {
+    type Target = livi::World;
+    fn deref(&self) -> &livi::World {
+        &self.0.0
+    }
+}
+
+/// The plugin world, held until the value is dropped: keep it only as long as it is used.
+pub fn world() -> World {
+    static WORLD: std::sync::OnceLock<std::sync::Mutex<Shared>> = std::sync::OnceLock::new();
+    World(WORLD.get_or_init(|| std::sync::Mutex::new(Shared(livi::World::new()))).lock().unwrap_or_else(|e| e.into_inner()))
+}
