@@ -50,6 +50,33 @@ pub(crate) enum UiCmd {
     Click { on: Option<bool> },
     Repeat { on: Option<bool> },
     Volume { db: f32 },
+    Headphones {
+        #[serde(rename = "use")]
+        listen: Option<String>,
+        add: Option<String>,
+        remove: Option<String>,
+        rename: Option<String>,
+        to: Option<String>,
+    },
+    HeadphoneEq {
+        name: Option<String>,
+        on: Option<bool>,
+        preamp_db: Option<f32>,
+        bands: Option<Vec<aquafire_studio_model::EqBand>>,
+        band: Option<usize>,
+        kind: Option<String>,
+        hz: Option<f32>,
+        db: Option<f32>,
+        q: Option<f32>,
+        band_on: Option<bool>,
+        #[serde(default)]
+        remove: bool,
+        #[serde(default)]
+        clear: bool,
+        #[serde(default)]
+        fit_preamp: bool,
+    },
+    HeadphoneFile { name: Option<String>, read: Option<String>, write: Option<String> },
     UiScale { percent: f32 },
     Buffer { mode: String, frames: u32 },
     Output { device: String },
@@ -444,6 +471,50 @@ impl App {
                 self.saved.volume_db = Some(self.transport.volume_db());
                 self.saved.store();
             }
+            UiCmd::Headphones { listen, add, remove, rename, to } => {
+                if let Some(n) = add {
+                    self.phones.add(&n, None)?;
+                }
+                if let Some(n) = rename {
+                    self.phones.rename(&n, &to.ok_or("rename needs \"to\": the new name")?)?;
+                } else if to.is_some() {
+                    return Err("\"to\" goes with \"rename\"".into());
+                }
+                if let Some(n) = remove {
+                    self.phones.remove(&n)?;
+                }
+                if let Some(n) = listen {
+                    self.phones.listen(Some(&n))?;
+                }
+                self.phones_changed()?;
+                return Ok(json!({ "headphones": self.phones_state() }));
+            }
+            UiCmd::HeadphoneEq { name, on, preamp_db, bands, band, kind, hz, db, q, band_on, remove, clear, fit_preamp } => {
+                use aquafire_studio_model::headphones::MAX_BANDS;
+                let kind = match kind {
+                    Some(k) => Some(aquafire_studio_model::BandKind::parse(&k).ok_or_else(|| format!("no band kind called {k}: low_cut, low_shelf, bell, high_shelf, high_cut, notch"))?),
+                    None => None,
+                };
+                let sr = self.snap.song.as_ref().map_or(48_000, |s| s.sample_rate);
+                let h = self.phones.of_mut(name.as_deref())?;
+                let mut eq = h.eq.clone();
+                eq.edit(&h.name, MAX_BANDS, &aquafire_studio_model::eq::EqEdit { on, gain_db: preamp_db, bands, band, kind, hz, db, q, band_on, remove, clear })?;
+                if fit_preamp {
+                    let over = crate::phones::headroom_db(&eq, sr);
+                    eq.gain_db = (eq.gain_db - over).clamp(-aquafire_studio_model::eq::EQ_MAX_DB, 0.0);
+                }
+                h.eq = eq;
+                self.phones_changed()?;
+                return Ok(json!({ "headphones": self.phones_state() }));
+            }
+            UiCmd::HeadphoneFile { name, read, write } => {
+                let said = match (read, write) {
+                    (Some(p), None) => self.phones_read(Some(name.as_deref().unwrap_or("")), std::path::Path::new(&p))?,
+                    (None, Some(p)) => self.phones_write(name.as_deref(), std::path::Path::new(&p))?,
+                    _ => return Err("give read (a file to read a tuning from) or write (a file to write it to)".into()),
+                };
+                return Ok(json!({ "done": said, "headphones": self.phones_state() }));
+            }
             UiCmd::UiScale { percent } => {
                 let s = percent / 100.0;
                 if ![1.0f32, 1.25, 1.5, 1.75, 2.0].iter().any(|x| (x - s).abs() < 0.001) {
@@ -599,6 +670,22 @@ impl App {
     }
 
     /// What the app shows right now, apart from the song itself (`song_state` has that).
+    /// The headphone tunings, for `app_state`.
+    fn phones_state(&self) -> Value {
+        let sr = self.snap.song.as_ref().map_or(48_000, |s| s.sample_rate);
+        json!({
+            "using": self.phones.using,
+            "heard": self.transport.phones.on(),
+            "list": self.phones.list.iter().map(|h| json!({
+                "name": h.name,
+                "on": h.eq.on,
+                "preamp_db": h.eq.gain_db,
+                "bands": h.eq.bands,
+                "over_full_level_db": (crate::phones::headroom_db(&h.eq, sr).max(0.0) * 10.0).round() / 10.0,
+            })).collect::<Vec<_>>(),
+        })
+    }
+
     pub(crate) fn app_state(&self) -> Value {
         let song = self.snap.song.as_deref();
         // The selected drum track, for the Kit view's profile and kit.
@@ -700,6 +787,7 @@ impl App {
                 "live_tracks": self.snap.live.iter().map(|id| tname(Some(*id))).collect::<Vec<_>>(),
                 "recording_track": tname(self.snap.recording),
                 "volume_db": self.transport.volume_db(),
+                "headphones": self.phones_state(),
                 "repeat": self.transport.repeat(),
             },
             "settings": {

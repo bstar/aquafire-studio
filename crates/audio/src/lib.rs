@@ -255,6 +255,8 @@ impl jack::ProcessHandler for Process {
                 r[i] = safety(r[i] + tr[i] * vol);
             }
         }
+        // The headphone tuning: last, on everything that is heard.
+        self.transport.phones.run(state.sample_rate, l, r);
         let ns = started.elapsed().as_nanos() as u64;
         let sh = &self.shared;
         sh.cycles.fetch_add(1, Ordering::Relaxed);

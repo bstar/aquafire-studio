@@ -10,7 +10,8 @@ fn home() -> PathBuf {
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
 }
 
-fn config_dir() -> PathBuf {
+/// Where the app's own settings are (`~/.config/aquafire-studio`).
+pub fn config_dir() -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".config")).join("aquafire-studio")
 }
 

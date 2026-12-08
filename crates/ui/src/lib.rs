@@ -28,6 +28,7 @@ mod kit;
 mod lanes;
 mod master;
 mod producer;
+mod phones;
 mod profiles;
 mod stack;
 mod stage;
@@ -510,6 +511,9 @@ pub struct App {
     track_ui: track::State,
     eq_ui: eq::State,
     master_eq_ui: eq::State,
+    /// The headphone tunings, and the Phones pill's popup.
+    phones: aquafire_studio_model::Headphones,
+    phones_ui: phones::State,
     /// The limiter's reduction for the meter, dB, with a short decay.
     meter_reduction: f32,
     meter_squeeze: f32,
@@ -572,6 +576,8 @@ impl App {
         let render = engine.render_state();
         transport.set_volume_db(saved.volume_db.unwrap_or(0.0));
         transport.set_repeat(saved.repeat);
+        let phones = aquafire_studio_model::Headphones::load();
+        transport.phones.set(phones.heard());
         // Pro Audio first, then the client (the Pro Audio ports only exist after the switch).
         let profile = aquafire_studio_audio::ProfileGuard::engage(aquafire_studio_audio::SCARLETT_CARD);
         let frames = saved
@@ -662,6 +668,8 @@ impl App {
             track_ui: track::State::default(),
             eq_ui: eq::State::default(),
             master_eq_ui: eq::State::default(),
+            phones,
+            phones_ui: phones::State::default(),
             meter_reduction: 0.0,
             meter_squeeze: 0.0,
             drums: Drums::default(),
@@ -2597,6 +2605,7 @@ impl App {
                     widgets::group(ui, &t, Vec2::splat(4.0), 3.0, |ui| {
                         self.settings_pill(ui, &t);
                         self.devices_pill(ui, &t);
+                        self.phones_pill(ui, &t);
                     });
                 });
                 // The album and the song, in a readout that opens the Songs panel, between

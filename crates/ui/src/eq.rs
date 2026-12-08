@@ -19,6 +19,14 @@ pub struct State {
     sel: usize,
     /// The band being dragged in the graph.
     drag: Option<usize>,
+    /// The most bands this EQ holds; 0: a track's ([`MAX_BANDS`]).
+    pub max_bands: usize,
+}
+
+impl State {
+    fn max(&self) -> usize {
+        if self.max_bands == 0 { MAX_BANDS } else { self.max_bands }
+    }
 }
 
 const GRAPH_H: f32 = 150.0;
@@ -110,7 +118,7 @@ pub fn editor(ui: &mut Ui, t: &Theme, eq: &Eq, name: &str, heard: &str, color: C
                     st.sel = i;
                 }
             }
-            if eq.bands.len() < MAX_BANDS && widgets::fl_button(ui, t, "+ Band", None, crate::fl::Face::Up, 22.0).on_hover_text("Add a band (or double-click in the graph)").clicked() {
+            if eq.bands.len() < st.max() && widgets::fl_button(ui, t, "+ Band", None, crate::fl::Face::Up, 22.0).on_hover_text("Add a band (or double-click in the graph)").clicked() {
                 // A new band lands where there is room: between the ones there are.
                 let hz = [1000.0, 250.0, 4000.0, 100.0, 8000.0, 500.0, 2000.0, 60.0][eq.bands.len() % 8];
                 out.push(add(&name, eq.bands.len(), BandKind::Bell, hz, 0.0));
@@ -334,7 +342,7 @@ fn graph(ui: &mut Ui, t: &Theme, eq: &Eq, name: &str, color: Color32, sr: f32, s
     }
     if resp.double_clicked()
         && near.is_none()
-        && eq.bands.len() < MAX_BANDS
+        && eq.bands.len() < st.max()
         && let Some(m) = resp.interact_pointer_pos()
     {
         // Far left or right makes a cut; the rest a bell at the gain pointed at.

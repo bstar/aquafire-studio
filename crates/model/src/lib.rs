@@ -923,6 +923,8 @@ pub mod stack;
 pub use stack::{Stack, StackPreset};
 pub use strip::{RIDE_MAX_DB, RIDE_OFF_DB, Reverb, Ride, Strip};
 pub mod folders;
+pub mod headphones;
+pub use headphones::{Headphone, Headphones};
 pub use eq::{BandKind, Compressor, Eq, EqBand, Limiter, Master};
 pub use tape::{TAPE_SPEEDS, Tape};
 pub use feel::{FEEL_DRUMS, FEEL_PRESETS, Feel, Grid, SwingOn};

@@ -4,6 +4,7 @@
 //! block (an `ArcSwap` guard), mixes the stems with their gains, adds the click, and advances the
 //! transport, wrapping at the loop end.
 
+use aquafire_studio_devices::dsp::{Biquad, Coefs};
 use aquafire_studio_project::Audio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -550,9 +551,92 @@ impl ClickParams {
     }
 }
 
+/// The headphone tuning in use (model `headphones`): an EQ on what is heard and nothing
+/// else. It runs last, after the master, its meter, the listening volume and the monitored
+/// guitar, and never in a bounce.
+#[derive(Debug, Default)]
+pub struct Phones {
+    on: AtomicBool,
+    run: std::sync::Mutex<PhonesRun>,
+}
+
+const PHONE_BANDS: usize = aquafire_studio_model::headphones::MAX_BANDS;
+
+#[derive(Debug)]
+struct PhonesRun {
+    bands: Vec<aquafire_studio_model::EqBand>,
+    gain: f32,
+    /// The rate `coefs` are for; 0: to be worked out.
+    sr: u32,
+    coefs: [Coefs; PHONE_BANDS],
+    z: [[Biquad; PHONE_BANDS]; 2],
+}
+
+impl Default for PhonesRun {
+    fn default() -> PhonesRun {
+        PhonesRun { bands: Vec::new(), gain: 1.0, sr: 0, coefs: [Coefs::IDENTITY; PHONE_BANDS], z: Default::default() }
+    }
+}
+
+impl Phones {
+    /// Hear through `eq` from the next block on; `None`: no tuning.
+    pub fn set(&self, eq: Option<&aquafire_studio_model::Eq>) {
+        let eq = eq.filter(|e| e.active());
+        // Each band keeps its place, so its filter keeps its state while another is moved.
+        let mut bands: Vec<_> = eq.map(|e| e.bands.iter().take(PHONE_BANDS).copied().collect()).unwrap_or_default();
+        let gain = eq.map_or(1.0, |e| crate::db_to_gain(e.gain_db));
+        {
+            let mut run = self.run.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::swap(&mut run.bands, &mut bands);
+            run.gain = gain;
+            run.sr = 0;
+            if eq.is_none() {
+                run.z = Default::default();
+            }
+        }
+        self.on.store(eq.is_some(), Ordering::Relaxed);
+    }
+
+    /// Whether a tuning is being heard.
+    pub fn on(&self) -> bool {
+        self.on.load(Ordering::Relaxed)
+    }
+
+    /// One block of what goes to the ears, at `sr`.
+    pub fn run(&self, sr: u32, left: &mut [f32], right: &mut [f32]) {
+        if !self.on() {
+            return;
+        }
+        // Busy for an instant while a band is moved: this block plays as it is.
+        let Ok(mut guard) = self.run.try_lock() else { return };
+        let run = &mut *guard;
+        if run.sr != sr {
+            run.sr = sr;
+            run.coefs = [Coefs::IDENTITY; PHONE_BANDS];
+            for (c, b) in run.coefs.iter_mut().zip(&run.bands) {
+                if b.active() {
+                    *c = aquafire_studio_devices::dsp::band_coefs(&aquafire_studio_model::EqBand { hz: b.hz.min(sr as f32 * 0.45), ..*b }, sr as f32);
+                }
+            }
+        }
+        for i in 0..run.bands.len().min(PHONE_BANDS) {
+            if run.bands[i].active() {
+                run.z[0][i].process(&run.coefs[i], left);
+                run.z[1][i].process(&run.coefs[i], right);
+            }
+        }
+        let g = run.gain;
+        for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+            (*l, *r) = (safety(*l * g), safety(*r * g));
+        }
+    }
+}
+
 /// Playback position and loop, shared between the UI and the audio thread.
 #[derive(Debug, Default)]
 pub struct Transport {
+    /// The headphone tuning being heard.
+    pub phones: Phones,
     playing: AtomicBool,
     position: AtomicU64,
     /// Set by `locate`; the audio thread takes it at the next block.
@@ -1245,6 +1329,29 @@ fn master(state: &RenderState, transport: &Transport, left: &mut [f32], right: &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_headphone_tuning_is_heard_only_when_one_is_set() {
+        use aquafire_studio_model::{BandKind, Eq, EqBand};
+        let sine = || -> Vec<f32> { (0..9600).map(|i| 0.1 * (i as f32 * 1000.0 * std::f32::consts::TAU / 48_000.0).sin()).collect() };
+        let peak = |v: &[f32]| v[4800..].iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        let p = Phones::default();
+        let (mut l, mut r) = (sine(), sine());
+        p.run(48_000, &mut l, &mut r);
+        assert_eq!(l, sine(), "no tuning: the block is as it was");
+        let mut eq = Eq { on: true, bands: vec![EqBand::new(BandKind::Bell, 1000.0, 6.0)], gain_db: -2.0 };
+        p.set(Some(&eq));
+        assert!(p.on());
+        p.run(48_000, &mut l, &mut r);
+        let want = 0.1 * 10f32.powf(4.0 / 20.0);
+        assert!((peak(&l) - want).abs() < 0.003 && (peak(&r) - want).abs() < 0.003, "+6 dB at 1 kHz less 2 dB of preamp: {} for {want}", peak(&l));
+        // Off keeps the bands and plays the headphones as they are.
+        eq.on = false;
+        p.set(Some(&eq));
+        let mut l = sine();
+        p.run(48_000, &mut l, &mut r);
+        assert!(!p.on() && l == sine());
+    }
 
     fn state(frames: usize) -> RenderState {
         let audio = Arc::new(Audio { sample_rate: 48_000, channels: vec![vec![0.5; frames], vec![0.25; frames]] });
