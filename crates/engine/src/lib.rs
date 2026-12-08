@@ -2610,7 +2610,7 @@ impl Engine {
                 format!("{name} {db:+.1} dB")
             }
             Command::SetEq { track, on, gain_db, bands, band, kind, hz, db, q, band_on, remove, clear } => {
-                use aquafire_studio_model::{BandKind, EqBand, eq::MAX_BANDS};
+                use aquafire_studio_model::{BandKind, eq::{EqEdit, MAX_BANDS}};
                 let kind = match kind {
                     Some(k) => Some(BandKind::parse(k).ok_or_else(|| Error::Invalid(format!("no band kind called {k}: low_cut, low_shelf, bell, high_shelf, high_cut, notch")))?),
                     None => None,
@@ -2618,6 +2618,7 @@ impl Engine {
                 if bands.as_ref().is_some_and(|b| b.len() > MAX_BANDS) {
                     return Err(Error::Invalid(format!("an EQ has at most {MAX_BANDS} bands")));
                 }
+                let change = EqEdit { on: *on, gain_db: *gain_db, bands: bands.clone(), band: *band, kind, hz: *hz, db: *db, q: *q, band_on: *band_on, remove: *remove, clear: *clear };
                 let (name, text) = self.edit(|s| {
                     // "master" is the mix's own EQ (unless a track has that name).
                     let (eq, name) = match Self::find_owner(s, track) {
@@ -2628,57 +2629,7 @@ impl Engine {
                             (eq, name)
                         }
                     };
-                    if *clear {
-                        eq.bands.clear();
-                        eq.gain_db = 0.0;
-                    }
-                    if let Some(b) = bands {
-                        eq.bands = b.iter().map(|b| b.clamped()).collect();
-                    }
-                    if let Some(v) = on {
-                        eq.on = *v;
-                    }
-                    if let Some(v) = gain_db.filter(|v| v.is_finite()) {
-                        eq.gain_db = v.clamp(-aquafire_studio_model::eq::EQ_MAX_DB, aquafire_studio_model::eq::EQ_MAX_DB);
-                    }
-                    if let Some(n) = band {
-                        let n = *n;
-                        if n == 0 || n > eq.bands.len() + 1 {
-                            return Err(Error::Invalid(format!("{} has {} EQ bands: band is 1 to {}", name, eq.bands.len(), (eq.bands.len() + 1).min(MAX_BANDS))));
-                        }
-                        if *remove {
-                            if n > eq.bands.len() {
-                                return Err(Error::Invalid(format!("{} has no EQ band {n}", name)));
-                            }
-                            eq.bands.remove(n - 1);
-                        } else {
-                            if n > eq.bands.len() {
-                                if n > MAX_BANDS {
-                                    return Err(Error::Invalid(format!("an EQ has at most {MAX_BANDS} bands")));
-                                }
-                                eq.bands.push(EqBand::new(kind.unwrap_or_default(), hz.unwrap_or(1000.0), 0.0));
-                            }
-                            let b = &mut eq.bands[n - 1];
-                            if let Some(k) = kind {
-                                b.kind = k;
-                            }
-                            if let Some(v) = hz.filter(|v| v.is_finite()) {
-                                b.hz = v;
-                            }
-                            if let Some(v) = db.filter(|v| v.is_finite()) {
-                                b.db = v;
-                            }
-                            if let Some(v) = q.filter(|v| v.is_finite()) {
-                                b.q = v;
-                            }
-                            if let Some(v) = band_on {
-                                b.on = *v;
-                            }
-                            *b = b.clamped();
-                        }
-                    } else if kind.is_some() || hz.is_some() || db.is_some() || q.is_some() || band_on.is_some() || *remove {
-                        return Err(Error::Invalid("which band? give band (1 is the first; one past the last adds a band)".into()));
-                    }
+                    eq.edit(&name, MAX_BANDS, &change).map_err(Error::Invalid)?;
                     Ok((name, eq.summary()))
                 })?;
                 format!("{name} EQ: {text}")

@@ -122,7 +122,83 @@ impl Default for Eq {
     }
 }
 
+/// One change to an [`Eq`] (what `set_eq` carries): only what is given changes.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EqEdit {
+    pub on: Option<bool>,
+    pub gain_db: Option<f32>,
+    /// All the bands at once.
+    pub bands: Option<Vec<EqBand>>,
+    /// The band the rest is about, 1 is the first; one past the last adds a band.
+    pub band: Option<usize>,
+    pub kind: Option<BandKind>,
+    pub hz: Option<f32>,
+    pub db: Option<f32>,
+    pub q: Option<f32>,
+    pub band_on: Option<bool>,
+    pub remove: bool,
+    pub clear: bool,
+}
+
 impl Eq {
+    /// Makes the change `e` to this EQ of `name`, which holds at most `max` bands.
+    pub fn edit(&mut self, name: &str, max: usize, e: &EqEdit) -> Result<(), String> {
+        if e.bands.as_ref().is_some_and(|b| b.len() > max) {
+            return Err(format!("an EQ has at most {max} bands"));
+        }
+        if e.clear {
+            self.bands.clear();
+            self.gain_db = 0.0;
+        }
+        if let Some(b) = &e.bands {
+            self.bands = b.iter().map(|b| b.clamped()).collect();
+        }
+        if let Some(v) = e.on {
+            self.on = v;
+        }
+        if let Some(v) = e.gain_db.filter(|v| v.is_finite()) {
+            self.gain_db = v.clamp(-EQ_MAX_DB, EQ_MAX_DB);
+        }
+        if let Some(n) = e.band {
+            if n == 0 || n > self.bands.len() + 1 {
+                return Err(format!("{} has {} EQ bands: band is 1 to {}", name, self.bands.len(), (self.bands.len() + 1).min(max)));
+            }
+            if e.remove {
+                if n > self.bands.len() {
+                    return Err(format!("{name} has no EQ band {n}"));
+                }
+                self.bands.remove(n - 1);
+            } else {
+                if n > self.bands.len() {
+                    if n > max {
+                        return Err(format!("an EQ has at most {max} bands"));
+                    }
+                    self.bands.push(EqBand::new(e.kind.unwrap_or_default(), e.hz.unwrap_or(1000.0), 0.0));
+                }
+                let b = &mut self.bands[n - 1];
+                if let Some(k) = e.kind {
+                    b.kind = k;
+                }
+                if let Some(v) = e.hz.filter(|v| v.is_finite()) {
+                    b.hz = v;
+                }
+                if let Some(v) = e.db.filter(|v| v.is_finite()) {
+                    b.db = v;
+                }
+                if let Some(v) = e.q.filter(|v| v.is_finite()) {
+                    b.q = v;
+                }
+                if let Some(v) = e.band_on {
+                    b.on = v;
+                }
+                *b = b.clamped();
+            }
+        } else if e.kind.is_some() || e.hz.is_some() || e.db.is_some() || e.q.is_some() || e.band_on.is_some() || e.remove {
+            return Err("which band? give band (1 is the first; one past the last adds a band)".into());
+        }
+        Ok(())
+    }
+
     /// Nothing set at all: not worth saving.
     pub fn is_unset(&self) -> bool {
         self.on && self.bands.is_empty() && self.gain_db == 0.0
