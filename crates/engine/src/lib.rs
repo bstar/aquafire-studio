@@ -1138,8 +1138,13 @@ pub enum Command {
     /// settings are saved on the track and no other track or saved tone changes. null goes
     /// back to the shared tone. Picking or arming such a track in the app does this.
     TrackTone { track: Option<String> },
-    /// Tone: drops a track's own tone, so it plays the shared one again.
+    /// Tone: drops a track's own tone, so it plays the shared one again, or its group's when
+    /// the group's stack has a tone.
     ClearTrackTone { track: String },
+    /// Tone: gives a track under a group stack with a tone its own copy of that tone, so its
+    /// amp, spread, echo, reverb and the rest are set for it alone. The group's tape, EQ and
+    /// compressor still run after it. `clear_track_tone` takes it back to the group's tone.
+    OwnTone { track: String },
     /// Hear the guitar through the tone (`on`), at `db` (0 is unity).
     SetMonitor { #[serde(default)] on: Option<bool>, #[serde(default)] db: Option<f32> },
     /// The interface's level at 0 dBFS in dBu (the Scarlett's instrument input at minimum gain
@@ -1178,7 +1183,7 @@ impl Command {
     }
     /// Practice settings: saved with the song but not undo steps.
     fn is_setting(&self) -> bool {
-        matches!(self, Command::SetCountIn { .. } | Command::SetLoopGap { .. } | Command::SetPracticePart { .. } | Command::SetPartLevel { .. } | Command::SetSpeed { .. } | Command::TrackTone { .. } | Command::ClearTrackTone { .. } | Command::GradeTrack { .. } | Command::DismissMark { .. })
+        matches!(self, Command::SetCountIn { .. } | Command::SetLoopGap { .. } | Command::SetPracticePart { .. } | Command::SetPartLevel { .. } | Command::SetSpeed { .. } | Command::TrackTone { .. } | Command::ClearTrackTone { .. } | Command::OwnTone { .. } | Command::GradeTrack { .. } | Command::DismissMark { .. })
     }
 }
 
@@ -3135,22 +3140,47 @@ impl Engine {
             },
             Command::ClearTrackTone { track } => {
                 let id = Self::find_track(self.song.as_ref().ok_or(Error::NoSong)?, track)?;
-                self.edit(|s| {
+                let group = self.edit(|s| {
                     if let Some(g) = s.track(id).and_then(|t| s.tone_group(t)) {
-                        return Err(Error::Invalid(format!("its tone belongs to group {}'s stack", g.name)));
+                        return Err(Error::Invalid(format!("its tone belongs to group {}'s stack: own_tone gives it one of its own", g.name)));
                     }
+                    let group = s.track(id).and_then(|t| s.group_tone(t)).map(|g| g.name.clone());
                     let t = s.track_mut(id).unwrap();
                     if t.tone.take().is_none() {
                         return Err(Error::Invalid(format!("{} has no tone of its own", t.name)));
                     }
-                    Ok(())
+                    Ok(group)
                 })?;
-                if self.tone_track == Some(id) {
+                // Under a group's tone the edit has already made that the tone in use.
+                if self.tone_track == Some(id) && group.is_none() {
                     self.tone.shared();
                     let same = self.tone.tone.clone();
                     self.tone.adopt(same, true);
                 }
-                format!("{} plays the shared tone again", self.track_name(id))
+                self.reamp.touch(true);
+                match group {
+                    Some(g) => format!("{} plays group {g}'s tone again", self.track_name(id)),
+                    None => format!("{} plays the shared tone again", self.track_name(id)),
+                }
+            }
+            Command::OwnTone { track } => {
+                let id = Self::find_track(self.song.as_ref().ok_or(Error::NoSong)?, track)?;
+                let group = self.edit(|s| {
+                    let t = s.track(id).unwrap();
+                    if !t.takes_a_tone() {
+                        return Err(Error::Invalid(format!("{} is not a track recorded here, so it has no tone", t.name)));
+                    }
+                    if t.tone.is_some() {
+                        return Err(Error::Invalid(format!("{} already has its own tone", t.name)));
+                    }
+                    let Some(g) = s.group_tone(t) else {
+                        return Err(Error::Invalid(format!("{} is not under a group stack with a tone: track_tone and a tone change give it its own", t.name)));
+                    };
+                    let (name, tone) = (g.name.clone(), g.stack.as_ref().and_then(|k| k.tone.clone()));
+                    s.track_mut(id).unwrap().tone = tone;
+                    Ok(name)
+                })?;
+                format!("{} has its own tone, a copy of group {group}'s: changes to it stay on this track", self.track_name(id))
             }
             Command::SetLoopGap { beats } => {
                 if !beats.is_finite() || *beats < 0.0 || *beats > 16.0 {
@@ -7107,6 +7137,19 @@ mod tests {
         assert!(tr(&e, 1).tone.is_none() && tr(&e, 2).tone.is_none());
         let song = e.song().unwrap().clone();
         assert_eq!(song.tone_of(song.track(1).unwrap()).map(|t| t.spread.width), Some(0.4));
+        // A track takes its own copy of the group's tone: changes then stay on that track.
+        run(&mut e, r#"{"cmd":"own_tone","track":"Gtr R"}"#).unwrap();
+        run(&mut e, r#"{"cmd":"set_tone","path":"spread.width","value":0.1}"#).unwrap();
+        assert_eq!(tr(&e, 2).tone.as_ref().map(|t| t.spread.width), Some(0.1));
+        assert!(tr(&e, 1).tone.is_none() && stack(&e).tone.as_ref().is_some_and(|t| t.spread.width == 0.4));
+        assert!(run(&mut e, r#"{"cmd":"own_tone","track":"Gtr R"}"#).is_err());
+        // It lasts through other changes, and goes back to the group's tone when dropped.
+        run(&mut e, r#"{"cmd":"set_gain","track":"Gtr L","db":-1}"#).unwrap();
+        run(&mut e, r#"{"cmd":"set_gain","track":"Gtr L","db":0}"#).unwrap();
+        assert!(tr(&e, 2).tone.is_some());
+        let said = run(&mut e, r#"{"cmd":"clear_track_tone","track":"Gtr R"}"#).unwrap();
+        assert!(said.contains("group Guitars"), "{said}");
+        assert!(tr(&e, 2).tone.is_none() && e.tone.tone.spread.width == 0.4);
         // Level and pan stay each track's.
         run(&mut e, r#"{"cmd":"set_gain","track":"Gtr R","db":-3}"#).unwrap();
         let (l, r) = (tr(&e, 1), tr(&e, 2));

@@ -148,7 +148,9 @@ pub fn header(ui: &mut Ui, t: &Theme, song: &Song, of: Of, album: &Path, st: &mu
 }
 
 /// A track whose stack is its group's: it shows no tone, tape, EQ or compressor of the
-/// group's here, only that it plays through them and where they are. Returns the commands,
+/// group's here, only that it plays through them and where they are. It can be given its
+/// own tone in place of the group's, and its own tape, EQ and compressor after the group's.
+/// Returns the commands,
 /// whether the track's own tape, EQ and compressor cards should show, and whether the
 /// group's stack was asked for.
 pub fn under_group(ui: &mut Ui, t: &Theme, song: &Song, g: &Group, tr: &Track, st: &mut State) -> (Vec<Command>, bool, bool) {
@@ -156,11 +158,18 @@ pub fn under_group(ui: &mut Ui, t: &Theme, song: &Song, g: &Group, tr: &Track, s
     let has = tr.has_own_effects();
     let mut show = has || st.own_open.contains(&tr.id);
     let mut open_group = false;
+    // A tone of its own, in place of the group's.
+    let own_tone = song.group_tone(tr).and(tr.tone.as_ref());
     card(ui, t, |ui| {
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
             let what = g.stack.as_ref().map(|s| s.summary()).unwrap_or_default();
-            if has {
+            if let Some(tone) = own_tone {
+                badge(ui, "OWN TONE · ON THIS TRACK", t.orange, t.bg);
+                let rest = g.stack.as_ref().map(|s| Stack { tone: None, ..s.clone() }).filter(|s| s.effects_active()).map(|s| format!(", then through the group's {}", s.summary())).unwrap_or_default();
+                let after = if has { format!(", then through its own {}", Stack { tone: None, ..Stack::of(tr) }.summary()) } else { String::new() };
+                ui.label(RichText::new(format!("{} plays through its own tone ({}) in place of group {}'s{rest}{after}. Its amp, spread, echo, reverb and the rest are below.", tr.name, tone.name, g.name)).font(fonts::ui(12.0)).color(t.text));
+            } else if has {
                 badge(ui, "STACK · ON THIS TRACK TOO", t.orange, t.bg);
                 ui.label(RichText::new(format!("{} plays through group {}'s stack ({what}), then through its own ({}).", tr.name, g.name, Stack { tone: None, ..Stack::of(tr) }.summary())).font(fonts::ui(12.0)).color(t.text));
             } else {
@@ -173,8 +182,15 @@ pub fn under_group(ui: &mut Ui, t: &Theme, song: &Song, g: &Group, tr: &Track, s
             if widgets::pill_small(ui, t, &format!("Open group {}'s stack", g.name)).on_hover_text("The group's tone, tape, EQ and compressor: a change there is heard on every track of the group").clicked() {
                 open_group = true;
             }
+            if own_tone.is_some() {
+                if widgets::pill_small(ui, t, "Back to the group's tone").on_hover_text(format!("Drops this track's own tone settings: it plays group {}'s tone again", g.name)).clicked() {
+                    out.push(Command::ClearTrackTone { track: tr.name.clone() });
+                }
+            } else if song.group_tone(tr).is_some() && widgets::pill_small(ui, t, "Give it its own tone").on_hover_text(format!("A copy of group {}'s tone for this track alone: its amp, spread, echo, reverb and the rest can then be changed here without changing the group's", g.name)).clicked() {
+                out.push(Command::OwnTone { track: tr.name.clone() });
+            }
             if has {
-                if widgets::pill_small(ui, t, "Remove its own").on_hover_text("The track plays through the group's stack alone").clicked() {
+                if widgets::pill_small(ui, t, "Remove its own").on_hover_text("Drops the track's own tape, EQ and compressor").clicked() {
                     out.push(Command::ClearStack { track: tr.name.clone() });
                     st.own_open.remove(&tr.id);
                 }

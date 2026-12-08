@@ -191,6 +191,8 @@ pub struct View<'a> {
     pub owner: Option<(&'a str, bool)>,
     /// The group whose stack holds this tone, when one does.
     pub group: Option<&'a str>,
+    /// The group whose stack has a tone the track would play without its own.
+    pub under: Option<&'a str>,
     /// The interface's rate, for the EQ's curve.
     pub sample_rate: u32,
 }
@@ -436,7 +438,11 @@ fn header(ui: &mut Ui, st: &mut State, v: &View, out: &mut Vec<Action>) {
                 Some((name, true)) => {
                     ui.label(RichText::new(format!("{name}'s own tone")).font(fonts::semi(12.0)).color(t.accent));
                     dim(ui, t, "changes stay on this track · its takes play through it");
-                    if widgets::pill_small(ui, t, "Use shared tone").on_hover_text("Drop this track's own settings and play the shared tone again").clicked() {
+                    let (label, tip) = match v.under {
+                        Some(g) => ("Use the group's tone", format!("Drop this track's own settings and play group {g}'s tone again")),
+                        None => ("Use shared tone", "Drop this track's own settings and play the shared tone again".to_string()),
+                    };
+                    if widgets::pill_small(ui, t, label).on_hover_text(tip).clicked() {
                         out.push(Action::Run(Command::ClearTrackTone { track: name.to_string() }));
                     }
                 }

@@ -1042,6 +1042,10 @@ impl App {
                 let s = self.snap.song.as_ref()?;
                 s.tone_group(s.track(id)?).map(|g| g.name.as_str())
             }),
+            under: self.snap.tone_track.and_then(|(id, _)| {
+                let s = self.snap.song.as_ref()?;
+                s.group_tone(s.track(id)?).map(|g| g.name.as_str())
+            }),
         };
         let acts = tone::workbench(ui, &mut self.tone_ui, &v);
         for a in acts {

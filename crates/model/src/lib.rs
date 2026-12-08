@@ -1685,18 +1685,24 @@ impl Song {
         }
         self.group_of(t)?.stack.as_ref()
     }
-    /// The guitar tone `t` plays through: its group's when the group's stack has one, else
-    /// its own.
+    /// The guitar tone `t` plays through: its own when it has one, else its group's stack's.
     pub fn tone_of<'a>(&'a self, t: &'a Track) -> Option<&'a tone::Tone> {
         if !t.takes_a_tone() {
             return None;
         }
-        self.stack_of(t).and_then(|s| s.tone.as_ref()).or(t.tone.as_ref())
+        t.tone.as_ref().or(self.stack_of(t).and_then(|s| s.tone.as_ref()))
     }
-    /// The group whose stack holds `t`'s tone, if one does.
-    pub fn tone_group(&self, t: &Track) -> Option<&Group> {
+    /// The group whose stack has a tone for `t`, whether `t` plays it or one of its own.
+    pub fn group_tone(&self, t: &Track) -> Option<&Group> {
         let g = self.group_of(t)?;
         (t.takes_a_tone() && g.stack.as_ref().is_some_and(|s| s.tone.is_some())).then_some(g)
+    }
+    /// The group whose stack holds the tone `t` plays, if one does: not when `t` has its own.
+    pub fn tone_group(&self, t: &Track) -> Option<&Group> {
+        if t.tone.is_some() {
+            return None;
+        }
+        self.group_tone(t)
     }
     /// Sets the tone track `id` plays through, where it is kept: its group's stack or the track.
     pub fn set_tone(&mut self, id: u32, tone: tone::Tone) {
@@ -1710,7 +1716,8 @@ impl Song {
     /// - A track that no longer runs through a group stack it did (it left the group, or the
     ///   stack was taken off the group) keeps that sound: with no tape, EQ or compressor of
     ///   its own it takes the group's, and it takes the group's tone.
-    /// - A group stack with a tone is the tone of its recorded tracks: they keep none.
+    /// - A track that comes under a group stack with a tone plays the group's: it keeps none
+    ///   of its own. One already under it keeps a tone it was given since.
     pub fn settle_stacks(&mut self, before: Option<&Song>) {
         if let Some(b) = before {
             for i in 0..self.tracks.len() {
@@ -1727,15 +1734,19 @@ impl Song {
                     t.eq = old.eq.clone();
                     t.strip.comp = old.comp;
                 }
-                if t.takes_a_tone() && old.tone.is_some() {
+                if t.takes_a_tone() && old.tone.is_some() && t.tone.is_none() {
                     t.tone = old.tone.clone();
                 }
             }
         }
-        let toned: Vec<u32> = self.groups.iter().filter(|g| g.stack.as_ref().is_some_and(|s| s.tone.is_some())).map(|g| g.id).collect();
-        for t in &mut self.tracks {
-            if t.midi.is_none() && t.group_id.is_some_and(|g| toned.contains(&g)) {
-                t.tone = None;
+        let Some(b) = before else { return };
+        let toned = |s: &Song, g: Option<u32>| g.filter(|g| s.group(*g).is_some_and(|g| g.stack.as_ref().is_some_and(|s| s.tone.is_some())));
+        for i in 0..self.tracks.len() {
+            let t = &self.tracks[i];
+            let Some(g) = toned(self, t.group_id).filter(|_| t.midi.is_none() && t.tone.is_some()) else { continue };
+            let was = b.track(t.id).and_then(|w| toned(b, w.group_id));
+            if b.track(t.id).is_some() && was != Some(g) {
+                self.tracks[i].tone = None;
             }
         }
     }
@@ -1752,10 +1763,12 @@ impl Song {
             stack.tone = self.tracks.iter().find(|t| t.group_id == Some(id) && t.takes_a_tone()).and_then(|t| t.tone.clone());
             for t in self.tracks.iter_mut().filter(|t| t.group_id == Some(id) && t.midi.is_none()) {
                 t.clear_own_effects();
+                if stack.tone.is_some() {
+                    t.tone = None;
+                }
             }
             self.groups[gi].stack = Some(stack);
         }
-        self.settle_stacks(None);
     }
     /// What is wrong with how stacks sit on top of each other: (track id, sentence) for each
     /// track whose own stack repeats something its group's stack already does.
