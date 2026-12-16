@@ -345,7 +345,8 @@ pub enum Command {
     /// spread and reverb send. `on` false takes it off; anything else puts it on and changes
     /// only what is given. `beats` between repeats (0.0625 to 4; 0.5 = an eighth), `feedback`
     /// 0 to 0.9, `level_db` −40 to 0 (the first repeat beside the track), `high_cut_hz` 500
-    /// to 16000.
+    /// to 16000. `stereo` true sends the repeats from side to side (left first), false down
+    /// the middle.
     SetEcho {
         track: String,
         #[serde(default)]
@@ -358,6 +359,8 @@ pub enum Command {
         level_db: Option<f32>,
         #[serde(default)]
         high_cut_hz: Option<f32>,
+        #[serde(default)]
+        stereo: Option<bool>,
     },
     /// How wide a track is made, 0 (as it is) to 100 percent: its sides come up and a mono
     /// sound gets width, adding up to the same sound in mono.
@@ -2401,7 +2404,7 @@ impl Engine {
                             Command::SetSpread { track, .. } => Some(format!("spread:{}", track.to_lowercase())),
                             Command::SetDeEsser { track, on: None, freq_hz, amount_db } => Some(format!("deess:{}:{}{}", track.to_lowercase(), freq_hz.is_some(), amount_db.is_some())),
                             Command::SetGate { track, on: None, threshold_db, range_db } => Some(format!("gate:{}:{}{}", track.to_lowercase(), threshold_db.is_some(), range_db.is_some())),
-                            Command::SetEcho { track, on: None, beats, feedback, level_db, high_cut_hz } => Some(format!("echo:{}:{}{}{}{}", track.to_lowercase(), beats.is_some(), feedback.is_some(), level_db.is_some(), high_cut_hz.is_some())),
+                            Command::SetEcho { track, on: None, beats, feedback, level_db, high_cut_hz, stereo: None } => Some(format!("echo:{}:{}{}{}{}", track.to_lowercase(), beats.is_some(), feedback.is_some(), level_db.is_some(), high_cut_hz.is_some())),
                             Command::SetReverb { kind: None, decay_s, predelay_ms, tone, level_db } => Some(format!("verb:{}{}{}{}", decay_s.is_some(), predelay_ms.is_some(), tone.is_some(), level_db.is_some())),
                             Command::EditNotes { track, stroke: Some(k), .. } => Some(format!("notes:{}:{k}", track.to_lowercase())),
                             Command::SetVelocity { track, .. } => Some(format!("vel:{}", track.to_lowercase())),
@@ -3160,7 +3163,7 @@ impl Engine {
                     None => format!("{name} gate off"),
                 }
             }
-            Command::SetEcho { track, on, beats, feedback, level_db, high_cut_hz } => {
+            Command::SetEcho { track, on, beats, feedback, level_db, high_cut_hz, stereo } => {
                 let (name, e) = self.edit(|s| {
                     let id = Self::find_track(s, track)?;
                     let t = s.track_mut(id).unwrap();
@@ -3172,13 +3175,14 @@ impl Engine {
                         e.feedback = feedback.unwrap_or(e.feedback);
                         e.level_db = level_db.unwrap_or(e.level_db);
                         e.high_cut_hz = high_cut_hz.unwrap_or(e.high_cut_hz);
+                        e.stereo = stereo.unwrap_or(e.stereo);
                         t.strip.echo = Some(e);
                     }
                     t.strip.tidy();
                     Ok((t.name.clone(), t.strip.echo))
                 })?;
                 match e {
-                    Some(e) => format!("{name} echo: {}, feedback {:.0}%, {:+.1} dB, repeats cut above {:.0} Hz", e.note(), e.feedback * 100.0, e.level_db, e.high_cut_hz),
+                    Some(e) => format!("{name} echo: {}, feedback {:.0}%, {:+.1} dB, repeats cut above {:.0} Hz{}", e.note(), e.feedback * 100.0, e.level_db, e.high_cut_hz, if e.stereo { ", side to side" } else { "" }),
                     None => format!("{name} echo off"),
                 }
             }
@@ -6414,7 +6418,7 @@ impl Engine {
             bpm: s.bpm,
             bar1_offset_s: s.bar1_offset_s,
             bars: s.bar_count(),
-            tracks: s.tracks.iter().map(|t| format!("{} ({:?}, {:+.1} dB{}{}{})", t.name, t.role, t.gain_db, if t.mute { ", muted" } else { "" }, if t.solo { ", solo" } else { "" }, s.group_of(t).map(|g| format!(", in group {}", g.name)).unwrap_or_default()) + &t.midi.as_ref().map(|m| format!(", MIDI drums playing {}{}, {} notes{}", m.instrument.label(), m.profile.as_ref().map(|p| format!(" (kit profile {p})")).unwrap_or_default(), m.notes.len(), drum_mix_text(&m.mix))).unwrap_or_default() + &if t.eq.bands.is_empty() { String::new() } else { format!(", EQ {}", t.eq.describe()) } + &if t.tape.on { format!(", tape {}", t.tape.describe()) } else { String::new() } + &if t.strip.comp.on { format!(", compressor {:.0} dB {:.1}:1", t.strip.comp.threshold_db, t.strip.comp.ratio) } else { String::new() } + &t.strip.send_db.map(|d| format!(", reverb send {d:+.1} dB")).unwrap_or_default() + &t.strip.gate.map(|g| format!(", gate {:.0} dB down under {:.0} dB", g.range_db, g.threshold_db)).unwrap_or_default() + &t.strip.deess.map(|d| format!(", de-esser {:.0} dB above {:.1} kHz", d.amount_db, d.freq_hz / 1000.0)).unwrap_or_default() + &t.tune.as_ref().map(|n| format!(", tuned {}", n.describe(s.track(n.to).map_or("a track that is gone", |o| o.name.as_str())))).unwrap_or_default() + &t.strip.echo.map(|e| format!(", echo {} {:+.1} dB", e.note(), e.level_db)).unwrap_or_default() + &if t.strip.spread > 0.0 { format!(", spread {:.0}%", t.strip.spread * 100.0) } else { String::new() } + &if t.strip.rides.is_empty() { String::new() } else { format!(", {}", t.strip.summary()) }).collect(),
+            tracks: s.tracks.iter().map(|t| format!("{} ({:?}, {:+.1} dB{}{}{})", t.name, t.role, t.gain_db, if t.mute { ", muted" } else { "" }, if t.solo { ", solo" } else { "" }, s.group_of(t).map(|g| format!(", in group {}", g.name)).unwrap_or_default()) + &t.midi.as_ref().map(|m| format!(", MIDI drums playing {}{}, {} notes{}", m.instrument.label(), m.profile.as_ref().map(|p| format!(" (kit profile {p})")).unwrap_or_default(), m.notes.len(), drum_mix_text(&m.mix))).unwrap_or_default() + &if t.eq.bands.is_empty() { String::new() } else { format!(", EQ {}", t.eq.describe()) } + &if t.tape.on { format!(", tape {}", t.tape.describe()) } else { String::new() } + &if t.strip.comp.on { format!(", compressor {:.0} dB {:.1}:1", t.strip.comp.threshold_db, t.strip.comp.ratio) } else { String::new() } + &t.strip.send_db.map(|d| format!(", reverb send {d:+.1} dB")).unwrap_or_default() + &t.strip.gate.map(|g| format!(", gate {:.0} dB down under {:.0} dB", g.range_db, g.threshold_db)).unwrap_or_default() + &t.strip.deess.map(|d| format!(", de-esser {:.0} dB above {:.1} kHz", d.amount_db, d.freq_hz / 1000.0)).unwrap_or_default() + &t.tune.as_ref().map(|n| format!(", tuned {}", n.describe(s.track(n.to).map_or("a track that is gone", |o| o.name.as_str())))).unwrap_or_default() + &t.strip.echo.map(|e| format!(", echo {} {:+.1} dB{}", e.note(), e.level_db, if e.stereo { " stereo" } else { "" })).unwrap_or_default() + &if t.strip.spread > 0.0 { format!(", spread {:.0}%", t.strip.spread * 100.0) } else { String::new() } + &if t.strip.rides.is_empty() { String::new() } else { format!(", {}", t.strip.summary()) }).collect(),
             sections: s.sections.clone(),
             sync: s.sync.clone(),
             clips: s.tracks.iter().filter_map(|t| describe_clips(s, t, self.file_len(t.id)).map(|d| format!("{}: {d}", t.name))).collect(),
@@ -7430,11 +7434,14 @@ mod tests {
         assert!(rms(&now[0].audio) < rms(&src) * 0.7);
         e.execute(Command::SetSend { track: "Vox".into(), db: None }, Who::You).unwrap();
         // An echo: on with what is given, the rest as it was, and off.
-        let echo = |on, beats, feedback| Command::SetEcho { track: "Vox".into(), on, beats, feedback, level_db: None, high_cut_hz: None };
+        let echo = |on, beats, feedback| Command::SetEcho { track: "Vox".into(), on, beats, feedback, level_db: None, high_cut_hz: None, stereo: None };
         assert_eq!(e.execute(echo(None, Some(0.75), None), Who::You).unwrap(), "Vox echo: dotted 1/8, feedback 30%, -14.0 dB, repeats cut above 4000 Hz");
         e.execute(echo(None, None, Some(3.0)), Who::You).unwrap();
         let got = e.song.as_ref().unwrap().tracks[0].strip.echo.unwrap();
         assert_eq!((got.beats, got.feedback), (0.75, 0.9));
+        let wide = Command::SetEcho { track: "Vox".into(), on: None, beats: None, feedback: None, level_db: None, high_cut_hz: None, stereo: Some(true) };
+        assert!(e.execute(wide, Who::You).unwrap().ends_with("side to side"));
+        assert!(e.song.as_ref().unwrap().tracks[0].strip.echo.unwrap().stereo);
         assert_eq!(e.execute(echo(Some(false), None, None), Who::You).unwrap(), "Vox echo off");
         // A de-esser: the same way.
         let deess = |on, amount_db| Command::SetDeEsser { track: "Vox".into(), on, freq_hz: None, amount_db };

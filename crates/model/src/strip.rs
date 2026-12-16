@@ -114,11 +114,14 @@ pub struct Echo {
     pub level_db: f32,
     /// The repeats get darker above this, Hz.
     pub high_cut_hz: f32,
+    /// The repeats go from side to side (left first) instead of down the middle.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub stereo: bool,
 }
 
 impl Default for Echo {
     fn default() -> Echo {
-        Echo { beats: 0.5, feedback: 0.3, level_db: -14.0, high_cut_hz: 4000.0 }
+        Echo { beats: 0.5, feedback: 0.3, level_db: -14.0, high_cut_hz: 4000.0, stereo: false }
     }
 }
 

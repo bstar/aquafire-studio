@@ -201,6 +201,8 @@ The UI must follow this document closely through the early milestones. Change it
 
 ## Changes made while building
 
+- **2026-12-16: a track's echo can be stereo.** The Echo card (Sound tab) gets a **Stereo** chip beside the note values. On, the repeats go from side to side: the first on the left, the next on the right, and so on, each a little on the other side too (−14 dB) so one ear is never left empty. Off, they are down the middle as before. Level, Repeats and Tone work the same either way. A mono track with a stereo echo plays and bounces as stereo. The card's header and the song summary say "stereo".
+  - **Control:** `set_echo` takes `"stereo":true|false`; the rest is unchanged.
 - **2026-12-16: tuning settles the whole sung line at once.** Notes were still wrong in places after tuning. Three causes were found by measuring a take against its stem and fixed:
   - Each note was chosen on its own, so a held note that wavered was split between two notes. Now one note is chosen for every sung frame over the whole line together: near where it is sung (up to three semitones), the stem's note where the stem has one near in time, a note of the scale before one outside it, and held (changing note costs; after a breath it is free).
   - A singer following a part is a moment behind it. The stem is slid by up to 0.2 s to where the two lines agree most before its notes are read.

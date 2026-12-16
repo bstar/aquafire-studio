@@ -386,7 +386,7 @@ pub fn cards(ui: &mut Ui, v: &View, sound: bool) -> Vec<Action> {
             ui.horizontal(|ui| {
                 widgets::card_fold(ui, t, "Echo", echo.is_some());
                 let text = match echo {
-                    Some(e) => format!("{} · {:+.1} dB", e.note(), e.level_db).replace('-', "−"),
+                    Some(e) => format!("{} · {:+.1} dB{}", e.note(), e.level_db, if e.stereo { " · stereo" } else { "" }).replace('-', "−"),
                     None => "off".into(),
                 };
                 ui.label(RichText::new(text).font(fonts::ui(12.0)).color(t.dim));
@@ -394,7 +394,7 @@ pub fn cards(ui: &mut Ui, v: &View, sound: bool) -> Vec<Action> {
             if widgets::folded(ui) {
                 return;
             }
-            let set = |on: Option<bool>| Command::SetEcho { track: name.clone(), on, beats: None, feedback: None, level_db: None, high_cut_hz: None };
+            let set = |on: Option<bool>| Command::SetEcho { track: name.clone(), on, beats: None, feedback: None, level_db: None, high_cut_hz: None, stereo: None };
             let e = echo.unwrap_or_default();
             let color = if echo.is_some() { v.color } else { t.dim };
             ui.horizontal_wrapped(|ui| {
@@ -412,6 +412,14 @@ pub fn cards(ui: &mut Ui, v: &View, sound: bool) -> Vec<Action> {
                         }
                         out.push(Action::Run(cmd));
                     }
+                }
+                ui.add_space(6.0);
+                if crate::tone::toggle_chip(ui, t, "Stereo", echo.is_some() && e.stereo) {
+                    let mut cmd = set(None);
+                    if let Command::SetEcho { stereo, .. } = &mut cmd {
+                        *stereo = Some(!(echo.is_some() && e.stereo));
+                    }
+                    out.push(Action::Run(cmd));
                 }
             });
             ui.horizontal_wrapped(|ui| {
@@ -438,7 +446,7 @@ pub fn cards(ui: &mut Ui, v: &View, sound: bool) -> Vec<Action> {
                     out.push(Action::Run(cmd));
                 }
             });
-            dim(ui, t, "Repeats of this track in time with the song, after its compressor; they go to its reverb send too. Tone makes the repeats darker than the track.");
+            dim(ui, t, "Repeats of this track in time with the song, after its compressor; they go to its reverb send too. Tone makes the repeats darker than the track. Stereo sends them from side to side, left first.");
         });
         ui.add_space(crate::CARD_GAP);
     }

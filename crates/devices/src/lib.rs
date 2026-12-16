@@ -284,6 +284,7 @@ impl ToneParams {
                 feedback: d.feedback.clamp(0.0, 0.95),
                 mix: d.mix.clamp(0.0, 1.0),
                 tone: Coefs::lowpass(sr, d.high_cut_hz.clamp(500.0, 16_000.0), 0.707),
+                stereo: false,
             },
             reverb: ReverbParams::from(r.on, r.size, r.damping, r.mix),
             out_gain: db_to_gain(tone.output_db),

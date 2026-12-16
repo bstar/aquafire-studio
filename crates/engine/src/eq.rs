@@ -184,6 +184,7 @@ pub fn echo_params(e: &Echo, bpm: f64, sample_rate: u32) -> DelayParams {
         feedback: e.feedback,
         mix: 10f32.powf(e.level_db / 20.0),
         tone: aquafire_studio_devices::dsp::Coefs::lowpass(sample_rate as f32, e.high_cut_hz, 0.707),
+        stereo: e.stereo,
     }
 }
 
@@ -244,7 +245,7 @@ impl Post {
             ("spread", self.spread.to_bits()).hash(&mut h);
         }
         if let Some((e, bpm)) = &self.echo {
-            ("echo", e.beats.to_bits(), e.feedback.to_bits(), e.level_db.to_bits(), e.high_cut_hz.to_bits(), bpm.to_bits()).hash(&mut h);
+            ("echo", e.beats.to_bits(), e.feedback.to_bits(), e.level_db.to_bits(), e.high_cut_hz.to_bits(), bpm.to_bits(), e.stereo).hash(&mut h);
         }
         if let Some(g) = &self.gate {
             ("gate", g.threshold_db.to_bits(), g.range_db.to_bits()).hash(&mut h);
@@ -280,6 +281,10 @@ impl Post {
                 [l, r, ..] => l.iter().zip(r).map(|(a, b)| (a + b) * 0.5).collect(),
                 [] => Vec::new(),
             };
+            // A stereo echo needs two sides to go between.
+            if channels.len() == 1 && e.stereo {
+                channels.push(channels[0].clone());
+            }
             if channels.len() == 1 {
                 let mut other = vec![0.0; dry.len()];
                 line.process(&p, &dry, &mut channels[0], &mut other);
@@ -533,7 +538,7 @@ mod tests {
         // One click; an eighth at 120 BPM is a quarter of a second.
         let mut ch = vec![vec![0.0f32; 48_000]];
         ch[0][0] = 1.0;
-        let echo = Echo { beats: 0.5, feedback: 0.5, level_db: -6.0, high_cut_hz: 16_000.0 };
+        let echo = Echo { beats: 0.5, feedback: 0.5, level_db: -6.0, high_cut_hz: 16_000.0, stereo: false };
         let post = Post { echo: Some((echo, 120.0)), ..Default::default() };
         assert!(post.active() && post.key() != 0);
         post.run(48_000, &mut ch);
@@ -545,6 +550,17 @@ mod tests {
         assert!(peak(24_000) > 0.1 && peak(24_000) < 0.3, "second repeat {}", peak(24_000));
         assert!(peak(6_000) < 0.01 && peak(18_000) < 0.01);
         assert_ne!(post.key(), Post { echo: Some((Echo { beats: 0.75, ..echo }, 120.0)), ..Default::default() }.key());
+        // A stereo echo: the track becomes two channels, the first repeat mostly on the
+        // left, the second mostly on the right.
+        let wide = Post { echo: Some((Echo { stereo: true, ..echo }, 120.0)), ..Default::default() };
+        assert_ne!(wide.key(), post.key());
+        let mut ch = vec![vec![0.0f32; 48_000]];
+        ch[0][0] = 1.0;
+        wide.run(48_000, &mut ch);
+        assert_eq!(ch.len(), 2);
+        let peak = |c: usize, at: usize| ch[c][at - 40..at + 40].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!((peak(0, 12_000) - 0.5).abs() < 0.08 && peak(1, 12_000) < 0.15, "first {} {}", peak(0, 12_000), peak(1, 12_000));
+        assert!(peak(1, 24_000) > 3.0 * peak(0, 24_000) && peak(1, 24_000) > 0.1, "second {} {}", peak(0, 24_000), peak(1, 24_000));
     }
 
     #[test]

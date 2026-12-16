@@ -12,7 +12,14 @@ pub struct Delay {
     /// Current delay in samples; it glides to a new time like tape instead of jumping.
     now: f32,
     lp: Biquad,
+    /// The right side's line and filter, for a stereo echo.
+    other: Vec<f32>,
+    lp_other: Biquad,
 }
+
+/// How much of a stereo echo's repeat is heard on the other side too, so one ear is never
+/// left with nothing.
+const ECHO_BLEED: f32 = 0.2;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct DelayParams {
@@ -21,17 +28,21 @@ pub struct DelayParams {
     pub feedback: f32,
     pub mix: f32,
     pub tone: Coefs,
+    /// The repeats go from side to side (left first) instead of down the middle.
+    pub stereo: bool,
 }
 
 impl Delay {
     pub fn new(sr: f32) -> Delay {
-        Delay { buf: vec![0.0; (sr * MAX_DELAY_S) as usize + 4], write: 0, now: 0.0, lp: Biquad::default() }
+        Delay { buf: vec![0.0; (sr * MAX_DELAY_S) as usize + 4], write: 0, now: 0.0, lp: Biquad::default(), other: vec![0.0; (sr * MAX_DELAY_S) as usize + 4], lp_other: Biquad::default() }
     }
 
     /// Forgets the repeats in the line.
     pub fn clear(&mut self) {
         self.buf.fill(0.0);
+        self.other.fill(0.0);
         self.lp = Biquad::default();
+        self.lp_other = Biquad::default();
     }
 
     /// Adds the echo of `x` to `l` and `r`. With the effect off, repeats already in the line
@@ -49,6 +60,17 @@ impl Delay {
             let i0 = pos.floor() as usize % len;
             let frac = pos.fract();
             let y = self.buf[i0] * (1.0 - frac) + self.buf[(i0 + 1) % len] * frac;
+            if p.stereo {
+                // Two lines feeding each other: a repeat on the left makes the next on the
+                // right, and that one the next on the left.
+                let z = self.other[i0] * (1.0 - frac) + self.other[(i0 + 1) % len] * frac;
+                self.buf[self.write] = x[i] * feed_in + self.lp_other.run(&p.tone, z) * p.feedback;
+                self.other[self.write] = self.lp.run(&p.tone, y) * p.feedback;
+                self.write = (self.write + 1) % len;
+                l[i] += (y + z * ECHO_BLEED) * p.mix;
+                r[i] += (z + y * ECHO_BLEED) * p.mix;
+                continue;
+            }
             let fb = self.lp.run(&p.tone, y) * p.feedback;
             self.buf[self.write] = x[i] * feed_in + fb;
             self.write = (self.write + 1) % len;
@@ -263,7 +285,7 @@ mod tests {
     fn delay_repeats_on_time_and_fades() {
         let sr = 48_000.0;
         let mut d = Delay::new(sr);
-        let p = DelayParams { on: true, samples: 1000.0, feedback: 0.5, mix: 1.0, tone: Coefs::IDENTITY };
+        let p = DelayParams { on: true, samples: 1000.0, feedback: 0.5, mix: 1.0, tone: Coefs::IDENTITY, stereo: false };
         let mut x = vec![0.0f32; 4000];
         x[0] = 1.0;
         let (mut l, mut r) = (vec![0.0; 4000], vec![0.0; 4000]);
@@ -272,6 +294,13 @@ mod tests {
         assert!((l[2000] - 0.5).abs() < 1e-3);
         assert!((l[3000] - 0.25).abs() < 1e-3);
         assert_eq!(l, r);
+        // In stereo the same repeats go left, right, left, a little of each on the other side.
+        let mut d = Delay::new(sr);
+        let (mut l, mut r) = (vec![0.0; 4000], vec![0.0; 4000]);
+        d.process(&DelayParams { stereo: true, ..p }, &x, &mut l, &mut r);
+        assert!((l[1000] - 1.0).abs() < 1e-3 && (r[1000] - ECHO_BLEED).abs() < 1e-3);
+        assert!((r[2000] - 0.5).abs() < 1e-3 && (l[2000] - 0.5 * ECHO_BLEED).abs() < 1e-3);
+        assert!((l[3000] - 0.25).abs() < 1e-3);
     }
 
     #[test]
