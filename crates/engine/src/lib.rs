@@ -612,7 +612,8 @@ pub enum Command {
     /// track (the same part sung in tune, any octave: the vocal stem; it can be muted) has
     /// it, keeping the singer's own vibrato, slides and timing. `amount` 0 to 100, how much
     /// of the way (100 at first). `key` ("A minor"): where `to` sings nothing near, notes go
-    /// to the key's nearest note; "" for none. `on`:false turns it off. With only the track:
+    /// to the key's nearest note instead of the nearest of the notes `to` sings anywhere;
+    /// "" for none. `on`:false turns it off. With only the track:
     /// tunes what plays now again (new takes are tuned as they are recorded).
     Tune {
         track: String,
@@ -5612,7 +5613,7 @@ impl Engine {
         let moved = followed + keyed;
         let mut said = format!("{:.0}% of the singing follows {}", 100.0 * followed / sung, to.name);
         if keyed > 0.0 {
-            said.push_str(&format!(", {:.0}% went to the key", 100.0 * keyed / sung));
+            said.push_str(&format!(", {:.0}% went to the nearest of {}", 100.0 * keyed / sung, if key.is_some() { "the key's notes".to_string() } else { format!("{}'s notes", to.name) }));
         }
         if moved > 0.0 {
             said.push_str(&format!("; it was {:.0} cents off on average", off / moved));
