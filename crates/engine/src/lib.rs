@@ -5796,7 +5796,7 @@ impl Engine {
             followed += n * r.followed;
             keyed += n * r.keyed;
             off += n * (r.followed + r.keyed) * r.off_cents;
-            let channels = audio.channels.iter().map(|ch| harmony::shift(ch, audio.sample_rate, &f0, &ratios)).collect();
+            let channels = audio.channels.iter().map(|ch| harmony::retune(ch, audio.sample_rate, &f0, &ratios)).collect();
             self.tuned.insert((id, src, k), Arc::new(Audio { sample_rate: audio.sample_rate, channels }));
         }
         if sung == 0.0 {

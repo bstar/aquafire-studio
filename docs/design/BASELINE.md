@@ -201,6 +201,11 @@ The UI must follow this document closely through the early milestones. Change it
 
 ## Changes made while building
 
+- **2026-12-16: tuning has its own shifter, which leaves the sound alone.** A tuned track sounded degraded, plain when soloed. The shifter rebuilt the whole track pulse by pulse, the breaths and the room between phrases too, and a pitch heard wrong for a moment became a wrong pulse. Tuning now plays the track's own wave a little faster or slower, and where that has run a pitch period ahead or behind it skips or repeats one period at the place the wave lines up with itself, under a crossfade.
+  - What is not sung on a pitch (breaths, consonants, background) comes out as it went in.
+  - Measured on a sung take: the tuned pitch lands within 10 cents of where it was sent on 91% of sung frames (48% before) and within 30 cents on 98% (81%); 1% of sung frames lose their pitch (9% before).
+  - The harmony voice keeps the old shifter: it moves a third or more and changes the voice's size, which this one does not do.
+  - **Control:** unchanged; a tuned track is made again when the song is opened or `tune` is run.
 - **2026-12-16: tuning no longer glitches on short notes and quick runs.** Glitches were heard where the tuner made big moves for a moment. Measured on a take and fixed:
   - A note the singer holds keeps one target: changing note costs five times as much while the sung pitch is not moving, a third as much while it is. A quick run in the stem under a held sung note no longer bends that note in the middle.
   - A stem note counts in full only when the stem holds it (0.25 s or more); a note it touches in a run counts for 30%, and a stem note outside the scale for 30% of that. A sung note more than a semitone from the stem's is moved to it only when the stem clearly holds that note there.

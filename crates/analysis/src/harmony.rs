@@ -677,6 +677,105 @@ pub fn shift(x: &[f32], sample_rate: u32, f0: &[f32], ratios: &[f32]) -> Vec<f32
     shift_voice(x, sample_rate, f0, ratios, 1.0)
 }
 
+/// Pitch correction's shifter: `x` with each sung frame's pitch moved by `ratios`, in time
+/// with it. The sound itself is played a little faster or slower, and when that has run a
+/// pitch period ahead or behind, one period is skipped or repeated where the wave lines up
+/// with itself, under a crossfade. So what is not sung (breaths, consonants, the room) comes
+/// out sample for sample as it went in, and a sung note is its own wave with a join every
+/// so many periods, not a wave rebuilt pulse by pulse. For small moves (a few semitones);
+/// the voice's colour moves with the pitch, which a semitone does not show.
+pub fn retune(x: &[f32], sample_rate: u32, f0: &[f32], ratios: &[f32]) -> Vec<f32> {
+    let n = x.len();
+    let sr = sample_rate as f32;
+    let hop = ((HOP_S * sample_rate as f64) as usize).max(1);
+    let frame = |pos: f64| ((pos.max(0.0) as usize) / hop).min(f0.len().saturating_sub(1));
+    let read = |at: f64| -> f32 {
+        if at < 0.0 || at as usize >= n {
+            return 0.0;
+        }
+        let (i, f) = (at as usize, at.fract() as f32);
+        if f == 0.0 { x[i] } else { x[i] * (1.0 - f) + x.get(i + 1).copied().unwrap_or(0.0) * f }
+    };
+    let mut out = vec![0.0f32; n];
+    if f0.is_empty() {
+        out.copy_from_slice(x);
+        return out;
+    }
+    // Where the output is read from, and during a join the place it is leaving and how far
+    // through the join it is.
+    let mut at = 0.0f64;
+    let mut leaving: Option<(f64, usize, usize)> = None;
+    // No join is tried again before this output sample (after one that found no place).
+    let mut wait = 0usize;
+    for (i, o) in out.iter_mut().enumerate() {
+        let fr = frame(at);
+        let hz = f0[fr];
+        let ratio = if hz > 0.0 { ratios.get(fr).copied().unwrap_or(1.0).clamp(0.5, 2.0) as f64 } else { 1.0 };
+        *o = match &mut leaving {
+            Some((old, k, len)) => {
+                let w = 0.5 - 0.5 * (std::f32::consts::PI * *k as f32 / *len as f32).cos();
+                let v = read(*old) * (1.0 - w) + read(at) * w;
+                *old += ratio;
+                *k += 1;
+                if *k >= *len {
+                    leaving = None;
+                }
+                v
+            }
+            None => read(at),
+        };
+        at += ratio;
+        let ahead = at - (i + 1) as f64;
+        if leaving.is_some() || i < wait {
+            continue;
+        }
+        if hz > 0.0 {
+            let period = (sr / hz) as f64;
+            if ahead.abs() > 0.6 * period {
+                // One period back (when ahead) or on: the lag near it where the wave is
+                // most like itself over the next period.
+                let (lo, hi) = ((0.85 * period) as usize, (1.15 * period) as usize + 1);
+                let len = period as usize;
+                let base = at as usize;
+                let sign: i64 = if ahead > 0.0 { -1 } else { 1 };
+                let mut best = (0.0f32, 0usize);
+                for lag in lo.max(1)..=hi {
+                    let other = base as i64 + sign * lag as i64;
+                    if other < 0 || other as usize + len >= n || base + len >= n {
+                        continue;
+                    }
+                    let (a, b) = (&x[base..base + len], &x[other as usize..other as usize + len]);
+                    let (mut ab, mut aa, mut bb) = (0.0f32, 1e-12f32, 1e-12f32);
+                    for (p, q) in a.iter().zip(b) {
+                        ab += p * q;
+                        aa += p * p;
+                        bb += q * q;
+                    }
+                    let like = ab / (aa * bb).sqrt();
+                    if like > best.0 {
+                        best = (like, lag);
+                    }
+                }
+                // A poor match (the pitch was heard wrong, or the note is turning) waits
+                // for a better place, unless it has run too far to wait.
+                if best.0 > 0.7 || (best.1 > 0 && ahead.abs() > 2.0 * period) {
+                    leaving = Some((at, 0, len.max(8)));
+                    at += sign as f64 * best.1 as f64;
+                } else {
+                    wait = i + len / 2;
+                }
+            }
+        } else if ahead.abs() > 1.0 {
+            // Nothing sung: glide back into step with the input so the time lost or gained
+            // in the note is given back (noise shows no join).
+            let len = (sr * 0.01) as usize;
+            leaving = Some((at, 0, len));
+            at = (i + 1) as f64;
+        }
+    }
+    out
+}
+
 /// [`shift`] with the voice itself made smaller (`formant` above 1: a lighter, younger
 /// voice) or bigger (below 1), so it is not the same singer twice.
 pub fn shift_voice(x: &[f32], sample_rate: u32, f0: &[f32], ratios: &[f32], formant: f32) -> Vec<f32> {
@@ -809,6 +908,36 @@ mod tests {
         // A third below A is F#.
         let down = ratios(&f0, Interval::Steps(-2, key));
         assert!((down[20] - 2f32.powf(-3.0 / 12.0)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn retuning_moves_the_sung_pitch_and_leaves_the_rest_as_it_was() {
+        let sr = 48_000;
+        // Noise (a breath), then a note, then noise again.
+        let mut seed = 1u32;
+        let mut noise = |k: usize| -> Vec<f32> {
+            (0..k)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (seed >> 8) as f32 / (1u32 << 24) as f32 * 0.02 - 0.01
+                })
+                .collect()
+        };
+        let mut x = noise(24_000);
+        x.extend(voice(&[(220.0, 1.0)], sr));
+        x.extend(noise(24_000));
+        let f0 = track_pitch(&x, sr);
+        // Nothing to move: the sound comes back as it is.
+        assert!(retune(&x, sr, &f0, &vec![1.0; f0.len()]) == x);
+        // A semitone up: the note is a semitone up, the breath before it untouched.
+        let up = retune(&x, sr, &f0, &vec![2f32.powf(1.0 / 12.0); f0.len()]);
+        assert_eq!(up.len(), x.len());
+        assert!(up[..20_000] == x[..20_000]);
+        let got = sung(&track_pitch(&up, sr));
+        assert!((got / 220.0 - 2f32.powf(1.0 / 12.0)).abs() < 0.005, "sung at {got}");
+        // And as loud, with no clicks: no sample far above the note's own peak.
+        let peak = |v: &[f32]| v.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        assert!(peak(&up[30_000..66_000]) < 1.1 * peak(&x[30_000..66_000]));
     }
 
     #[test]
