@@ -201,6 +201,11 @@ The UI must follow this document closely through the early milestones. Change it
 
 ## Changes made while building
 
+- **2026-12-15: a track can record a microphone.** Every track made here recorded the guitar input through the guitar tone, so a vocal track had no way to record a microphone on the interface's second input.
+  - **A track's input** is the guitar input through the tone (as before), or one of the interface's inputs **as it is**: a microphone or a line, with no amp, cabinet or effects of the tone on it. A track added as a vocal starts on input 2.
+  - **Record tab, Input card**: with an audio track armed, a row "*Name* records: **Guitar amp** · **Input 1** · **Input 2**". On an input as it is the card shows that input's meter, its held peak in dB and level advice for a microphone (loudest notes near −12 dB), and Monitoring and Monitor level set whether and how loud it is heard (in the middle, dry).
+  - Arming the track switches what is heard, metered and recorded to its input; arming a guitar track switches back. Takes, loop passes, grading and the track's own tape, EQ and compressor work as for any recorded track. Such a track has no tone, so its takes play as recorded.
+  - **Control:** `set_track_input {track, input}` (1, 2, …; null for the guitar input through the tone).
 - **2026-12-07: a track under a group stack can have its own tone.** Under a group stack with a tone, a track could add only tape, EQ and a compressor of its own: the amp, spread, echo, reverb and the rest were the group's alone, so one guitar of a group could not be given a different spread or echo.
   - **Give it its own tone** is a pill on the track's stack card in Sound (the card that says it plays through the group's stack). The track gets a copy of the group's tone as its own, and the tone's blocks show on the track, where a change stays on it. The card's badge becomes **OWN TONE · ON THIS TRACK** and says the order.
   - **Order**: clean guitar → the track's own tone, in place of the group's (never two amps) → the group's tape, EQ and compressor → the track's own tape, EQ and compressor.

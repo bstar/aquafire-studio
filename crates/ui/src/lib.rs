@@ -508,6 +508,8 @@ pub struct App {
     pick_sent: Option<Option<u32>>,
     /// The picked track the tone was last switched to (so it switches once per pick).
     tone_synced: Option<u32>,
+    /// The interface input the line input was last asked to connect to.
+    line_synced: Option<u8>,
     track_ui: track::State,
     eq_ui: eq::State,
     master_eq_ui: eq::State,
@@ -665,6 +667,7 @@ impl App {
             rec_notes: Vec::new(),
             pick_sent: None,
             tone_synced: None,
+            line_synced: None,
             track_ui: track::State::default(),
             eq_ui: eq::State::default(),
             master_eq_ui: eq::State::default(),
@@ -3280,9 +3283,15 @@ impl App {
                         let pt = theme::FL;
                         let rig = self.snap.tone.rig.clone();
                         let port = self.audio.guitar_port().map(str::to_string);
+                        let line = self.audio.line().map(|(n, p)| (n, p.to_string())).filter(|(n, _)| self.transport.line_in() == *n);
+                        let armed = self.snap.song.as_deref().and_then(|s| s.track(self.snap.armed?)).filter(|t| t.source == aquafire_studio_model::Source::Recorded && t.midi.is_none());
+                        let port = line.as_ref().map(|(_, p)| p.clone()).or(port);
                         let iv = tone::InputView {
                             t: &pt,
                             rig: &rig,
+                            line: armed.and_then(|t| t.line_in),
+                            armed: armed.map(|t| t.name.as_str()),
+                            inputs: self.audio.inputs().len().clamp(1, 8) as u8,
                             port: port.as_deref(),
                             running: self.meters.running(),
                             in_db: self.tone_in_db,
@@ -3529,13 +3538,25 @@ impl eframe::App for Shell {
         app.refresh_extra();
         app.refresh_snapshot();
         app.follow_track_tone();
+        // An armed track that records a microphone: its input is connected.
+        let line = Some(app.transport.line_in()).filter(|n| *n > 0);
+        if line != app.line_synced {
+            app.line_synced = line;
+            if let Err(e) = app.audio.set_line(line) {
+                log::warn!("line input: {e}");
+                app.info = Some((format!("Input {}: {e}", line.unwrap_or(0)), Instant::now()));
+            }
+        }
         app.follow_song_chat();
         app.meter_peak = (app.meter_peak * 0.85).max(app.transport.take_peak());
         app.meter_reduction = (app.meter_reduction * 0.9).max(app.transport.take_reduction_db());
         app.meter_squeeze = (app.meter_squeeze * 0.9).max(app.transport.take_squeeze_db());
         if matches!(app.mode, Mode::Tone | Mode::Record) {
             let to_db = |x: f32| if x > 1e-6 { 20.0 * x.log10() } else { -120.0 };
-            let (i, o) = (to_db(app.meters.take_input()), to_db(app.meters.take_output()));
+            let (mut i, o) = (to_db(app.meters.take_input()), to_db(app.meters.take_output()));
+            if line.is_some() {
+                i = to_db(app.transport.take_line_peak());
+            }
             app.tone_in_db = (app.tone_in_db - 1.5).max(i);
             app.tone_out_db = (app.tone_out_db - 1.5).max(o);
             app.tone_hold_db = (app.tone_hold_db - 0.15).max(i);

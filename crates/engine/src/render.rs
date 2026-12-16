@@ -658,6 +658,12 @@ pub struct Transport {
     /// 0 dB. It is applied after the meter and the safety limiter: it changes what you hear and
     /// nothing else, never the mix, the meter or a bounce.
     volume_cut_db: AtomicU32,
+    /// The interface input being recorded as it is (0: the guitar input, through the tone),
+    /// and how loud it is heard (a gain as bits; 0 is not at all).
+    line_in: AtomicU32,
+    line_gain: AtomicU32,
+    /// The loudest sample that input has had since it was last asked, as bits.
+    line_peak: AtomicU32,
     /// 1 − the linear volume the last block ended on (f32 bits, so the default is full volume).
     /// Changes ramp from it across a block instead of clicking.
     volume_applied_cut: AtomicU32,
@@ -783,6 +789,28 @@ impl Transport {
     pub fn set_volume_db(&self, db: f32) {
         let cut = (-db).clamp(0.0, -VOLUME_OFF_DB);
         self.volume_cut_db.store(cut.to_bits(), Ordering::Relaxed);
+    }
+    /// Which interface input is recorded as it is (0: none, the guitar plays through the
+    /// tone), and the gain it is heard at.
+    pub fn set_line(&self, input: u8, gain: f32) {
+        self.line_in.store(input as u32, Ordering::Relaxed);
+        self.line_gain.store(gain.max(0.0).to_bits(), Ordering::Relaxed);
+    }
+    pub fn line_in(&self) -> u8 {
+        self.line_in.load(Ordering::Relaxed) as u8
+    }
+    pub fn line_gain(&self) -> f32 {
+        f32::from_bits(self.line_gain.load(Ordering::Relaxed))
+    }
+    /// Audio thread: the loudest sample of a block of that input.
+    pub fn line_peak(&self, peak: f32) {
+        if peak > f32::from_bits(self.line_peak.load(Ordering::Relaxed)) {
+            self.line_peak.store(peak.to_bits(), Ordering::Relaxed);
+        }
+    }
+    /// The loudest sample of that input since the last call; resets it.
+    pub fn take_line_peak(&self) -> f32 {
+        f32::from_bits(self.line_peak.swap(0, Ordering::Relaxed))
     }
     /// The app volume as a linear gain.
     pub fn volume_gain(&self) -> f32 {

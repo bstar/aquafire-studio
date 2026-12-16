@@ -1549,8 +1549,13 @@ fn lib_row(ui: &mut Ui, t: &Theme, name: &str, file: &str, gear: &str, ty: &str,
 pub struct InputView<'a> {
     pub t: &'a Theme,
     pub rig: &'a Rig,
-    /// The capture port the guitar input is connected to.
+    /// The capture port the guitar input (or the armed track's own input) is connected to.
     pub port: Option<&'a str>,
+    /// The armed audio track, and the interface input it records as it is (a microphone),
+    /// if it does. `inputs` is how many there are to pick from.
+    pub armed: Option<&'a str>,
+    pub line: Option<u8>,
+    pub inputs: u8,
     pub running: bool,
     /// Peaks in dBFS (short decay), and the input's slow peak for the level advice.
     pub in_db: f32,
@@ -1626,12 +1631,56 @@ pub fn input_card(ui: &mut Ui, v: &InputView) -> Vec<InputAction> {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let on = v.rig.monitor;
                 let r = widgets::fl_button(ui, t, if on { "Monitoring on (M)" } else { "Monitoring off (M)" }, Some(on), crate::fl::Face::Up, 26.0);
-                if r.on_hover_text("Hear your guitar through the tone").clicked() {
+                if r.on_hover_text(if v.line.is_some() { "Hear the microphone as it is" } else { "Hear your guitar through the tone" }).clicked() {
                     out.push(InputAction::Run(Command::SetMonitor { on: Some(!on), db: None }));
                 }
             });
         });
         if crate::widgets::folded(ui) {
+            return;
+        }
+        // What the armed track records: the guitar through the tone, or an input as it is.
+        if let Some(name) = v.armed {
+            ui.horizontal_wrapped(|ui| {
+                dim(ui, t, &format!("{name} records"));
+                if widgets::fl_button(ui, t, "Guitar amp", Some(v.line.is_none()), crate::fl::Face::Up, 24.0).on_hover_text("The guitar input, played through the tone").clicked() && v.line.is_some() {
+                    out.push(InputAction::Run(Command::SetTrackInput { track: name.to_string(), input: None }));
+                }
+                for n in 1..=v.inputs.max(2) {
+                    if widgets::fl_button(ui, t, &format!("Input {n}"), Some(v.line == Some(n)), crate::fl::Face::Up, 24.0).on_hover_text(format!("The interface's input {n} as it is: a microphone or a line, with no amp")).clicked() && v.line != Some(n) {
+                        out.push(InputAction::Run(Command::SetTrackInput { track: name.to_string(), input: Some(n) }));
+                    }
+                }
+            });
+        }
+        if let Some(n) = v.line {
+            meter(ui, t, "IN ", v.in_db, t.ok);
+            let level = if v.in_hold_db > -3.0 {
+                3
+            } else if v.in_hold_db >= -24.0 {
+                2
+            } else if v.in_hold_db >= -50.0 {
+                1
+            } else {
+                0
+            };
+            let level = if level == 3 { level } else { settled(ui, "mic-advice", level, 2.0) };
+            let (advice, col) = match level {
+                0 => (format!("No signal on input {n}. Is the microphone plugged in, INST off, and the gain up? (A condenser needs 48V.)"), t.dim),
+                1 => ("Quiet. Turn the gain knob up until your loudest notes peak near the mark.".to_string(), t.text),
+                3 => ("Too hot: it'll clip. Turn the gain knob down a little.".to_string(), t.rec),
+                _ => ("Good level: the loudest notes should peak near the mark (−12 dB), never at the top.".to_string(), t.ok),
+            };
+            ui.label(RichText::new(advice).font(fonts::ui(13.0)).color(col));
+            ui.horizontal(|ui| {
+                if let Some(nv) = knob(ui, t, "Monitor level", v.rig.monitor_db, -30.0, 6.0, 0.0, &db(v.rig.monitor_db), t.ok) {
+                    out.push(InputAction::Run(Command::SetMonitor { on: None, db: Some((nv * 10.0).round() / 10.0) }));
+                }
+                ui.vertical(|ui| {
+                    ui.add_space(14.0);
+                    dim(ui, t, &format!("Peak {:.0} dB · recorded as it is, no amp", v.in_hold_db.max(-99.0)));
+                });
+            });
             return;
         }
         if !v.running {

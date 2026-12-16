@@ -231,7 +231,24 @@ impl jack::ProcessHandler for Process {
         if !recording && let Some(c) = self.capture.as_mut() {
             c.idle();
         }
-        if let (Some(tone), Some(port)) = (self.tone.as_mut(), self.guitar.as_ref()) {
+        let line = self.line.as_ref().filter(|_| self.transport.line_in() != 0);
+        if let Some(port) = line {
+            // A microphone or line: recorded and heard as it is, in the middle.
+            let input = port.as_slice(ps);
+            let n = input.len().min(self.tone_l.len());
+            self.transport.line_peak(input[..n].iter().fold(0f32, |a, x| a.max(x.abs())));
+            if recording && let Some(c) = self.capture.as_mut() {
+                let lat = Latency::for_buffer(n as u32).round_trip_frames as usize;
+                c.push_block(&self.positions[..n], &input[..n], &input[..n], &input[..n], lat);
+            }
+            let vol = self.transport.volume_gain() * self.transport.line_gain();
+            if vol > 0.0 {
+                for i in 0..n {
+                    l[i] = safety(l[i] + input[i] * vol);
+                    r[i] = safety(r[i] + input[i] * vol);
+                }
+            }
+        } else if let (Some(tone), Some(port)) = (self.tone.as_mut(), self.guitar.as_ref()) {
             // Flush denormals: a gate tail or a decaying reverb would otherwise crawl.
             #[cfg(target_arch = "x86_64")]
             #[allow(deprecated)]
@@ -280,6 +297,8 @@ struct Process {
     out_l: jack::Port<jack::AudioOut>,
     out_r: jack::Port<jack::AudioOut>,
     guitar: Option<jack::Port<jack::AudioIn>>,
+    /// The input recorded as it is (a microphone) while a track that asks for one is armed.
+    line: Option<jack::Port<jack::AudioIn>>,
     tone: Option<ToneProcessor>,
     tone_l: Vec<f32>,
     tone_r: Vec<f32>,
@@ -304,6 +323,9 @@ pub struct Audio {
     error: Option<String>,
     /// The capture port the guitar input is connected to, if any.
     guitar_port: Option<String>,
+    /// The capture port the line input is connected to, and which interface input that is.
+    line_port: Option<String>,
+    line_n: Option<u8>,
     /// The MIDI devices connected to the MIDI input.
     midi_ports: Vec<String>,
     /// The MIDI devices that were there at the last look, connected or not.
@@ -335,13 +357,13 @@ impl Audio {
         let shared = Arc::new(Shared { xruns: AtomicUsize::new(0), buffer: AtomicU32::new(0), max_ns: AtomicU64::new(0), late: AtomicUsize::new(0), cycles: AtomicU64::new(0), rate: AtomicU32::new(48_000) });
         match Self::try_start(render, transport, frames, shared.clone(), guitar, midi) {
             Ok((client, device, rate, guitar_port, midi_ports)) => {
-                let mut a = Audio { client: Some(client), shared, device, sample_rate: rate, error: None, guitar_port, midi_seen: midi_ports.clone(), midi_ports, out_ports: Vec::new() };
+                let mut a = Audio { client: Some(client), shared, device, sample_rate: rate, error: None, guitar_port, line_port: None, line_n: None, midi_seen: midi_ports.clone(), midi_ports, out_ports: Vec::new() };
                 a.out_ports = a.connected_outputs();
                 a
             }
             Err(e) => {
                 log::error!("audio: {e}");
-                Audio { client: None, shared, device: String::new(), sample_rate: 0, error: Some(e.to_string()), guitar_port: None, midi_seen: Vec::new(), midi_ports: Vec::new(), out_ports: Vec::new() }
+                Audio { client: None, shared, device: String::new(), sample_rate: 0, error: Some(e.to_string()), guitar_port: None, line_port: None, line_n: None, midi_seen: Vec::new(), midi_ports: Vec::new(), out_ports: Vec::new() }
             }
         }
     }
@@ -360,6 +382,10 @@ impl Audio {
             Some(g) => (Some(client.register_port("guitar_in", jack::AudioIn::default())?), Some(g.tone), Some(g.port), g.capture),
             None => (None, None, None, None),
         };
+        let line_in = match guitar_in {
+            Some(_) => Some(client.register_port("line_in", jack::AudioIn::default())?),
+            None => None,
+        };
         let midi_in = match client.register_port("midi_in", jack::MidiIn::default()) {
             Ok(p) => Some(p),
             Err(e) => {
@@ -372,6 +398,7 @@ impl Audio {
             out_l,
             out_r,
             guitar: guitar_in,
+            line: line_in,
             tone,
             tone_l: vec![0.0; 8192],
             tone_r: vec![0.0; 8192],
@@ -550,6 +577,14 @@ impl Audio {
         {
             healed.push("guitar input");
         }
+        let line = format!("{me}:line_in");
+        if let (Some(src), Some(_)) = (self.line_port.as_deref(), self.line_n)
+            && lost(&line)
+            && there(src)
+            && c.connect_ports_by_name(src, &line).is_ok()
+        {
+            healed.push("microphone input");
+        }
         if self.out_ports.len() == 2 {
             let mut any = false;
             for (side, dst) in ["out_L", "out_R"].iter().zip(self.out_ports.iter()) {
@@ -606,6 +641,30 @@ impl Audio {
         self.guitar_port = Some(port.to_string());
         log::info!("guitar input → {port}");
         Ok(())
+    }
+
+    /// Connects the line input (recorded as it is) to the interface's input `n` (1, 2, …):
+    /// the nth capture port of the device the guitar input is on. `None` leaves it be.
+    pub fn set_line(&mut self, n: Option<u8>) -> Result<(), String> {
+        let Some(n) = n.filter(|n| *n > 0) else {
+            self.line_n = None;
+            return Ok(());
+        };
+        let dev = self.guitar_port.as_deref().and_then(|p| p.split_once(':')).map(|(d, _)| d.to_string());
+        let ins: Vec<String> = self.inputs().into_iter().map(|d| d.name).filter(|p| dev.as_deref().is_none_or(|d| p.split_once(':').is_some_and(|(pd, _)| pd == d))).collect();
+        let port = ins.get(n as usize - 1).cloned().ok_or_else(|| format!("the interface has no input {n}"))?;
+        let c = self.client.as_ref().ok_or("audio is not running")?.as_client();
+        let me = c.name().to_string();
+        reconnect(c, &format!("{me}:line_in"), &port, false)?;
+        log::info!("line input → {port}");
+        self.line_port = Some(port);
+        self.line_n = Some(n);
+        Ok(())
+    }
+
+    /// The interface input the line input is connected to, and its port.
+    pub fn line(&self) -> Option<(u8, &str)> {
+        Some((self.line_n?, self.line_port.as_deref()?))
     }
 
     /// Asks PipeWire for a different period (frames per callback).

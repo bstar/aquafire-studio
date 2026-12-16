@@ -143,6 +143,10 @@ pub struct Track {
     /// ([`grade`]): the id of that track.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference: Option<u32>,
+    /// The interface input (1, 2, …) this track records from as it is: a microphone or a
+    /// line, with no guitar tone. `None`: the guitar input, through the tone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_in: Option<u8>,
     /// How its takes measured up, one per graded take.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub grades: Vec<Grade>,
@@ -785,7 +789,7 @@ impl Track {
     }
     /// A track that can have a guitar tone: recorded here, and not a MIDI track.
     pub fn takes_a_tone(&self) -> bool {
-        self.source == Source::Recorded && self.midi.is_none()
+        self.source == Source::Recorded && self.midi.is_none() && self.line_in.is_none()
     }
     /// A MIDI track that plays a drum kit.
     pub fn is_drums(&self) -> bool {
