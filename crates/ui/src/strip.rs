@@ -139,6 +139,70 @@ pub fn cards(ui: &mut Ui, v: &View, sound: bool) -> Vec<Action> {
         ui.add_space(crate::CARD_GAP);
     }
 
+    // ── Echo ──
+    let echo = tr.strip.echo;
+    if !sound {
+        card(ui, t, |ui| {
+            ui.horizontal(|ui| {
+                widgets::card_fold(ui, t, "Echo", echo.is_some());
+                let text = match echo {
+                    Some(e) => format!("{} · {:+.1} dB", e.note(), e.level_db).replace('-', "−"),
+                    None => "off".into(),
+                };
+                ui.label(RichText::new(text).font(fonts::ui(12.0)).color(t.dim));
+            });
+            if widgets::folded(ui) {
+                return;
+            }
+            let set = |on: Option<bool>| Command::SetEcho { track: name.clone(), on, beats: None, feedback: None, level_db: None, high_cut_hz: None };
+            let e = echo.unwrap_or_default();
+            let color = if echo.is_some() { v.color } else { t.dim };
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if crate::tone::toggle_chip(ui, t, "On", echo.is_some()) {
+                    out.push(Action::Run(set(Some(echo.is_none()))));
+                }
+                ui.add_space(6.0);
+                for (label, beats) in [("1/16", 0.25), ("1/8", 0.5), ("dotted 1/8", 0.75), ("1/4", 1.0), ("1/2", 2.0)] {
+                    let on = echo.is_some() && (e.beats - beats).abs() < 1e-3;
+                    if crate::tone::toggle_chip(ui, t, label, on) && !on {
+                        let mut cmd = set(None);
+                        if let Command::SetEcho { beats: b, .. } = &mut cmd {
+                            *b = Some(beats);
+                        }
+                        out.push(Action::Run(cmd));
+                    }
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                if let Some(x) = knob(ui, t, "Level", e.level_db, -40.0, 0.0, -14.0, &format!("{:+.1} dB", e.level_db).replace('-', "−"), color) {
+                    let mut cmd = set(None);
+                    if let Command::SetEcho { level_db, .. } = &mut cmd {
+                        *level_db = Some((x * 2.0).round() / 2.0);
+                    }
+                    out.push(Action::Run(cmd));
+                }
+                if let Some(x) = knob(ui, t, "Repeats", e.feedback, 0.0, 0.9, 0.3, &format!("{:.0}%", e.feedback * 100.0), color) {
+                    let mut cmd = set(None);
+                    if let Command::SetEcho { feedback, .. } = &mut cmd {
+                        *feedback = Some((x * 100.0).round() / 100.0);
+                    }
+                    out.push(Action::Run(cmd));
+                }
+                if let Some(x) = knob(ui, t, "Tone", e.high_cut_hz, 500.0, 16_000.0, 4000.0, &format!("{:.1} kHz", e.high_cut_hz / 1000.0), color) {
+                    let mut cmd = set(None);
+                    if let Command::SetEcho { high_cut_hz, .. } = &mut cmd {
+                        *high_cut_hz = Some((x / 100.0).round() * 100.0);
+                    }
+                    out.push(Action::Run(cmd));
+                }
+            });
+            dim(ui, t, "Repeats of this track in time with the song, after its compressor; they go to its reverb send too. Tone makes the repeats darker than the track.");
+        });
+        ui.add_space(crate::CARD_GAP);
+    }
+
     // ── Reverb ──
     let (send, r) = (tr.strip.send_db, v.song.reverb);
     if !sound {

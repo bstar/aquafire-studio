@@ -14,7 +14,7 @@ pub struct Delay {
     lp: Biquad,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct DelayParams {
     pub on: bool,
     pub samples: f32,
@@ -26,6 +26,12 @@ pub struct DelayParams {
 impl Delay {
     pub fn new(sr: f32) -> Delay {
         Delay { buf: vec![0.0; (sr * MAX_DELAY_S) as usize + 4], write: 0, now: 0.0, lp: Biquad::default() }
+    }
+
+    /// Forgets the repeats in the line.
+    pub fn clear(&mut self) {
+        self.buf.fill(0.0);
+        self.lp = Biquad::default();
     }
 
     /// Adds the echo of `x` to `l` and `r`. With the effect off, repeats already in the line

@@ -8,6 +8,8 @@
 
 use crate::render::RenderTrack;
 use aquafire_studio_devices::dsp;
+use aquafire_studio_devices::fx::{Delay, DelayParams};
+use aquafire_studio_model::strip::Echo;
 use aquafire_studio_model::{Compressor, Eq, Reverb, Song, Tape, Track};
 use aquafire_studio_project::Audio;
 use std::collections::HashMap;
@@ -72,7 +74,7 @@ impl Stage {
     }
 
     fn key(&self) -> u64 {
-        let post = Post { comp: self.comp, send: None, spread: 0.0 };
+        let post = Post { comp: self.comp, ..Default::default() };
         self.eq.sound_key() ^ self.tape.sound_key().rotate_left(17) ^ post.key().rotate_left(31)
     }
 }
@@ -85,6 +87,20 @@ pub struct Post {
     pub send: Option<(f32, Reverb)>,
     /// How wide the track is made, 0 to 1 (before the send).
     pub spread: f32,
+    /// The track's echo and the song's tempo (before the spread).
+    pub echo: Option<(Echo, f64)>,
+}
+
+/// An echo as the delay line takes it.
+pub fn echo_params(e: &Echo, bpm: f64, sample_rate: u32) -> DelayParams {
+    let e = e.clamped();
+    DelayParams {
+        on: true,
+        samples: (e.beats * 60.0 / bpm.max(20.0) * sample_rate as f64) as f32,
+        feedback: e.feedback,
+        mix: 10f32.powf(e.level_db / 20.0),
+        tone: aquafire_studio_devices::dsp::Coefs::lowpass(sample_rate as f32, e.high_cut_hz, 0.707),
+    }
 }
 
 /// Makes a track wider: its sides are turned up, and its middle above the bass is put on the
@@ -121,11 +137,11 @@ impl Spread {
 
 impl Post {
     pub fn of(song: &Song, t: &Track) -> Post {
-        Post { comp: t.strip.comp, send: t.strip.send_db.map(|db| (10f32.powf(db / 20.0), song.reverb.clamped())), spread: t.strip.spread.clamp(0.0, 1.0) }
+        Post { comp: t.strip.comp, send: t.strip.send_db.map(|db| (10f32.powf(db / 20.0), song.reverb.clamped())), spread: t.strip.spread.clamp(0.0, 1.0), echo: t.strip.echo.map(|e| (e.clamped(), song.bpm)) }
     }
 
     pub fn active(&self) -> bool {
-        self.comp.on || self.send.is_some() || self.spread > 0.0
+        self.comp.on || self.send.is_some() || self.spread > 0.0 || self.echo.is_some()
     }
 
     fn key(&self) -> u64 {
@@ -143,6 +159,9 @@ impl Post {
         if self.spread > 0.0 {
             ("spread", self.spread.to_bits()).hash(&mut h);
         }
+        if let Some((e, bpm)) = &self.echo {
+            ("echo", e.beats.to_bits(), e.feedback.to_bits(), e.level_db.to_bits(), e.high_cut_hz.to_bits(), bpm.to_bits()).hash(&mut h);
+        }
         if self.active() { h.finish() | 1 } else { 0 }
     }
 
@@ -154,6 +173,22 @@ impl Post {
         }
         if self.comp.on {
             crate::master::compress(&self.comp, sample_rate, channels);
+        }
+        if let Some((e, bpm)) = &self.echo {
+            let p = echo_params(e, *bpm, sample_rate);
+            let mut line = Delay::new(sample_rate as f32);
+            let dry: Vec<f32> = match channels.as_slice() {
+                [m] => m.clone(),
+                [l, r, ..] => l.iter().zip(r).map(|(a, b)| (a + b) * 0.5).collect(),
+                [] => Vec::new(),
+            };
+            if channels.len() == 1 {
+                let mut other = vec![0.0; dry.len()];
+                line.process(&p, &dry, &mut channels[0], &mut other);
+            } else {
+                let (a, b) = channels.split_at_mut(1);
+                line.process(&p, &dry, &mut a[0], &mut b[0]);
+            }
         }
         if self.spread > 0.0 {
             if channels.len() == 1 {
@@ -358,6 +393,25 @@ mod tests {
     }
 
     #[test]
+    fn an_echo_repeats_a_track_in_time_with_the_song() {
+        // One click; an eighth at 120 BPM is a quarter of a second.
+        let mut ch = vec![vec![0.0f32; 48_000]];
+        ch[0][0] = 1.0;
+        let echo = Echo { beats: 0.5, feedback: 0.5, level_db: -6.0, high_cut_hz: 16_000.0 };
+        let post = Post { echo: Some((echo, 120.0)), ..Default::default() };
+        assert!(post.active() && post.key() != 0);
+        post.run(48_000, &mut ch);
+        assert_eq!(ch.len(), 1, "a mono track stays mono");
+        let peak = |at: usize| ch[0][at - 40..at + 40].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert_eq!(ch[0][0], 1.0);
+        assert!((peak(12_000) - 0.5).abs() < 0.08, "first repeat {}", peak(12_000));
+        // The second went through the line's filter, which rounds a click off.
+        assert!(peak(24_000) > 0.1 && peak(24_000) < 0.3, "second repeat {}", peak(24_000));
+        assert!(peak(6_000) < 0.01 && peak(18_000) < 0.01);
+        assert_ne!(post.key(), Post { echo: Some((Echo { beats: 0.75, ..echo }, 120.0)), ..Default::default() }.key());
+    }
+
+    #[test]
     fn a_spread_widens_a_mono_sound_and_adds_up_to_it_in_mono() {
         let mono: Vec<f32> = (0..4800).map(|i| (i as f32 * 0.13).sin() * 0.5 + (i as f32 * 0.011).sin() * 0.3).collect();
         let (mut l, mut r) = (mono.clone(), mono.clone());
@@ -367,9 +421,9 @@ mod tests {
         assert!(l.iter().zip(&r).zip(&mono).all(|((a, b), m)| ((a + b) * 0.5 - m).abs() < 1e-5), "left plus right is the sound as it was");
         // In the strip: one channel becomes two, and no spread leaves it alone.
         let mut ch = vec![mono.clone()];
-        Post { comp: Compressor::default(), send: None, spread: 0.5 }.run(48_000, &mut ch);
+        Post { comp: Compressor::default(), send: None, spread: 0.5, echo: None }.run(48_000, &mut ch);
         assert_eq!(ch.len(), 2);
-        assert!(!Post { comp: Compressor::default(), send: None, spread: 0.0 }.active());
+        assert!(!Post { comp: Compressor::default(), send: None, spread: 0.0, echo: None }.active());
     }
 
     #[test]
@@ -379,7 +433,7 @@ mod tests {
             let (decay_s, predelay_ms) = kind.defaults();
             let mut dry = noise(sr * 2).iter().map(|v| v * 0.25).collect::<Vec<_>>();
             dry.extend(vec![0.0; sr]);
-            let post = Post { comp: Compressor::default(), spread: 0.0, send: Some((1.0, Reverb { kind, decay_s, predelay_ms, ..Default::default() })) };
+            let post = Post { comp: Compressor::default(), spread: 0.0, echo: None, send: Some((1.0, Reverb { kind, decay_s, predelay_ms, ..Default::default() })) };
             let mut ch = vec![dry.clone()];
             post.run(sr as u32, &mut ch);
             assert_eq!(ch.len(), 2, "the reverb is stereo");
@@ -401,7 +455,7 @@ mod tests {
     #[test]
     fn the_compressor_turns_loud_parts_down_and_leaves_quiet_ones() {
         let tone = |a: f32| (0..48_000).map(|i| (i as f32 * 0.06).sin() * a).collect::<Vec<f32>>();
-        let post = Post { comp: Compressor { on: true, threshold_db: -20.0, ratio: 4.0, ..Default::default() }, send: None, spread: 0.0 };
+        let post = Post { comp: Compressor { on: true, threshold_db: -20.0, ratio: 4.0, ..Default::default() }, send: None, spread: 0.0, echo: None };
         let (mut loud, mut quiet) = (vec![tone(0.5)], vec![tone(0.02), tone(0.02)]);
         post.run(48_000, &mut loud);
         post.run(48_000, &mut quiet);

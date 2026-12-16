@@ -201,6 +201,11 @@ The UI must follow this document closely through the early milestones. Change it
 
 ## Changes made while building
 
+- **2026-12-15: a track has an echo.** Only a guitar tone had an echo, so a vocal, a keyboard or a stem could get a reverb but no repeats.
+  - **Echo** is part of a track's strip, like its reverb send and spread: one voice in the middle that repeats the track in time with the song. Order: tape → EQ → compressor → **echo** → spread → reverb send → fader, so the repeats get the room too. A mono track stays mono.
+  - **Mix tab, Echo card** (above Reverb; folded while off): an **On** chip, the time as chips (**1/16 · 1/8 · dotted 1/8 · 1/4 · 1/2**), and knobs **Level** (the first repeat beside the track, −40 to 0 dB, default −14), **Repeats** (feedback, 0 to 90%, default 30%) and **Tone** (the repeats are cut above it, 0.5 to 16 kHz, default 4 kHz). Picking a time or turning a knob switches it on.
+  - It is heard as it is changed while the song plays, and is in bounces, like the rest of the strip. The time follows the song's tempo.
+  - **Control:** `set_echo {track, beats?, feedback?, level_db?, high_cut_hz?, on?}`: only what is given changes; `"on":false` takes it off. The song summary's track line says "echo 1/8 −14.0 dB".
 - **2026-12-15: a track can record a microphone.** Every track made here recorded the guitar input through the guitar tone, so a vocal track had no way to record a microphone on the interface's second input.
   - **A track's input** is the guitar input through the tone (as before), or one of the interface's inputs **as it is**: a microphone or a line, with no amp, cabinet or effects of the tone on it. A track added as a vocal starts on input 2.
   - **Record tab, Input card**: with an audio track armed, a row "*Name* records: **Guitar amp** · **Input 1** · **Input 2**". On an input as it is the card shows that input's meter, its held peak in dB and level advice for a microphone (loudest notes near −12 dB), and Monitoring and Monitor level set whether and how loud it is heard (in the middle, dry).

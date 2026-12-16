@@ -34,6 +34,58 @@ pub struct Strip {
     /// sound is given some, in a way that adds up to the same sound in mono.
     #[serde(default, skip_serializing_if = "crate::is_zero")]
     pub spread: f32,
+    /// Repeats of the track in time with the song (after its compressor, before the spread
+    /// and the reverb send); `None` is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub echo: Option<Echo>,
+}
+
+/// A track's echo: one voice in the middle, repeating in time with the song.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Echo {
+    /// The time between repeats, beats (0.5 = an eighth, 0.75 = a dotted eighth).
+    pub beats: f64,
+    /// How much of each repeat makes the next, 0 (one repeat) to 0.9.
+    pub feedback: f32,
+    /// The first repeat's level beside the track, dB (−40 to 0).
+    pub level_db: f32,
+    /// The repeats get darker above this, Hz.
+    pub high_cut_hz: f32,
+}
+
+impl Default for Echo {
+    fn default() -> Echo {
+        Echo { beats: 0.5, feedback: 0.3, level_db: -14.0, high_cut_hz: 4000.0 }
+    }
+}
+
+impl Echo {
+    pub fn clamped(mut self) -> Echo {
+        let d = Echo::default();
+        let ok = |v: f32, d: f32| if v.is_finite() { v } else { d };
+        self.beats = if self.beats.is_finite() { self.beats.clamp(0.0625, 4.0) } else { d.beats };
+        self.feedback = ok(self.feedback, d.feedback).clamp(0.0, 0.9);
+        self.level_db = ok(self.level_db, d.level_db).clamp(-40.0, 0.0);
+        self.high_cut_hz = ok(self.high_cut_hz, d.high_cut_hz).clamp(500.0, 16_000.0);
+        self
+    }
+
+    /// The time between repeats as a note value, when it is one.
+    pub fn note(&self) -> String {
+        match (self.beats * 10000.0).round() as i64 {
+            2500 => "1/16".into(),
+            3333 => "1/8 triplet".into(),
+            3750 => "dotted 1/16".into(),
+            5000 => "1/8".into(),
+            6667 => "1/4 triplet".into(),
+            7500 => "dotted 1/8".into(),
+            10000 => "1/4".into(),
+            15000 => "dotted 1/4".into(),
+            20000 => "1/2".into(),
+            _ => format!("{:.2} beats", self.beats),
+        }
+    }
 }
 
 fn comp_unset(c: &Compressor) -> bool {
@@ -63,6 +115,7 @@ impl Strip {
         }
         self.rides = out;
         self.send_db = self.send_db.filter(|v| v.is_finite()).map(|v| v.clamp(-40.0, 6.0));
+        self.echo = self.echo.map(Echo::clamped);
         self.spread = if self.spread.is_finite() { self.spread.clamp(0.0, 1.0) } else { 0.0 };
     }
 
