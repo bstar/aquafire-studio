@@ -201,6 +201,23 @@ The UI must follow this document closely through the early milestones. Change it
 
 ## Changes made while building
 
+- **2026-12-16: a track's sound is measured against a recording of the same part, and a gate.** Making a sung
+  take sit like the vocal stem it replaces was done by ear and by guess: nothing said where the two differ.
+  - **`match_sound`** (control and chat; no screen): a track through its tuning, tape, EQ, gate, compressor and
+    de-esser as they are now (no echo, reverb, fader or pan) against another audio track as recorded. Only where
+    both sound: level, loud over quiet moments, peak over level, how hard the "s" sounds are, the floor while the
+    other is silent, and the tone in 16 bands from 90 Hz to 16 kHz, each against that sound's own level, with the
+    difference. Then the same for the track untouched. It changes nothing.
+  - **Gate card** on a track's Sound tab, above Compressor: an on button, **Threshold** (peak level, −80 to −10 dB,
+    −45 at first) and **Range** (the most it turns down, 3 to 40 dB, 15 at first). Under the threshold the track
+    goes down two dB for each dB under, up to the range; it opens in 1.5 ms and closes over 120 ms, so word ends
+    fade. The title line reads "up to 15 dB down under −45 dB".
+  - **Order**: tape, EQ, gate, compressor, de-esser, echo, spread, reverb send, fader. A hard compressor after the
+    gate brings up the singing and not the room between phrases.
+  - **The de-esser is more selective**: it starts when the top is 9 dB under the whole sound and is full at 3 dB
+    under (was 14 and 4). After a bright EQ it was turning the top of every word down, not only the "s".
+  - **Control:** `match_sound` (`track`, `recording`, `from_bar`, `to_bar`); `set_gate` (`track`, `threshold_db`,
+    `range_db`, `on`); the song summary's track line says "gate 15 dB down under -45 dB".
 - **2026-12-15: tuning corrects a wrong note, not only a flat one.** A sung note more than three quarters of a
   semitone from the reference's note was taken for another note and tuned to the nearest note of the scale: a
   note sung a step off stayed a step off, in tune.
@@ -215,9 +232,9 @@ The UI must follow this document closely through the early milestones. Change it
     it turns down, 1 to 18 dB, 8 at first) and **From** (where the top starts, 3 to 10 kHz, 6 at first). The card's
     title line reads "up to 8 dB off above 6.0 kHz".
   - **How it works**: the sound is split in two at From (the halves add back up exactly). The top is turned down
-    while it is most of the sound (from 14 dB under the whole sound, fully at 4 dB under), which an "s" is and a
+    while it is most of the sound (from 9 dB under the whole sound, fully at 3 dB under), which an "s" is and a
     vowel is not. It compares the top with the whole, so there is no threshold and the track's level does not matter.
-  - **Order**: tape, EQ, compressor, de-esser, echo, spread, reverb send, fader. Heard while the song plays, and
+  - **Order**: tape, EQ, gate, compressor, de-esser, echo, spread, reverb send, fader. Heard while the song plays, and
     in the render and bounce alike.
   - **Control:** `set_de_esser` (`track`, `amount_db`, `freq_hz`, `on`); the song summary's track line says
     "de-esser 8 dB above 6.0 kHz".

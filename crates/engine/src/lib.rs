@@ -327,6 +327,20 @@ pub enum Command {
         #[serde(default)]
         amount_db: Option<f32>,
     },
+    /// A track's gate: turns it down while it is quiet, between its EQ and its compressor,
+    /// so the room and hiss between phrases are not brought up with the singing. Under
+    /// `threshold_db` (peak level, -80 to -10; -45 at first) the track goes down two dB for
+    /// each dB it is under, by `range_db` at most (3 to 40; 15 at first). `on` false takes
+    /// it off; anything else puts it on and changes only what is given.
+    SetGate {
+        track: String,
+        #[serde(default)]
+        on: Option<bool>,
+        #[serde(default)]
+        threshold_db: Option<f32>,
+        #[serde(default)]
+        range_db: Option<f32>,
+    },
     /// A track's echo: repeats in time with the song, after its compressor and before its
     /// spread and reverb send. `on` false takes it off; anything else puts it on and changes
     /// only what is given. `beats` between repeats (0.0625 to 4; 0.5 = an eighth), `feedback`
@@ -927,6 +941,20 @@ pub enum Command {
     /// place on clean hits, and the whole kit's loudness, peaks, density, spectrum and width.
     /// Bars `from_bar`..`to_bar` only, if given. Changes nothing.
     MatchKit {
+        track: String,
+        recording: String,
+        #[serde(default)]
+        from_bar: Option<f64>,
+        #[serde(default)]
+        to_bar: Option<f64>,
+    },
+    /// Measures an audio track, as it sounds through its tuning, tape, EQ, compressor and
+    /// de-esser now (no echo, reverb, fader or pan), against a recording of the same part
+    /// (another audio track as it is on disk: a sung take against the vocal stem it
+    /// replaces): level, how even, peaks, "s" sounds, noise floor and tone in 16 bands,
+    /// and the same for the track untouched. Bars `from_bar`..`to_bar` only, if given.
+    /// Changes nothing.
+    MatchSound {
         track: String,
         recording: String,
         #[serde(default)]
@@ -2372,6 +2400,7 @@ impl Engine {
                             Command::SetSend { track, db: Some(_) } => Some(format!("send:{}", track.to_lowercase())),
                             Command::SetSpread { track, .. } => Some(format!("spread:{}", track.to_lowercase())),
                             Command::SetDeEsser { track, on: None, freq_hz, amount_db } => Some(format!("deess:{}:{}{}", track.to_lowercase(), freq_hz.is_some(), amount_db.is_some())),
+                            Command::SetGate { track, on: None, threshold_db, range_db } => Some(format!("gate:{}:{}{}", track.to_lowercase(), threshold_db.is_some(), range_db.is_some())),
                             Command::SetEcho { track, on: None, beats, feedback, level_db, high_cut_hz } => Some(format!("echo:{}:{}{}{}{}", track.to_lowercase(), beats.is_some(), feedback.is_some(), level_db.is_some(), high_cut_hz.is_some())),
                             Command::SetReverb { kind: None, decay_s, predelay_ms, tone, level_db } => Some(format!("verb:{}{}{}{}", decay_s.is_some(), predelay_ms.is_some(), tone.is_some(), level_db.is_some())),
                             Command::EditNotes { track, stroke: Some(k), .. } => Some(format!("notes:{}:{k}", track.to_lowercase())),
@@ -3109,6 +3138,26 @@ impl Engine {
                 match d {
                     Some(d) => format!("{name} de-esser: up to {:.1} dB off above {:.0} Hz", d.amount_db, d.freq_hz),
                     None => format!("{name} de-esser off"),
+                }
+            }
+            Command::SetGate { track, on, threshold_db, range_db } => {
+                let (name, g) = self.edit(|s| {
+                    let id = Self::find_track(s, track)?;
+                    let t = s.track_mut(id).unwrap();
+                    if *on == Some(false) {
+                        t.strip.gate = None;
+                    } else {
+                        let mut g = t.strip.gate.unwrap_or_default();
+                        g.threshold_db = threshold_db.unwrap_or(g.threshold_db);
+                        g.range_db = range_db.unwrap_or(g.range_db);
+                        t.strip.gate = Some(g);
+                    }
+                    t.strip.tidy();
+                    Ok((t.name.clone(), t.strip.gate))
+                })?;
+                match g {
+                    Some(g) => format!("{name} gate: up to {:.0} dB down under {:.0} dB", g.range_db, g.threshold_db),
+                    None => format!("{name} gate off"),
                 }
             }
             Command::SetEcho { track, on, beats, feedback, level_db, high_cut_hz } => {
@@ -4671,6 +4720,31 @@ impl Engine {
                     r.text()
                 )
             }
+            Command::MatchSound { track, recording, from_bar, to_bar } => {
+                let s = self.song.clone().ok_or(Error::NoSong)?;
+                let (id, src) = (Self::find_track(&s, track)?, Self::find_track(&s, recording)?);
+                let (tr, rec_tr) = (s.track(id).unwrap(), s.track(src).unwrap());
+                if tr.is_midi() || id == src || !self.audio.contains_key(&src) {
+                    return Err(Error::Invalid(format!("{} against {}: two audio tracks with the same part are needed", tr.name, rec_tr.name)));
+                }
+                let played = self.played(&s, src);
+                let n = played.iter().map(|c| c.len()).max().unwrap_or(0);
+                let rec: Vec<f32> = (0..n).map(|i| played.iter().map(|c| c.get(i).copied().unwrap_or(0.0)).sum::<f32>() / played.len().max(1) as f32).collect();
+                let span = (from_bar.map_or(0.0, |b| s.bar_to_s(b)).max(0.0), to_bar.map_or(s.length_s, |b| s.bar_to_s(b)).min(s.length_s));
+                let none = || Error::Invalid(format!("{} and {} never sound together there", tr.name, rec_tr.name));
+                let now = an::soundmatch::compare(&rec, &self.alone(&s, id, true)?, s.sample_rate, span).ok_or_else(none)?;
+                let raw = an::soundmatch::compare(&rec, &self.alone(&s, id, false)?, s.sample_rate, span).ok_or_else(none)?;
+                format!(
+                    "{} as it sounds now (tuning, tape, EQ, compressor, de-esser; no echo, reverb or fader) against {} as recorded, bars {} to {}.\n{}\n\n{} untouched (as recorded, tuned if it is tuned), for what the take itself is:\n{}",
+                    tr.name,
+                    rec_tr.name,
+                    fmt_bar(s.s_to_bar(span.0)),
+                    fmt_bar(s.s_to_bar(span.1)),
+                    now.text(&tr.name, &rec_tr.name),
+                    tr.name,
+                    raw.text(&tr.name, &rec_tr.name)
+                )
+            }
             Command::ClearNotes { track, from_bar, to_bar } => {
                 let s = self.song.clone().ok_or(Error::NoSong)?;
                 let id = Self::find_track(&s, track)?;
@@ -5547,6 +5621,13 @@ impl Engine {
 
     /// A track's line alone as its clips play it, before any stack, level or pan.
     fn line_of(&self, s: &Song, id: u32) -> Result<Vec<f32>, Error> {
+        self.alone(s, id, false)
+    }
+
+    /// A track on its own, mono, at no fader: untouched (tuned if it is tuned), or with
+    /// `strip` through its tape, EQ, compressor and de-esser too (never its echo, spread
+    /// or reverb send).
+    fn alone(&self, s: &Song, id: u32, strip: bool) -> Result<Vec<f32>, Error> {
         let mut heard = s.clone();
         for t in &mut heard.tracks {
             t.mute = t.id != id;
@@ -5563,7 +5644,19 @@ impl Engine {
             return Err(Error::Invalid(format!("{} has no audio to sing from", s.track(id).map_or("the track", |t| t.name.as_str()))));
         }
         let (l, r, _) = render::render_offline(&state, 0, length, false, &mut |_| {});
-        Ok(l.iter().zip(&r).map(|(a, b)| (a + b) * 0.5).collect())
+        let line: Vec<f32> = l.iter().zip(&r).map(|(a, b)| (a + b) * 0.5).collect();
+        if !strip {
+            return Ok(line);
+        }
+        let mut dry = s.clone();
+        let Some(owner) = dry.tracks.iter().position(|t| t.id == id) else { return Ok(line) };
+        let t = &mut dry.tracks[owner];
+        (t.strip.echo, t.strip.send_db, t.strip.spread) = (None, None, 0.0);
+        t.strip.rides.clear();
+        match eq::Chain::of(&dry, owner) {
+            Some(chain) => Ok(eq::run(&Audio { sample_rate: sr, channels: vec![line] }, &chain).channels.swap_remove(0)),
+            None => Ok(line),
+        }
     }
 
     /// The song's key as its pitched instruments (not `but`, drums or voices) say it.
@@ -6321,7 +6414,7 @@ impl Engine {
             bpm: s.bpm,
             bar1_offset_s: s.bar1_offset_s,
             bars: s.bar_count(),
-            tracks: s.tracks.iter().map(|t| format!("{} ({:?}, {:+.1} dB{}{}{})", t.name, t.role, t.gain_db, if t.mute { ", muted" } else { "" }, if t.solo { ", solo" } else { "" }, s.group_of(t).map(|g| format!(", in group {}", g.name)).unwrap_or_default()) + &t.midi.as_ref().map(|m| format!(", MIDI drums playing {}{}, {} notes{}", m.instrument.label(), m.profile.as_ref().map(|p| format!(" (kit profile {p})")).unwrap_or_default(), m.notes.len(), drum_mix_text(&m.mix))).unwrap_or_default() + &if t.eq.bands.is_empty() { String::new() } else { format!(", EQ {}", t.eq.describe()) } + &if t.tape.on { format!(", tape {}", t.tape.describe()) } else { String::new() } + &if t.strip.comp.on { format!(", compressor {:.0} dB {:.1}:1", t.strip.comp.threshold_db, t.strip.comp.ratio) } else { String::new() } + &t.strip.send_db.map(|d| format!(", reverb send {d:+.1} dB")).unwrap_or_default() + &t.strip.deess.map(|d| format!(", de-esser {:.0} dB above {:.1} kHz", d.amount_db, d.freq_hz / 1000.0)).unwrap_or_default() + &t.tune.as_ref().map(|n| format!(", tuned {}", n.describe(s.track(n.to).map_or("a track that is gone", |o| o.name.as_str())))).unwrap_or_default() + &t.strip.echo.map(|e| format!(", echo {} {:+.1} dB", e.note(), e.level_db)).unwrap_or_default() + &if t.strip.spread > 0.0 { format!(", spread {:.0}%", t.strip.spread * 100.0) } else { String::new() } + &if t.strip.rides.is_empty() { String::new() } else { format!(", {}", t.strip.summary()) }).collect(),
+            tracks: s.tracks.iter().map(|t| format!("{} ({:?}, {:+.1} dB{}{}{})", t.name, t.role, t.gain_db, if t.mute { ", muted" } else { "" }, if t.solo { ", solo" } else { "" }, s.group_of(t).map(|g| format!(", in group {}", g.name)).unwrap_or_default()) + &t.midi.as_ref().map(|m| format!(", MIDI drums playing {}{}, {} notes{}", m.instrument.label(), m.profile.as_ref().map(|p| format!(" (kit profile {p})")).unwrap_or_default(), m.notes.len(), drum_mix_text(&m.mix))).unwrap_or_default() + &if t.eq.bands.is_empty() { String::new() } else { format!(", EQ {}", t.eq.describe()) } + &if t.tape.on { format!(", tape {}", t.tape.describe()) } else { String::new() } + &if t.strip.comp.on { format!(", compressor {:.0} dB {:.1}:1", t.strip.comp.threshold_db, t.strip.comp.ratio) } else { String::new() } + &t.strip.send_db.map(|d| format!(", reverb send {d:+.1} dB")).unwrap_or_default() + &t.strip.gate.map(|g| format!(", gate {:.0} dB down under {:.0} dB", g.range_db, g.threshold_db)).unwrap_or_default() + &t.strip.deess.map(|d| format!(", de-esser {:.0} dB above {:.1} kHz", d.amount_db, d.freq_hz / 1000.0)).unwrap_or_default() + &t.tune.as_ref().map(|n| format!(", tuned {}", n.describe(s.track(n.to).map_or("a track that is gone", |o| o.name.as_str())))).unwrap_or_default() + &t.strip.echo.map(|e| format!(", echo {} {:+.1} dB", e.note(), e.level_db)).unwrap_or_default() + &if t.strip.spread > 0.0 { format!(", spread {:.0}%", t.strip.spread * 100.0) } else { String::new() } + &if t.strip.rides.is_empty() { String::new() } else { format!(", {}", t.strip.summary()) }).collect(),
             sections: s.sections.clone(),
             sync: s.sync.clone(),
             clips: s.tracks.iter().filter_map(|t| describe_clips(s, t, self.file_len(t.id)).map(|d| format!("{}: {d}", t.name))).collect(),
@@ -7348,6 +7441,9 @@ mod tests {
         assert_eq!(e.execute(deess(None, Some(30.0)), Who::You).unwrap(), "Vox de-esser: up to 18.0 dB off above 6000 Hz");
         assert_eq!(e.execute(deess(Some(false), None), Who::You).unwrap(), "Vox de-esser off");
         assert!(e.song.as_ref().unwrap().tracks[0].strip.deess.is_none());
+        let gate = |on, range_db| Command::SetGate { track: "Vox".into(), on, threshold_db: None, range_db };
+        assert_eq!(e.execute(gate(None, Some(60.0)), Who::You).unwrap(), "Vox gate: up to 40 dB down under -45 dB");
+        assert_eq!(e.execute(gate(Some(false), None), Who::You).unwrap(), "Vox gate off");
         assert!(e.song.as_ref().unwrap().tracks[0].strip.echo.is_none());
         assert_eq!(e.execute(Command::SetSpread { track: "Vox".into(), percent: 60.0 }, Who::You).unwrap(), "Vox spread 60%");
         assert!((e.song.as_ref().unwrap().tracks[0].strip.spread - 0.6).abs() < 1e-6);

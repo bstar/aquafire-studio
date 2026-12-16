@@ -42,6 +42,37 @@ pub struct Strip {
     /// `None` is none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deess: Option<DeEss>,
+    /// Turns the track down while it is quiet (before its compressor), so the room and
+    /// hiss between phrases are not brought up with the singing; `None` is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate: Option<Gate>,
+}
+
+/// A gate: under `threshold_db` the track is turned down, two dB for each dB it is under,
+/// by `range_db` at most, so a quiet word end fades instead of being cut.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Gate {
+    /// Peak level under which it starts, dBFS (-80 to -10).
+    pub threshold_db: f32,
+    /// The most it turns down, dB (3 to 40).
+    pub range_db: f32,
+}
+
+impl Default for Gate {
+    fn default() -> Gate {
+        Gate { threshold_db: -45.0, range_db: 15.0 }
+    }
+}
+
+impl Gate {
+    pub fn clamped(mut self) -> Gate {
+        let d = Gate::default();
+        let ok = |v: f32, d: f32| if v.is_finite() { v } else { d };
+        self.threshold_db = ok(self.threshold_db, d.threshold_db).clamp(-80.0, -10.0);
+        self.range_db = ok(self.range_db, d.range_db).clamp(3.0, 40.0);
+        self
+    }
 }
 
 /// A de-esser: only the top of the sound is turned down, and only while it is most of the
@@ -148,6 +179,7 @@ impl Strip {
         self.send_db = self.send_db.filter(|v| v.is_finite()).map(|v| v.clamp(-40.0, 6.0));
         self.echo = self.echo.map(Echo::clamped);
         self.deess = self.deess.map(DeEss::clamped);
+        self.gate = self.gate.map(Gate::clamped);
         self.spread = if self.spread.is_finite() { self.spread.clamp(0.0, 1.0) } else { 0.0 };
     }
 

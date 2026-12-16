@@ -9,7 +9,7 @@
 use crate::render::RenderTrack;
 use aquafire_studio_devices::dsp;
 use aquafire_studio_devices::fx::{Delay, DelayParams};
-use aquafire_studio_model::strip::{DeEss, Echo};
+use aquafire_studio_model::strip::{DeEss, Echo, Gate};
 use aquafire_studio_model::{Compressor, Eq, Reverb, Song, Tape, Track};
 use aquafire_studio_project::Audio;
 use std::collections::HashMap;
@@ -91,6 +91,41 @@ pub struct Post {
     pub echo: Option<(Echo, f64)>,
     /// The de-esser (after the compressor, before the echo).
     pub deess: Option<DeEss>,
+    /// The gate (before the compressor).
+    pub gate: Option<Gate>,
+}
+
+/// A gate's state: the track's level, held a moment so the gaps between a word's sounds do
+/// not close it, and how far it is turned down now.
+#[derive(Debug, Clone, Default)]
+pub struct Gater {
+    level: f32,
+    down_db: f32,
+}
+
+impl Gater {
+    pub fn clear(&mut self) {
+        *self = Gater::default();
+    }
+
+    /// In place; `r` for a second channel. Realtime-safe.
+    pub fn run(&mut self, p: &Gate, sample_rate: u32, l: &mut [f32], mut r: Option<&mut [f32]>) {
+        let sr = sample_rate.max(8_000) as f32;
+        let coef = |ms: f32| 1.0 - (-1.0 / (ms * 0.001 * sr)).exp();
+        let (fall, open, close) = (coef(60.0), coef(1.5), coef(120.0));
+        for i in 0..l.len() {
+            let peak = l[i].abs().max(r.as_ref().map_or(0.0, |r| r[i].abs()));
+            self.level = if peak > self.level { peak } else { self.level + fall * (peak - self.level) };
+            let under = p.threshold_db - 20.0 * self.level.max(1e-6).log10();
+            let want = under.clamp(0.0, p.range_db);
+            self.down_db += if want < self.down_db { open } else { close } * (want - self.down_db);
+            let g = 10f32.powf(-self.down_db / 20.0);
+            l[i] *= g;
+            if let Some(r) = r.as_mut() {
+                r[i] *= g;
+            }
+        }
+    }
 }
 
 /// A de-esser's state. The sound is split in two at the de-esser's frequency (the two
@@ -128,7 +163,7 @@ impl DeEsser {
             self.all += if m > self.all { rise } else { fall } * (m - self.all);
             // How much of the sound is its top, dB: an "s" is near 0, a vowel far under.
             let share = if self.top > 1e-4 { 20.0 * (self.top / self.all.max(1e-6)).log10() } else { -60.0 };
-            let k = ((share + 14.0) / 10.0).clamp(0.0, 1.0);
+            let k = ((share + 9.0) / 6.0).clamp(0.0, 1.0);
             let want = p.amount_db * k * k * (3.0 - 2.0 * k);
             self.down_db += if want > self.down_db { quick } else { slow } * (want - self.down_db);
             let g = 10f32.powf(-self.down_db / 20.0);
@@ -186,11 +221,11 @@ impl Spread {
 
 impl Post {
     pub fn of(song: &Song, t: &Track) -> Post {
-        Post { comp: t.strip.comp, send: t.strip.send_db.map(|db| (10f32.powf(db / 20.0), song.reverb.clamped())), spread: t.strip.spread.clamp(0.0, 1.0), echo: t.strip.echo.map(|e| (e.clamped(), song.bpm)), deess: t.strip.deess.map(DeEss::clamped) }
+        Post { comp: t.strip.comp, send: t.strip.send_db.map(|db| (10f32.powf(db / 20.0), song.reverb.clamped())), spread: t.strip.spread.clamp(0.0, 1.0), echo: t.strip.echo.map(|e| (e.clamped(), song.bpm)), deess: t.strip.deess.map(DeEss::clamped), gate: t.strip.gate.map(Gate::clamped) }
     }
 
     pub fn active(&self) -> bool {
-        self.comp.on || self.send.is_some() || self.spread > 0.0 || self.echo.is_some() || self.deess.is_some()
+        self.comp.on || self.send.is_some() || self.spread > 0.0 || self.echo.is_some() || self.deess.is_some() || self.gate.is_some()
     }
 
     fn key(&self) -> u64 {
@@ -211,6 +246,9 @@ impl Post {
         if let Some((e, bpm)) = &self.echo {
             ("echo", e.beats.to_bits(), e.feedback.to_bits(), e.level_db.to_bits(), e.high_cut_hz.to_bits(), bpm.to_bits()).hash(&mut h);
         }
+        if let Some(g) = &self.gate {
+            ("gate", g.threshold_db.to_bits(), g.range_db.to_bits()).hash(&mut h);
+        }
         if let Some(d) = &self.deess {
             ("deess", d.freq_hz.to_bits(), d.amount_db.to_bits()).hash(&mut h);
         }
@@ -222,6 +260,10 @@ impl Post {
     pub fn run(&self, sample_rate: u32, channels: &mut Vec<Vec<f32>>) {
         if channels.is_empty() {
             return;
+        }
+        if let Some(g) = &self.gate {
+            let (a, b) = channels.split_at_mut(1);
+            Gater::default().run(g, sample_rate, &mut a[0], b.first_mut().map(|r| r.as_mut_slice()));
         }
         if self.comp.on {
             crate::master::compress(&self.comp, sample_rate, channels);
@@ -449,6 +491,22 @@ mod tests {
     }
 
     #[test]
+    fn a_gate_turns_down_what_is_quiet_and_leaves_the_singing() {
+        let sr = 48_000;
+        let tone = |amp: f32| -> Vec<f32> { (0..24_000).map(|i| (std::f32::consts::TAU * 300.0 * i as f32 / sr as f32).sin() * amp).collect() };
+        let level = |x: &[f32]| (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt();
+        let post = Post { gate: Some(Gate { threshold_db: -40.0, range_db: 12.0 }), ..Default::default() };
+        assert!(post.active() && post.key() != Post::default().key());
+        // Over the threshold: as it was. 6 dB under: 6 dB down. Far under: the range, no more.
+        for (amp, down) in [(0.1, 0.0), (0.005, 6.0), (0.0005, 12.0)] {
+            let mut x = vec![tone(amp)];
+            post.run(sr, &mut x);
+            let got = -20.0 * (level(&x[0][12_000..]) / level(&tone(amp)[12_000..])).log10();
+            assert!((got - down).abs() < 1.0, "{amp}: {got}");
+        }
+    }
+
+    #[test]
     fn a_de_esser_turns_down_an_s_and_leaves_a_vowel() {
         let sr = 48_000;
         let tone = |hz: f32, n: usize| -> Vec<f32> { (0..n).map(|i| (std::f32::consts::TAU * hz * i as f32 / sr as f32).sin() * 0.3).collect() };
@@ -499,9 +557,9 @@ mod tests {
         assert!(l.iter().zip(&r).zip(&mono).all(|((a, b), m)| ((a + b) * 0.5 - m).abs() < 1e-5), "left plus right is the sound as it was");
         // In the strip: one channel becomes two, and no spread leaves it alone.
         let mut ch = vec![mono.clone()];
-        Post { comp: Compressor::default(), send: None, spread: 0.5, echo: None, deess: None }.run(48_000, &mut ch);
+        Post { comp: Compressor::default(), send: None, spread: 0.5, echo: None, deess: None, gate: None }.run(48_000, &mut ch);
         assert_eq!(ch.len(), 2);
-        assert!(!Post { comp: Compressor::default(), send: None, spread: 0.0, echo: None, deess: None }.active());
+        assert!(!Post { comp: Compressor::default(), send: None, spread: 0.0, echo: None, deess: None, gate: None }.active());
     }
 
     #[test]
@@ -511,7 +569,7 @@ mod tests {
             let (decay_s, predelay_ms) = kind.defaults();
             let mut dry = noise(sr * 2).iter().map(|v| v * 0.25).collect::<Vec<_>>();
             dry.extend(vec![0.0; sr]);
-            let post = Post { comp: Compressor::default(), spread: 0.0, echo: None, deess: None, send: Some((1.0, Reverb { kind, decay_s, predelay_ms, ..Default::default() })) };
+            let post = Post { comp: Compressor::default(), spread: 0.0, echo: None, deess: None, gate: None, send: Some((1.0, Reverb { kind, decay_s, predelay_ms, ..Default::default() })) };
             let mut ch = vec![dry.clone()];
             post.run(sr as u32, &mut ch);
             assert_eq!(ch.len(), 2, "the reverb is stereo");
@@ -533,7 +591,7 @@ mod tests {
     #[test]
     fn the_compressor_turns_loud_parts_down_and_leaves_quiet_ones() {
         let tone = |a: f32| (0..48_000).map(|i| (i as f32 * 0.06).sin() * a).collect::<Vec<f32>>();
-        let post = Post { comp: Compressor { on: true, threshold_db: -20.0, ratio: 4.0, ..Default::default() }, send: None, spread: 0.0, echo: None, deess: None };
+        let post = Post { comp: Compressor { on: true, threshold_db: -20.0, ratio: 4.0, ..Default::default() }, send: None, spread: 0.0, echo: None, deess: None, gate: None };
         let (mut loud, mut quiet) = (vec![tone(0.5)], vec![tone(0.02), tone(0.02)]);
         post.run(48_000, &mut loud);
         post.run(48_000, &mut quiet);

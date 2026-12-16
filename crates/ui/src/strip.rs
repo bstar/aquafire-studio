@@ -46,6 +46,52 @@ pub fn cards(ui: &mut Ui, v: &View, sound: bool) -> Vec<Action> {
     let mut out = Vec::new();
     let name = tr.name.clone();
 
+    // ── Gate ──
+    let gate = tr.strip.gate;
+    if sound {
+        card(ui, t, |ui| {
+            ui.horizontal(|ui| {
+                widgets::card_fold(ui, t, "Gate", gate.is_some());
+                let text = match gate {
+                    Some(g) => format!("up to {:.0} dB down under {:.0} dB", g.range_db, g.threshold_db).replace('-', "−"),
+                    None => "off".into(),
+                };
+                ui.label(RichText::new(text).font(fonts::ui(12.0)).color(t.dim));
+            });
+            if widgets::folded(ui) {
+                return;
+            }
+            let set = |on: Option<bool>| Command::SetGate { track: name.clone(), on, threshold_db: None, range_db: None };
+            let g = gate.unwrap_or_default();
+            let color = if gate.is_some() { v.color } else { t.dim };
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                ui.vertical(|ui| {
+                    ui.add_space(34.0);
+                    if widgets::fl_button(ui, t, "Gate", Some(gate.is_some()), if gate.is_some() { crate::fl::Face::On } else { crate::fl::Face::Up }, 24.0).on_hover_text("Turn the track down while it is quiet, so the room between phrases is not heard").clicked() {
+                        out.push(Action::Run(set(Some(gate.is_none()))));
+                    }
+                });
+                if let Some(x) = knob(ui, t, "Threshold", g.threshold_db, -80.0, -10.0, -45.0, &format!("{:.0} dB", g.threshold_db).replace('-', "−"), color) {
+                    let mut cmd = set(None);
+                    if let Command::SetGate { threshold_db, .. } = &mut cmd {
+                        *threshold_db = Some(x.round());
+                    }
+                    out.push(Action::Run(cmd));
+                }
+                if let Some(x) = knob(ui, t, "Range", g.range_db, 3.0, 40.0, 15.0, &format!("{:.0} dB", g.range_db), color) {
+                    let mut cmd = set(None);
+                    if let Command::SetGate { range_db, .. } = &mut cmd {
+                        *range_db = Some(x.round());
+                    }
+                    out.push(Action::Run(cmd));
+                }
+            });
+            dim(ui, t, "After the EQ, before the compressor. Under the threshold the track fades down, by the range at most; a compressor after it then brings up the singing and not the room.");
+        });
+        ui.add_space(crate::CARD_GAP);
+    }
+
     // ── Compressor ──
     let c = tr.strip.comp;
     if sound {
