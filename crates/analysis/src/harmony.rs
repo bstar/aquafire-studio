@@ -320,11 +320,13 @@ fn centres(f0: &[f32]) -> Vec<f32> {
 }
 
 /// Pitch correction: how much to move each frame of a sung line so its notes sit where the
-/// `reference` (the same part sung in tune, in time with it; any octave) has them. Each
-/// note is moved as a whole, so the singer's own vibrato and slides stay. A note sung
-/// wrong goes to the reference's note too, when the reference holds it under most of the
-/// sung note. Where the reference sings nothing there, the note goes to the nearest note of `key`, or without
-/// one to the nearest of the notes the reference sings anywhere, when it is close. `amount` 0 to 1: how much of the way.
+/// `reference` (the same part sung in tune, roughly in time with it; any octave) has them.
+/// The whole line is settled at once: each sung note takes the reference's note near it in
+/// time and pitch (a wrong note up to three semitones off is its note too, and the
+/// reference is slid to where the two agree, a singer being a moment behind), else a note
+/// of the scale (`key`'s, or the one the reference sings), and holds it: a waver is not
+/// another note. Each note is moved as a whole, so the singer's vibrato stays, and a scoop
+/// or a fall moves with the note it belongs to. `amount` 0 to 1: how much of the way.
 pub fn tune_ratios(f0: &[f32], reference: &[f32], key: Option<Key>, amount: f32) -> (Vec<f32>, Tuned) {
     let (line, guide) = (centres(f0), centres(reference));
     let n = line.len();
@@ -333,120 +335,163 @@ pub fn tune_ratios(f0: &[f32], reference: &[f32], key: Option<Key>, amount: f32)
     let sung_there: Vec<f32> = guide.iter().copied().filter(|v| !v.is_nan()).collect();
     let (sin, cos) = sung_there.iter().fold((0.0f32, 0.0f32), |(s, c), v| (s + (std::f32::consts::TAU * v).sin(), c + (std::f32::consts::TAU * v).cos()));
     let off = if sung_there.is_empty() { 0.0 } else { sin.atan2(cos) / std::f32::consts::TAU };
-    let mut notes: Vec<f32> = guide.iter().map(|v| if v.is_nan() || (v - off - (v - off).round()).abs() > 0.35 { f32::NAN } else { (v - off).round() + off }).collect();
-    let mut a = 0;
-    while a < notes.len() {
-        let b = (a..notes.len()).find(|i| notes[*i].is_nan() != notes[a].is_nan() || (!notes[a].is_nan() && notes[*i] != notes[a])).unwrap_or(notes.len());
-        if !notes[a].is_nan() && b - a < 5 {
-            notes[a..b].fill(f32::NAN);
+    // A held note wavers: it stays the note until the pitch is clearly on another one
+    // (most of a semitone away), and a note takes 80 ms to be one. A pitch between two
+    // notes is the one of them that `fits` (the scale's), when one does.
+    let rests = |fits: &dyn Fn(i32) -> bool| -> Vec<f32> {
+        let mut held: Option<f32> = None;
+        let mut notes: Vec<f32> = guide
+            .iter()
+            .map(|v| {
+                if v.is_nan() {
+                    held = None;
+                    return f32::NAN;
+                }
+                let (under, over) = ((v - off).floor(), (v - off).floor() + 1.0);
+                let near = match (fits(under as i32), fits(over as i32)) {
+                    (true, false) if v - off - under <= 0.7 => under + off,
+                    (false, true) if over - (v - off) <= 0.7 => over + off,
+                    _ => (v - off).round() + off,
+                };
+                let now = match held {
+                    // Held, unless it is no note of the scale and one is as near.
+                    Some(h) if (v - h).abs() < 0.7 && (h == near || fits((h - off).round() as i32) || !fits((near - off).round() as i32)) => h,
+                    _ if (v - near).abs() <= 0.35 || fits((near - off).round() as i32) && (v - near).abs() <= 0.7 => near,
+                    _ => return f32::NAN,
+                };
+                held = Some(now);
+                now
+            })
+            .collect();
+        let mut a = 0;
+        while a < notes.len() {
+            let b = (a..notes.len()).find(|i| notes[*i].is_nan() != notes[a].is_nan() || (!notes[a].is_nan() && notes[*i] != notes[a])).unwrap_or(notes.len());
+            if !notes[a].is_nan() && b - a < 8 {
+                notes[a..b].fill(f32::NAN);
+            }
+            a = b;
         }
-        a = b;
-    }
-    // The notes the reference sings at all (C first), for where it is no help at the moment.
-    let mut used = [0usize; 12];
-    notes.iter().filter(|v| !v.is_nan()).for_each(|v| used[((v - off).round() as i32).rem_euclid(12) as usize] += 1);
-    let all: usize = used.iter().sum();
-    let scale: Vec<i32> = (0..12).filter(|c| used[*c as usize] * 25 > all).collect();
+        notes
+    };
+    let scale_of = |notes: &[f32]| -> (usize, Vec<i32>) {
+        let mut used = [0usize; 12];
+        notes.iter().filter(|v| !v.is_nan()).for_each(|v| used[((v - off).round() as i32).rem_euclid(12) as usize] += 1);
+        let all: usize = used.iter().sum();
+        (all, (0..12).filter(|c| used[*c as usize] * 25 > all).collect())
+    };
+    // First the notes it is plainly on, for the scale it sings; then again with that scale
+    // settling the pitches that lie between two notes.
+    let (_, first) = scale_of(&rests(&|_| false));
+    let notes = rests(&|k| match key {
+        Some(key) => (key.note(key.nearest(k as f32)) - k as f32).abs() < 0.01,
+        None => first.contains(&k.rem_euclid(12)),
+    });
+    let (all, scale) = scale_of(&notes);
     // Semitones to move each sung frame, and where it came from (1 reference, 2 key, 0 none).
     let mut by = vec![0.0f32; n];
     let mut how = vec![0u8; n];
-    // The first frame of the sung note each frame is in.
-    let mut starts = vec![0usize; n];
-    let mut a = 0;
-    while a < n {
-        if line[a].is_nan() {
-            a += 1;
-            continue;
-        }
-        // One sung note: frames that stay near where it rests.
-        let (mut b, mut sum) = (a, 0.0f32);
-        while b < n && !line[b].is_nan() && (b == a || (line[b] - sum / (b - a) as f32).abs() < 0.4) {
-            sum += line[b];
-            b += 1;
-        }
-        starts[a..b].fill(a);
-        let mut rest: Vec<f32> = line[a..b].to_vec();
-        rest.sort_by(f32::total_cmp);
-        let rest = rest[rest.len() / 2];
-        // The reference's note it is sung with: the one most of it lies over (a little
-        // before or after counts for less: nobody sings a line twice in the same time),
-        // in the nearest octave, and near enough to be the same note meant.
-        let mut with: Vec<(i32, f32, f32)> = Vec::new();
-        for j in a.saturating_sub(12)..(b + 12).min(notes.len()) {
-            if notes[j].is_nan() {
-                continue;
-            }
-            let d = notes[j] - rest;
-            let d = d - 12.0 * (d / 12.0).round();
-            if d.abs() > 4.5 {
-                continue;
-            }
-            let inside = (a..b).contains(&j);
-            let k = (d * 100.0).round() as i32;
-            let at = match with.iter().position(|(c, ..)| (*c - k).abs() < 20) {
-                Some(at) => at,
-                None => {
-                    with.push((k, 0.0, 0.0));
-                    with.len() - 1
+    // The notes there are to sing: the key's, else the ones the reference sings.
+    let in_scale = |k: i32| match key {
+        Some(key) => (key.note(key.nearest(k as f32)) - k as f32).abs() < 0.01,
+        None => scale.contains(&k.rem_euclid(12)),
+    };
+    let off = if all == 0 { 0.0 } else { off };
+    if all > 0 || key.is_some() {
+        // How strongly the reference sings each of the twelve notes at each frame: fully
+        // where it holds the note, less a little before and after (nobody sings a line
+        // twice in the same time).
+        // A singer following a part is a moment behind it (and a recording later still):
+        // the reference is slid by up to 0.2 s to where the two lines agree most.
+        let agree = |lag: i32| -> usize {
+            (0..n).filter(|i| {
+                let j = *i as i32 - lag;
+                j >= 0 && (j as usize) < notes.len() && !line[*i].is_nan() && !notes[j as usize].is_nan() && {
+                    let d = line[*i] - notes[j as usize];
+                    (d - 12.0 * (d / 12.0).round()).abs() < 0.6
                 }
-            };
-            with[at].1 += if inside { 1.0 } else { 0.4 };
-            with[at].2 += if inside { 1.0 } else { 0.0 };
-        }
-        // A singer means the note they are nearest: a note half a step away has to be there
-        // far longer than a near one to be the one meant, and one further still only when
-        // the reference holds it under nearly all of the sung note.
-        let near = |c: i32| (-(c as f32 / 50.0).powi(2)).exp();
-        let len = (b - a) as f32;
-        let nearest = with
-            .iter()
-            .copied()
-            .filter(|(c, w, _)| *w >= 3.0f32.min(len * 0.5) && c.abs() <= 75)
-            .max_by(|x, y| (x.1 * near(x.0)).total_cmp(&(y.1 * near(y.0))));
-        // The reference is the part as written: a note it holds under most of the sung
-        // note is the note, however far off it was sung (a wrong note, not only a flat one).
-        let under = with.iter().copied().filter(|(_, _, inside)| *inside >= 0.6 * len).max_by(|x, y| x.2.total_cmp(&y.2));
-        // Sung a little early or late, the reference's note is half beside the sung one.
-        let beside = with.iter().copied().filter(|(c, w, inside)| c.abs() <= 250 && *w >= 0.6 * len && *inside >= 0.3 * len).max_by(|x, y| x.1.total_cmp(&y.1));
-        let best = under.or(nearest).or(beside);
-        let moved = match (best, key) {
-            (Some((cents, ..)), _) => Some((cents as f32 / 100.0, 1)),
-            (None, Some(k)) => Some((k.note(k.nearest(rest)) - rest, 2)).filter(|(d, _)| d.abs() <= 1.0),
-            // Else the nearest of the notes the reference sings anywhere.
-            (None, None) => scale.iter().map(|c| { let d = *c as f32 + off - rest; d - 12.0 * (d / 12.0).round() }).min_by(|x, y| x.abs().total_cmp(&y.abs())).filter(|d| d.abs() <= 0.7).map(|d| (d, 2)),
+            }).count()
         };
-        if let Some((d, from)) = moved {
-            // The note as a whole, and most of where it drifts off itself while held; the
-            // vibrato is quicker than that and stays.
-            for i in a..b {
-                by[i] = d - 0.7 * (line[i] - rest).clamp(-0.5, 0.5);
+        let lag = (-20..=20).max_by_key(|l| (agree(*l), -l.abs())).unwrap_or(0);
+        let mut there = vec![[0.0f32; 12]; n];
+        for (j, v) in notes.iter().enumerate().filter(|(_, v)| !v.is_nan()) {
+            let c = ((v - off).round() as i32).rem_euclid(12) as usize;
+            let j = (j as i32 + lag).clamp(0, n as i32 - 1) as usize;
+            for i in j.saturating_sub(15)..(j + 16).min(n) {
+                let far = i.abs_diff(j) as f32;
+                let w = if far <= 3.0 { 1.0 } else { 1.0 - 0.6 * (far - 3.0) / 12.0 };
+                there[i][c] = there[i][c].max(w);
             }
-            how[a..b].fill(from);
         }
-        a = b;
-    }
-    // A moment between two notes (a slide, a scoop) goes with the notes around it.
-    let mut a = 0;
-    while a < n {
-        if line[a].is_nan() {
-            a += 1;
-            continue;
-        }
-        let b = (a..n).find(|i| line[*i].is_nan() || starts[*i] != starts[a]).unwrap_or(n);
-        if b - a < 6 {
-            let before = (a > 0 && !line[a - 1].is_nan()).then(|| (by[a - 1], how[a - 1]));
-            let after = (b < n && !line[b].is_nan()).then(|| (by[b], how[b]));
-            if let (Some(x), Some(y)) = (before, after) {
-                for i in a..b {
-                    let f = (i - a + 1) as f32 / (b - a + 1) as f32;
-                    (by[i], how[i]) = (x.0 + (y.0 - x.0) * f, x.1.max(y.1));
+        // One note for every sung frame, chosen for the whole line at once: near where it
+        // is sung, the reference's note where it has one (a wrong note is its note too,
+        // up to a whole step and a little), a note of the scale before one outside it,
+        // and held: a waver or a scoop is not another note.
+        const REACH: i32 = 3;
+        let (bonus, step_cost) = (40.0f32, 30.0f32);
+        const WIDE: usize = 2 * REACH as usize + 2;
+        let sung: Vec<usize> = (0..n).filter(|i| !line[*i].is_nan()).collect();
+        let low = |i: usize| (line[i] - off).floor() as i32 - REACH;
+        let cost = |i: usize, k: i32| {
+            let d = k as f32 + off - line[i];
+            4.0 * (d * d).min(9.0) - bonus * there[i][k.rem_euclid(12) as usize] + if in_scale(k) { 0.0 } else { 3.0 }
+        };
+        let mut best = vec![[f32::INFINITY; WIDE]; sung.len()];
+        let mut from = vec![[0u8; WIDE]; sung.len()];
+        for (t, &i) in sung.iter().enumerate() {
+            for s in 0..WIDE {
+                let k = low(i) + s as i32;
+                let mut least = (0.0f32, 0u8);
+                if t > 0 {
+                    let before = sung[t - 1];
+                    // After a breath the note is free; in a line, another note costs.
+                    let step = if i - before >= 8 { 0.0 } else { step_cost };
+                    least = (f32::INFINITY, 0);
+                    for q in 0..WIDE {
+                        let c = best[t - 1][q] + if low(before) + q as i32 == k { 0.0 } else { step };
+                        if c < least.0 {
+                            least = (c, q as u8);
+                        }
+                    }
                 }
-            } else if let Some(x) = before.or(after) {
-                by[a..b].fill(x.0);
-                how[a..b].fill(x.1);
+                best[t][s] = least.0 + cost(i, k);
+                from[t][s] = least.1;
             }
         }
-        a = b;
+        if let Some(last) = sung.len().checked_sub(1) {
+            let mut s = (0..WIDE).min_by(|a, b| best[last][*a].total_cmp(&best[last][*b])).unwrap();
+            for t in (0..=last).rev() {
+                let i = sung[t];
+                let k = low(i) + s as i32;
+                by[i] = k as f32 + off - line[i];
+                how[i] = if there[i][k.rem_euclid(12) as usize] > 0.0 { 1 } else { 2 };
+                s = from[t][s] as usize;
+            }
+        }
+        // A scoop up into a note or a fall off it is not a row of notes: where the pitch
+        // is on its way somewhere it moves with the nearest held part of the same breath,
+        // so it still leads into the note, now the right one.
+        let moving: Vec<bool> = (0..n)
+            .map(|i| {
+                let (a, b) = (i.saturating_sub(4), (i + 4).min(n - 1));
+                !line[i].is_nan() && !line[a].is_nan() && !line[b].is_nan() && (line[b] - line[a]).abs() > 0.8
+            })
+            .collect();
+        let mut a = 0;
+        while a < n {
+            if line[a].is_nan() {
+                a += 1;
+                continue;
+            }
+            let b = (a..n).find(|i| line[*i].is_nan()).unwrap_or(n);
+            let held: Vec<usize> = (a..b).filter(|i| !moving[*i]).collect();
+            for i in (a..b).filter(|i| moving[*i]) {
+                if let Some(near) = held.iter().min_by_key(|h| h.abs_diff(i)) {
+                    by[i] = by[*near];
+                    how[i] = how[*near];
+                }
+            }
+            a = b;
+        }
     }
     let sung = how.len() - line.iter().filter(|v| v.is_nan()).count();
     let share = |k: u8| how.iter().zip(&line).filter(|(h, l)| !l.is_nan() && **h == k).count() as f32 / sung.max(1) as f32;

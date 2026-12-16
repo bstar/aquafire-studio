@@ -201,6 +201,12 @@ The UI must follow this document closely through the early milestones. Change it
 
 ## Changes made while building
 
+- **2026-12-16: tuning settles the whole sung line at once.** Notes were still wrong in places after tuning. Three causes were found by measuring a take against its stem and fixed:
+  - Each note was chosen on its own, so a held note that wavered was split between two notes. Now one note is chosen for every sung frame over the whole line together: near where it is sung (up to three semitones), the stem's note where the stem has one near in time, a note of the scale before one outside it, and held (changing note costs; after a breath it is free).
+  - A singer following a part is a moment behind it. The stem is slid by up to 0.2 s to where the two lines agree most before its notes are read.
+  - Where the stem's pitch lies between two notes, the tuner took the nearer one even when it is no note of the song, moving a correctly sung note a semitone wrong. Such a pitch now goes to the one of the two that is in the scale (the key given, else the notes the stem sings), and a held stem note outside the scale gives way to one inside it as near.
+  - A scoop up into a note or a fall off it was pulled onto the semitones it passed, a staircase. It now moves with the held note it belongs to, so it leads into the right note and stays a scoop.
+  - **Control:** unchanged, `tune` with `track`, `to`, `amount`, `key`.
 - **2026-12-16: a track's sound is measured against a recording of the same part, and a gate.** Making a sung
   take sit like the vocal stem it replaces was done by ear and by guess: nothing said where the two differ.
   - **`match_sound`** (control and chat; no screen): a track through its tuning, tape, EQ, gate, compressor and
