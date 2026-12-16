@@ -19,7 +19,7 @@ const HEAD_H: f32 = 40.0;
 pub const ZOOM_MIN: f32 = 20.0;
 pub const ZOOM_MAX: f32 = 600.0;
 pub const ROW_MIN: f32 = 10.0;
-pub const ROW_MAX: f32 = 60.0;
+pub const ROW_MAX: f32 = 140.0;
 /// Where the playhead sits while following, as a share of the width.
 const PLAYHEAD_AT: f64 = 0.25;
 const HOP_S: f64 = 0.01;
@@ -148,7 +148,7 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View, st: &mut State) -> Vec<Action> {
             out.push(Action::Run(Command::SetTuneNote { track: name.clone(), from: None, to: None, pitch: None }));
         }
         ui.add_space(6.0);
-        let text = if st.hover.is_empty() { "Drag a note up or down · Shift: between notes · Ctrl+click: cut it in two · right-click: as tuned".to_string() } else { st.hover.clone() };
+        let text = if st.hover.is_empty() { "Drag a note up or down · Shift: between notes · Ctrl+click: cut it in two · right-click: as tuned · Alt+wheel: taller rows".to_string() } else { st.hover.clone() };
         ui.label(egui::RichText::new(text).font(fonts::mono(12.0)).color(t.dim));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if widgets::pill_sized(ui, t, "Close (Esc)", false, 28.0).clicked() {
@@ -171,6 +171,17 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View, st: &mut State) -> Vec<Action> {
     let grid = Rect::from_min_max(Pos2::new(area.left() + RAIL_W, area.top() + HEAD_H), area.max);
     let head = Rect::from_min_max(Pos2::new(grid.left(), area.top()), Pos2::new(grid.right(), grid.top()));
     let visible = (grid.width() / st.zoom) as f64;
+    if st.low.is_nan() {
+        // The rows as tall as lets everything sung fit, but for the odd stray note.
+        let mut all: Vec<f32> = data.notes.iter().filter(|n| n.to_s - n.from_s > 0.08).map(|n| n.plays).collect();
+        all.sort_by(f32::total_cmp);
+        let (lo, hi) = match all.len() {
+            0 => (54.0, 66.0),
+            n => (all[n / 20], all[n - 1 - n / 20]),
+        };
+        st.row = (grid.height() / (hi - lo + 9.0)).clamp(ROW_MIN, ROW_MAX);
+        st.low = (lo + hi) / 2.0 - grid.height() / st.row / 2.0;
+    }
     let rows = grid.height() / st.row;
     let beat_of = |s: f64| (s - song.bar1_offset_s) / song.beat_s();
     let play_beat = beat_of(v.play_s);
@@ -183,17 +194,18 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View, st: &mut State) -> Vec<Action> {
             _ => play_beat - visible * PLAYHEAD_AT,
         };
     }
-    if st.low.is_nan() {
-        let mut all: Vec<f32> = data.notes.iter().map(|n| n.plays).collect();
-        all.sort_by(f32::total_cmp);
-        st.low = all.get(all.len() / 2).copied().unwrap_or(60.0) - rows / 2.0;
-    }
 
     let resp = ui.interact(grid, ui.scope_id().with("pitch-grid"), Sense::click_and_drag());
     let head_resp = ui.interact(head, ui.scope_id().with("pitch-head"), Sense::click_and_drag());
     if resp.hovered() || head_resp.hovered() {
-        let (scroll, zoom, ctrl) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.modifiers.command));
-        if zoom != 1.0 {
+        let (scroll, zoom, ctrl, alt) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.modifiers.command, i.modifiers.alt));
+        if alt && scroll.y != 0.0 {
+            // Alt+wheel: the rows taller or shorter, about the pitch under the pointer.
+            let at = ui.input(|i| i.pointer.hover_pos()).map_or(grid.height() / 2.0, |h| grid.bottom() - h.y);
+            let r = (st.row * (scroll.y / 240.0).exp()).clamp(ROW_MIN, ROW_MAX);
+            st.low += at / st.row - at / r;
+            st.row = r;
+        } else if zoom != 1.0 {
             let at = ui.input(|i| i.pointer.hover_pos()).map_or(0.0, |h| ((h.x - grid.left()) / st.zoom) as f64);
             let z = (st.zoom * zoom).clamp(ZOOM_MIN, ZOOM_MAX);
             st.left_beat += at - at * (st.zoom / z) as f64;
@@ -276,7 +288,7 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View, st: &mut State) -> Vec<Action> {
         st.left_beat = play_beat - visible * PLAYHEAD_AT;
     }
     st.left_beat = st.left_beat.clamp(-2.0, (total - visible * 0.5).max(-2.0));
-    st.low = st.low.clamp(24.0, (108.0 - rows).max(24.0));
+    st.low = st.low.clamp(24.0 - rows / 2.0, 108.0 - rows / 2.0);
     let (left, low) = (st.left_beat, st.low);
     let x = |s: f64| x_of(left, s);
     let y = |pitch: f32| y_of(low, pitch);

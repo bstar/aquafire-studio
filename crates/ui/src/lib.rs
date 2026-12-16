@@ -1898,6 +1898,7 @@ impl App {
             self.roll.show(r.drum_editor.filter(|id| e.song().and_then(|s| s.track(*id)).is_some_and(|t| t.is_midi())));
             self.drums.kit_ui.part = r.kit_part;
             self.tab.show(r.tab_view.filter(|id| e.song().and_then(|s| s.track(*id)).is_some_and(tab_track)));
+            self.pitch.show(r.pitch_view.filter(|id| e.song().and_then(|s| s.track(*id)).is_some_and(|t| !t.is_midi())));
         }
         if let Some((a, b)) = r.loop_bars {
             let _ = e.execute(Command::SetLoop { start_bar: a, end_bar: b }, Who::You);
@@ -1941,6 +1942,7 @@ impl App {
                 kit_view: self.kit_view_shows(),
                 drum_editor: self.roll.open,
                 tab_view: self.tab.open,
+                pitch_view: self.pitch.open,
                 kit_part: self.drums.kit_ui.part,
                 ..Default::default()
             }

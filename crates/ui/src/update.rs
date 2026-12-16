@@ -44,6 +44,9 @@ pub struct Resume {
     /// The guitar track whose tab was showing.
     #[serde(default)]
     pub tab_view: Option<u32>,
+    /// The track the pitch editor was open on.
+    #[serde(default)]
+    pub pitch_view: Option<u32>,
 }
 
 fn resume_path() -> PathBuf {
