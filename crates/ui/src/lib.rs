@@ -3670,6 +3670,7 @@ impl eframe::App for Shell {
                         app.saved.snap = sn;
                         app.saved.store();
                     }
+                    lanes::Action::Run(cmd @ Command::Harmonize { .. }) => app.run(vec![(cmd, Who::You)], "Singing the harmony…"),
                     lanes::Action::Run(cmd) => app.quick(cmd),
                     lanes::Action::Mute(track, on) => app.quick(Command::SetMute { track, on }),
                     lanes::Action::Gain(track, db) => app.quick(Command::SetGain { track, db }),

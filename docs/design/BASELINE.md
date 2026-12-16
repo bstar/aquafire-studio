@@ -201,6 +201,12 @@ The UI must follow this document closely through the early milestones. Change it
 
 ## Changes made while building
 
+- **2026-12-15: a harmony voice from a sung track.** A recorded vocal had no way to get a harmony short of singing it.
+  - **Make a harmony** (a track's right-click menu, audio tracks only): **A third above · A third below · A fifth above · A fourth below · An octave above · An octave below**. It makes a **new track right after the track**, named "*Track* harmony", playing a file in the song's audio folder: the track as its clips play it, before its stack, sung again at the new pitch.
+  - **How it sounds**: the pitch of the line is followed, each note gets the note that many scale steps away **in the song's key** (so a third is major or minor as the key says), and the voice's pitch pulses are moved closer or apart with each pulse left as it was, so the voice keeps its character. Breaths and consonants are left as they are. A rough or out-of-tune line gives a rough harmony.
+  - **The key** is heard from the song's pitched instruments (not drums or vocals), or from the line when there are none; the message says which key was used, and the command takes another.
+  - **The new track** is a backing vocal with a copy of the track's tape, EQ, compressor, echo, spread and reverb send, 6 dB under the track, in the same group. It is a track like any other; it does not follow later changes to the line (delete it and make it again). One undo step; the file stays on disk.
+  - **Control:** `harmonize {track, steps?, semitones?, key?, name?}`: `steps` in the key (2 default) or `semitones` for a fixed distance; `key` like "A minor".
 - **2026-12-15: a track has an echo.** Only a guitar tone had an echo, so a vocal, a keyboard or a stem could get a reverb but no repeats.
   - **Echo** is part of a track's strip, like its reverb send and spread: one voice in the middle that repeats the track in time with the song. Order: tape → EQ → compressor → **echo** → spread → reverb send → fader, so the repeats get the room too. A mono track stays mono.
   - **Mix tab, Echo card** (above Reverb; folded while off): an **On** chip, the time as chips (**1/16 · 1/8 · dotted 1/8 · 1/4 · 1/2**), and knobs **Level** (the first repeat beside the track, −40 to 0 dB, default −14), **Repeats** (feedback, 0 to 90%, default 30%) and **Tone** (the repeats are cut above it, 0.5 to 16 kHz, default 4 kHz). Picking a time or turning a knob switches it on.

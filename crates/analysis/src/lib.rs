@@ -15,6 +15,7 @@ pub mod repeats;
 pub mod drums;
 pub mod kitmatch;
 pub mod grade;
+pub mod harmony;
 
 use rustfft::{FftPlanner, num_complex::Complex};
 use aquafire_studio_model::{Role, Section};

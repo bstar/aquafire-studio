@@ -443,6 +443,16 @@ fn track_menu(ui: &mut Ui, t: &Theme, tr: &Track, armed: Option<bool>, actions: 
         actions.push(Action::Run(Command::DuplicateTrack { track: name(), name: None, settings_only: false }));
         ui.close();
     }
+    if !tr.is_midi() {
+        ui.menu_button("Make a harmony", |ui| {
+            for (label, steps) in [("A third above", 2), ("A third below", -2), ("A fifth above", 4), ("A fourth below", -3), ("An octave above", 7), ("An octave below", -7)] {
+                if ui.button(label).on_hover_text("A new track right after this one: this track sung again that far away, in the song's key, with a copy of its tape, EQ, compressor, echo and reverb send").clicked() {
+                    actions.push(Action::Run(Command::Harmonize { track: name(), steps: Some(steps), semitones: None, key: None, name: None }));
+                    ui.close();
+                }
+            }
+        });
+    }
     if ui.button("New track with these settings").on_hover_text("An empty track of the same kind with the same level, pan, tone, tape, EQ and instrument: nothing recorded on it").clicked() {
         actions.push(Action::Run(Command::DuplicateTrack { track: name(), name: None, settings_only: true }));
         ui.close();
