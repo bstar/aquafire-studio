@@ -591,9 +591,14 @@ pub enum Command {
     /// third above, the default; −2 a third below; 4 a fifth above; 7 an octave above), or
     /// always `semitones` away. `key` ("A minor", "F# major") when the one heard from the
     /// song's instruments is wrong. The new track gets a copy of the track's tape, EQ,
-    /// compressor, echo and reverb send, 6 dB under it.
+    /// compressor, echo and reverb send, 6 dB under it. It is sung as a second singer would:
+    /// each held note takes the chord's note (a fourth where the third is not in the chord),
+    /// in tune, a moment after the line and in a voice of its own. `parallel`: the line
+    /// copied exactly the same distance away instead.
     Harmonize {
         track: String,
+        #[serde(default)]
+        parallel: bool,
         #[serde(default)]
         steps: Option<i32>,
         #[serde(default)]
@@ -623,9 +628,12 @@ pub enum Command {
     /// Changes what a harmony track sings and sings it again from its track as it is now
     /// (so also: after a new take, with nothing else given). `steps`, `semitones`, `key`: the
     /// whole harmony. With `from` and `to`: only that stretch sings `steps`, or nothing with
-    /// `silent`. `whole` forgets the stretches first.
+    /// `silent`. `whole` forgets the stretches first. `voice`: sung as a second singer
+    /// (true) or as an exact copy the same distance away (false).
     SetHarmony {
         track: String,
+        #[serde(default)]
+        voice: Option<bool>,
         #[serde(default)]
         steps: Option<i32>,
         #[serde(default)]
@@ -3905,8 +3913,8 @@ impl Engine {
             }
             Command::MergeTracks { tracks, name, keep_originals } => self.merge_tracks(tracks, name, *keep_originals)?,
             Command::Tune { track, on, to, amount, key } => self.tune(track, *on, to.as_deref(), *amount, key.as_deref())?,
-            Command::Harmonize { track, steps, semitones, key, name } => self.harmonize(track, *steps, *semitones, key.as_deref(), name.as_deref())?,
-            Command::SetHarmony { track, steps, semitones, key, from, to, silent, whole } => self.set_harmony(track, *steps, *semitones, key.as_deref(), from.as_ref(), to.as_ref(), *silent, *whole)?,
+            Command::Harmonize { track, steps, semitones, key, name, parallel } => self.harmonize(track, *steps, *semitones, key.as_deref(), name.as_deref(), !*parallel)?,
+            Command::SetHarmony { track, steps, semitones, key, from, to, silent, whole, voice } => self.set_harmony(track, *steps, *semitones, key.as_deref(), from.as_ref(), to.as_ref(), *silent, *whole, *voice)?,
             Command::GroupTracks { tracks, group } => {
                 let s = self.song.as_ref().ok_or(Error::NoSong)?;
                 let mut ids: Vec<u32> = Vec::new();
@@ -5521,6 +5529,11 @@ impl Engine {
 
     /// The song's key as its pitched instruments (not `but`, drums or voices) say it.
     fn key_heard(&self, s: &Song, but: u32) -> Option<an::harmony::Key> {
+        an::harmony::key_of_music(&self.music_of(s, but), s.sample_rate)
+    }
+
+    /// The song's pitched instruments (not `but`, drums or voices) together.
+    fn music_of(&self, s: &Song, but: u32) -> Vec<f32> {
         let mut music: Vec<f32> = Vec::new();
         for t in s.tracks.iter().filter(|t| t.id != but && !t.is_midi() && t.harmony.is_none() && !matches!(t.role, Role::Drums | Role::Percussion | Role::LeadVocal | Role::BackingVocal)) {
             if let Some(a) = self.audio.get(&t.id) {
@@ -5532,7 +5545,7 @@ impl Engine {
                 }
             }
         }
-        an::harmony::key_of_music(&music, s.sample_rate)
+        music
     }
 
     /// What a tuned track plays from `src` (a take, or its own file): the key its corrected
@@ -5694,11 +5707,20 @@ impl Engine {
             Some(st) => Interval::Semitones(st),
             None => Interval::Steps(h.steps, key),
         };
-        let ratios = harmony::ratios_each(&f0, |frame| match h.part_at((frame as f64 + 0.5) * harmony::HOP_S).and_then(|p| p.steps) {
-            Some(steps) => Interval::Steps(steps, key),
-            None => base,
-        });
-        let mut sung = harmony::shift(&line, sr, &f0, &ratios);
+        let steps_at = |frame: usize| h.part_at((frame as f64 + 0.5) * harmony::HOP_S).and_then(|p| p.steps);
+        let mut sung = if h.voice {
+            let mut ratios = match h.semitones {
+                Some(_) => harmony::ratios_each(&f0, |frame| steps_at(frame).map_or(base, |n| Interval::Steps(n, key))),
+                None => harmony::voice_ratios(&f0, key, |frame| steps_at(frame).unwrap_or(h.steps), Some(&harmony::chroma(&self.music_of(s, h.of), sr))),
+            };
+            harmony::drift(&mut ratios);
+            // A higher voice is a lighter one, a lower one darker.
+            let up = h.semitones.map_or(h.steps > 0, |st| st > 0.0);
+            harmony::late(&harmony::shift_voice(&line, sr, &f0, &ratios, if up { 1.06 } else { 0.95 }), sr)
+        } else {
+            let ratios = harmony::ratios_each(&f0, |frame| steps_at(frame).map_or(base, |n| Interval::Steps(n, key)));
+            harmony::shift(&line, sr, &f0, &ratios)
+        };
         // Where it does not sing: out and in again over a moment.
         let fade = (0.01 * sr as f64) as usize;
         for p in h.parts.iter().filter(|p| p.steps.is_none()) {
@@ -5717,7 +5739,7 @@ impl Engine {
     }
 
     /// [`Command::Harmonize`].
-    fn harmonize(&mut self, track: &str, steps: Option<i32>, semitones: Option<f32>, key: Option<&str>, name: Option<&str>) -> Result<String, Error> {
+    fn harmonize(&mut self, track: &str, steps: Option<i32>, semitones: Option<f32>, key: Option<&str>, name: Option<&str>, voice: bool) -> Result<String, Error> {
         use an::harmony::{self, Key};
         if self.rec.is_some() {
             return Err(Error::Invalid("stop recording first".into()));
@@ -5742,7 +5764,7 @@ impl Engine {
                 None => return Err(Error::Invalid("the song's key could not be heard: give \"key\", like \"A minor\"".into())),
             },
         };
-        let h = aquafire_studio_model::harmony::Harmony { of: id, steps: steps.unwrap_or(2), semitones, key: key.name(), parts: Vec::new() };
+        let h = aquafire_studio_model::harmony::Harmony { of: id, steps: steps.unwrap_or(2), semitones, key: key.name(), parts: Vec::new(), voice };
         let taken = |n: &str| s.tracks.iter().any(|t| t.name.eq_ignore_ascii_case(n));
         let name = match name.map(str::trim).filter(|n| !n.is_empty()) {
             Some(n) if taken(n) => return Err(Error::Invalid(format!("there is already a track called {n}"))),
@@ -5775,7 +5797,7 @@ impl Engine {
     /// its track as it is now. The track is put in again under a new id with the new file,
     /// so undo brings the old one back with its own audio.
     #[allow(clippy::too_many_arguments)]
-    fn set_harmony(&mut self, track: &str, steps: Option<i32>, semitones: Option<f32>, key: Option<&str>, from: Option<&Pos>, to: Option<&Pos>, silent: bool, whole: bool) -> Result<String, Error> {
+    fn set_harmony(&mut self, track: &str, steps: Option<i32>, semitones: Option<f32>, key: Option<&str>, from: Option<&Pos>, to: Option<&Pos>, silent: bool, whole: bool, voice: Option<bool>) -> Result<String, Error> {
         if self.rec.is_some() {
             return Err(Error::Invalid("stop recording first".into()));
         }
@@ -5794,6 +5816,9 @@ impl Engine {
         }
         if whole {
             h.parts.clear();
+        }
+        if let Some(v) = voice {
+            h.voice = v;
         }
         let said = match (from, to) {
             (Some(a), Some(b)) => {
@@ -7180,7 +7205,7 @@ mod tests {
         e.audio.insert(0, Arc::new(project::Audio { sample_rate: 48_000, channels: vec![line] }));
         e.publish();
 
-        let harm = |steps, semitones, key: Option<&str>| Command::Harmonize { track: "vox".into(), steps, semitones, key: key.map(String::from), name: None };
+        let harm = |steps, semitones, key: Option<&str>| Command::Harmonize { track: "vox".into(), steps, semitones, key: key.map(String::from), name: None, parallel: true };
         assert!(e.execute(harm(Some(2), Some(4.0), None), Who::You).is_err(), "steps or semitones");
         assert!(e.execute(harm(None, None, Some("H flat")), Who::You).is_err());
         assert_eq!(e.execute(harm(None, None, Some("A major")), Who::You).unwrap(), "Vox harmony: Vox sung a third above in A major");
@@ -7196,7 +7221,7 @@ mod tests {
         assert_eq!(e.execute(harm(None, Some(-12.0), None), Who::You).unwrap(), "Vox harmony 2: Vox sung 12 semitones below");
         e.undo();
         // Changed and sung again: the same track in the same place, a third below (F#) now.
-        let set = |steps, from: Option<&str>, to: Option<&str>, silent| Command::SetHarmony { track: "vox harmony".into(), steps, semitones: None, key: None, from: from.map(|p| Pos::At(p.into())), to: to.map(|p| Pos::At(p.into())), silent, whole: false };
+        let set = |steps, from: Option<&str>, to: Option<&str>, silent| Command::SetHarmony { track: "vox harmony".into(), steps, semitones: None, key: None, from: from.map(|p| Pos::At(p.into())), to: to.map(|p| Pos::At(p.into())), silent, whole: false, voice: None };
         assert_eq!(e.execute(set(Some(-2), None, None, false), Who::You).unwrap(), "Vox harmony sung again: a third below in A major");
         let s = e.song().unwrap();
         let t = &s.tracks[1];
@@ -7214,8 +7239,14 @@ mod tests {
         assert_eq!(t.harmony.as_ref().unwrap().parts.len(), 2);
         let a = &e.audio[&t.id].channels[0];
         assert!(a[52_800..91_200].iter().all(|v| *v == 0.0) && a[30_000..40_000].iter().any(|v| v.abs() > 0.01));
-        assert!(e.execute(Command::SetHarmony { track: "vox".into(), steps: Some(2), semitones: None, key: None, from: None, to: None, silent: false, whole: false }, Who::You).is_err(), "not a harmony track");
-        for _ in 0..4 {
+        // As a second voice: the same track again, a moment behind the line now.
+        let said = e.execute(Command::SetHarmony { track: "vox harmony".into(), steps: None, semitones: None, key: None, from: None, to: None, silent: false, whole: true, voice: Some(true) }, Who::You).unwrap();
+        assert!(said.ends_with("in A major, as a second voice"), "{said}");
+        let s = e.song().unwrap();
+        let voice = s.tracks.iter().find(|t| t.name == "Vox harmony").unwrap();
+        assert!(voice.harmony.as_ref().unwrap().voice && e.audio[&voice.id].channels[0][..480].iter().all(|v| *v == 0.0));
+        assert!(e.execute(Command::SetHarmony { track: "vox".into(), steps: Some(2), semitones: None, key: None, from: None, to: None, silent: false, whole: false, voice: None }, Who::You).is_err(), "not a harmony track");
+        for _ in 0..5 {
             e.undo();
         }
         assert_eq!(e.song().unwrap().tracks.len(), 1);

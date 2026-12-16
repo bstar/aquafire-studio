@@ -447,7 +447,7 @@ fn track_menu(ui: &mut Ui, t: &Theme, tr: &Track, armed: Option<bool>, actions: 
         ui.menu_button("Make a harmony", |ui| {
             for (label, steps) in [("A third above", 2), ("A third below", -2), ("A fifth above", 4), ("A fourth below", -3), ("An octave above", 7), ("An octave below", -7)] {
                 if ui.button(label).on_hover_text("A new track right after this one: this track sung again that far away, in the song's key, with a copy of its tape, EQ, compressor, echo and reverb send").clicked() {
-                    actions.push(Action::Run(Command::Harmonize { track: name(), steps: Some(steps), semitones: None, key: None, name: None }));
+                    actions.push(Action::Run(Command::Harmonize { track: name(), steps: Some(steps), semitones: None, key: None, name: None, parallel: false }));
                     ui.close();
                 }
             }

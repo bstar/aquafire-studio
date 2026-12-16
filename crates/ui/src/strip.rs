@@ -152,7 +152,7 @@ pub fn cards(ui: &mut Ui, v: &View, sound: bool) -> Vec<Action> {
             if widgets::folded(ui) {
                 return;
             }
-            let set = || Command::SetHarmony { track: name.clone(), steps: None, semitones: None, key: None, from: None, to: None, silent: false, whole: false };
+            let set = || Command::SetHarmony { track: name.clone(), steps: None, semitones: None, key: None, from: None, to: None, silent: false, whole: false, voice: None };
             let at = |s: f64| Some(Pos::At(format!("{s:.4}s")));
             const SINGING: &str = "Singing the harmony…";
             ui.label(crate::fl::caps(ui.painter(), if v.range.is_some() { "The selected stretch sings" } else { "It sings" }, 10.0, t.dim));
@@ -207,6 +207,18 @@ pub fn cards(ui: &mut Ui, v: &View, sound: bool) -> Vec<Action> {
                 let what = p.steps.map_or("nothing".to_string(), aquafire_studio_model::harmony::interval_name);
                 dim(ui, t, &format!("Bars {}–{}: {what}", aquafire_studio_engine::fmt_bar(v.song.s_to_bar(p.from_s)), aquafire_studio_engine::fmt_bar(v.song.s_to_bar(p.to_s))));
             }
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for (label, voice) in [("A second voice", true), ("An exact copy", false)] {
+                    if crate::tone::toggle_chip(ui, t, label, h.voice == voice) && h.voice != voice {
+                        let mut cmd = set();
+                        if let Command::SetHarmony { voice: to, .. } = &mut cmd {
+                            *to = Some(voice);
+                        }
+                        out.push(Action::Slow(cmd, SINGING));
+                    }
+                }
+            });
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 if widgets::pill_small(ui, t, "Sing it again").on_hover_text("Makes the harmony again from its track as it is now: after a new take or an edit to the line").clicked() {

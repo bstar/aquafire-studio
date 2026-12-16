@@ -201,6 +201,10 @@ The UI must follow this document closely through the early milestones. Change it
 
 ## Changes made while building
 
+- **2026-12-15: a harmony is a second voice.** A harmony was the line copied a fixed number of scale steps away: the same voice at the same instant, out of tune wherever the line was, and wrong wherever the chord did not hold that note.
+  - **It now sings as a second singer would.** Each held note takes the note the song's chord has: a third above becomes a fourth where the third is not in the chord and the fourth is, and it stays on the note it already sings when it can. Its notes are sung in tune even where the line is off. It comes in 11 to 29 ms after the line, never by the same amount, its pitch drifts a few cents, and the voice itself is a little lighter (above) or darker (below) than the line's.
+  - **Harmony card:** **A second voice · An exact copy**. New harmonies are a second voice; ones made before are an exact copy until changed.
+  - **Control:** `harmonize {…, parallel?}`, `set_harmony {…, voice?}`.
 - **2026-12-15: pitch correction that follows the part sung in tune.** A recorded vocal played exactly as sung; there was no way to put its notes right.
   - **A sung track can be tuned to another track**: the same part sung in tune, which is the vocal stem the take replaces. Each note is moved as a whole to where the stem has it at that moment (a little earlier or later counts, and any octave), so the singer's own vibrato, slides, timing and voice stay; nothing is snapped to a scale. A note the stem does not sing near is left as sung, or goes to the nearest note of a key when one is given.
   - The track's takes and files are not changed: it **plays corrected copies**, so off is the take as sung, and each change is one undo step. A **new take is tuned as it is recorded**, and a song with tuned tracks tunes them when it opens. A harmony made from a tuned track is sung from the tuned line. The followed stem can stay muted.

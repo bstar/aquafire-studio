@@ -192,28 +192,57 @@ fn best_key(used: &[f32; 12]) -> Key {
 /// The key of music (a mix of the song's pitched instruments), from how much of each note
 /// is in it; `None` for less than a few seconds or silence.
 pub fn key_of_music(x: &[f32], sample_rate: u32) -> Option<Key> {
+    let c = chroma(x, sample_rate);
+    if c.frames.len() < 15 {
+        return None;
+    }
+    let mut used = [0.0f32; 12];
+    c.frames.iter().for_each(|f| used.iter_mut().zip(f).for_each(|(u, v)| *u += v));
+    (used.iter().sum::<f32>() > 0.0).then(|| best_key(&used))
+}
+
+/// How strongly each of the twelve notes (C first) sounds in some music, moment by moment.
+pub struct Chroma {
+    pub hop_s: f64,
+    pub frames: Vec<[f32; 12]>,
+}
+
+impl Chroma {
+    /// The notes sounding between two times, strongest 1; `None` with no music there.
+    pub fn over(&self, from_s: f64, to_s: f64) -> Option<[f32; 12]> {
+        let (a, b) = ((from_s / self.hop_s) as usize, ((to_s / self.hop_s).ceil() as usize + 1).min(self.frames.len()));
+        let mut sum = [0.0f32; 12];
+        self.frames.get(a..b)?.iter().for_each(|f| sum.iter_mut().zip(f).for_each(|(u, v)| *u += v));
+        let top = sum.iter().copied().fold(0.0, f32::max);
+        (top > 0.0).then(|| sum.map(|v| v / top))
+    }
+}
+
+/// The notes in `x` (C2 to B5), in stretches of about a third of a second, half overlapped.
+pub fn chroma(x: &[f32], sample_rate: u32) -> Chroma {
     let dec = (sample_rate / 11_025).max(1) as usize;
     let y: Vec<f32> = x.chunks(dec).map(|c| c.iter().sum::<f32>() / c.len() as f32).collect();
     let sr = sample_rate as f32 / dec as f32;
     const N: usize = 4096;
-    if y.len() < N * 8 {
-        return None;
-    }
     let window: Vec<f32> = (0..N).map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / N as f32).cos()).collect();
-    let mut used = [0.0f32; 12];
-    // C2 to B5, each note's strength in each stretch.
     let turn: Vec<f32> = (36..84).map(|m| 2.0 * (std::f32::consts::TAU * 440.0 * 2f32.powf((m as f32 - 69.0) / 12.0) / sr).cos()).collect();
-    for seg in y.chunks_exact(N) {
-        for (k, c) in turn.iter().enumerate() {
-            let (mut s1, mut s2) = (0.0f32, 0.0f32);
-            for (v, w) in seg.iter().zip(&window) {
-                let s0 = v * w + c * s1 - s2;
-                (s2, s1) = (s1, s0);
+    let frames = y
+        .windows(N)
+        .step_by(N / 2)
+        .map(|seg| {
+            let mut used = [0.0f32; 12];
+            for (k, c) in turn.iter().enumerate() {
+                let (mut s1, mut s2) = (0.0f32, 0.0f32);
+                for (v, w) in seg.iter().zip(&window) {
+                    let s0 = v * w + c * s1 - s2;
+                    (s2, s1) = (s1, s0);
+                }
+                used[k % 12] += (s1 * s1 + s2 * s2 - c * s1 * s2).max(0.0).sqrt();
             }
-            used[k % 12] += (s1 * s1 + s2 * s2 - c * s1 * s2).max(0.0).sqrt();
-        }
-    }
-    (used.iter().sum::<f32>() > 0.0).then(|| best_key(&used))
+            used
+        })
+        .collect();
+    Chroma { hop_s: (N / 2) as f64 / sr as f64, frames }
 }
 
 /// Which harmony to sing.
@@ -343,6 +372,23 @@ pub fn tune_ratios(f0: &[f32], reference: &[f32], key: Option<Key>, amount: f32)
             by[i] = near[near.len() / 2];
         }
     }
+    ease(&mut by, &line);
+    let mut last = 1.0f32;
+    let ratios = (0..n)
+        .map(|i| {
+            if !line[i].is_nan() {
+                last = 2f32.powf(by[i] * amount.clamp(0.0, 1.0) / 12.0);
+            }
+            last
+        })
+        .collect();
+    (ratios, report)
+}
+
+/// Eases the move of each sung frame from note to note instead of jumping, forwards and
+/// backwards so it is not late.
+fn ease(by: &mut [f32], line: &[f32]) {
+    let n = by.len();
     let ease = 1.0 - (-HOP_S as f32 / 0.025).exp();
     for pass in 0..2 {
         let mut now: Option<f32> = None;
@@ -357,21 +403,109 @@ pub fn tune_ratios(f0: &[f32], reference: &[f32], key: Option<Key>, amount: f32)
             now = Some(v);
         }
     }
+}
+
+/// A harmony as another singer would sing it, for each pitch frame how much higher or
+/// lower than the line. It starts from `each` frame's scale steps in `key` (2 a third
+/// above), and for every held note takes the next step out instead (a fourth for a third)
+/// when that is the note the `music`'s chord has and the first is not, staying on the
+/// note it already sings when it can. Its notes are sung in tune: where the line is off
+/// its note, the harmony is not.
+pub fn voice_ratios(f0: &[f32], key: Key, each: impl Fn(usize) -> i32, music: Option<&Chroma>) -> Vec<f32> {
+    let line = centres(f0);
+    let n = line.len();
+    // The scale note each frame is on; a note wavers, so it stays until clearly another.
+    let mut held: Option<i32> = None;
+    let on: Vec<Option<i32>> = line
+        .iter()
+        .map(|m| {
+            held = (!m.is_nan()).then(|| match held {
+                Some(i) if (key.note(i) - m).abs() < 0.7 => i,
+                _ => key.nearest(*m),
+            });
+            held
+        })
+        .collect();
+    let mut by = vec![0.0f32; n];
+    let (mut a, mut sang, mut quiet): (usize, Option<i32>, usize) = (0, None, 0);
+    while a < n {
+        let Some(at) = on[a] else {
+            quiet += 1;
+            if quiet > 30 {
+                sang = None;
+            }
+            a += 1;
+            continue;
+        };
+        quiet = 0;
+        let steps = each(a);
+        let b = (a..n).find(|i| on[*i] != Some(at) || each(*i) != steps).unwrap_or(n);
+        let out = steps + steps.signum();
+        let mut pick = steps;
+        if steps % 7 != 0 {
+            let chord = music.filter(|_| b - a >= 12).and_then(|c| c.over(a as f64 * HOP_S, b as f64 * HOP_S));
+            let score = |k: i32| {
+                let heard = chord.map_or(if k == steps { 1.0 } else { 0.0 }, |c| c[(key.note(at + k) as i32).rem_euclid(12) as usize] + if k == steps { 0.0 } else { -0.15 });
+                heard * if sang == Some(at + k) { 1.4 } else { 1.0 }
+            };
+            match chord {
+                Some(_) if score(out) > 1.5 * score(steps) => pick = out,
+                // A passing note: stay where it is if that is one of the two.
+                None if sang == Some(at + out) => pick = out,
+                _ => {}
+            }
+        }
+        sang = Some(at + pick);
+        for i in a..b {
+            by[i] = key.note(at + pick) - key.note(at) + (key.note(at) - line[i]).clamp(-0.5, 0.5);
+        }
+        a = b;
+    }
+    ease(&mut by, &line);
     let mut last = 1.0f32;
-    let ratios = (0..n)
+    (0..n)
         .map(|i| {
             if !line[i].is_nan() {
-                last = 2f32.powf(by[i] * amount.clamp(0.0, 1.0) / 12.0);
+                last = 2f32.powf(by[i] / 12.0);
             }
             last
         })
-        .collect();
-    (ratios, report)
+        .collect()
+}
+
+/// A second singer is never quite with the first: the pitch drifts a few cents, slowly.
+pub fn drift(ratios: &mut [f32]) {
+    for (i, r) in ratios.iter_mut().enumerate() {
+        let t = i as f32 * HOP_S as f32 * std::f32::consts::TAU;
+        *r *= 2f32.powf((6.0 * (0.13 * t + 0.7).sin() + 4.0 * (0.31 * t + 2.1).sin()) / 1200.0);
+    }
+}
+
+/// And comes in a moment after, never by quite the same amount: `x` 11 to 29 ms late.
+pub fn late(x: &[f32], sample_rate: u32) -> Vec<f32> {
+    let sr = sample_rate as f32;
+    (0..x.len())
+        .map(|i| {
+            let t = i as f32 / sr * std::f32::consts::TAU;
+            let at = i as f32 - sr * (0.020 + 0.006 * (0.09 * t + 1.0).sin() + 0.003 * (0.23 * t).sin());
+            if at < 0.0 {
+                return 0.0;
+            }
+            let (k, f) = (at as usize, at.fract());
+            x[k] * (1.0 - f) + x.get(k + 1).copied().unwrap_or(0.0) * f
+        })
+        .collect()
 }
 
 /// The line sung `ratios` higher or lower. `f0` and `ratios` are per [`HOP_S`]. The output
 /// is as long as `x` and in time with it.
 pub fn shift(x: &[f32], sample_rate: u32, f0: &[f32], ratios: &[f32]) -> Vec<f32> {
+    shift_voice(x, sample_rate, f0, ratios, 1.0)
+}
+
+/// [`shift`] with the voice itself made smaller (`formant` above 1: a lighter, younger
+/// voice) or bigger (below 1), so it is not the same singer twice.
+pub fn shift_voice(x: &[f32], sample_rate: u32, f0: &[f32], ratios: &[f32], formant: f32) -> Vec<f32> {
     let n = x.len();
     let sr = sample_rate as f32;
     let hop = ((HOP_S * sample_rate as f64) as usize).max(1);
@@ -411,13 +545,17 @@ pub fn shift(x: &[f32], sample_rate: u32, f0: &[f32], ratios: &[f32]) -> Vec<f32
         let ratio = if voiced { ratios.get(frame(at)).copied().unwrap_or(1.0).clamp(0.4, 2.5) } else { 1.0 };
         // More pulses a second would be louder: each is turned down to keep the power.
         let gain = 1.0 / ratio.sqrt();
-        let half = period.ceil() as isize;
+        // Each pulse played faster rings higher: the voice's own colour moves, not its note.
+        let fast = if voiced { formant.clamp(0.7, 1.4) } else { 1.0 };
+        let half = (period / fast).ceil() as isize;
         let centre = t.round() as isize;
         for k in -half..=half {
-            let (src, dst) = (at as isize + k, centre + k);
-            if src >= 0 && (src as usize) < n && dst >= 0 && (dst as usize) < n {
-                let w = 0.5 + 0.5 * (std::f32::consts::PI * k as f32 / period).cos();
-                out[dst as usize] += x[src as usize] * w.max(0.0) * gain;
+            let from = at as f32 + k as f32 * fast;
+            let dst = centre + k;
+            if from >= 0.0 && (from as usize) + 1 < n && dst >= 0 && (dst as usize) < n {
+                let (i, f) = (from as usize, from.fract());
+                let w = 0.5 + 0.5 * (std::f32::consts::PI * k as f32 * fast / period).cos();
+                out[dst as usize] += (x[i] * (1.0 - f) + x[i + 1] * f) * w.max(0.0) * gain * fast.sqrt();
             }
         }
         t += (period / ratio) as f64;
@@ -519,6 +657,31 @@ mod tests {
         assert!(report.keyed > 0.95 && (keyed[50] - 2f32.powf(0.4 / 12.0)).abs() < 2e-3, "{report:?}");
         let (left, report) = tune_ratios(&f0, &[], None, 1.0);
         assert!(report.left > 0.95 && left.iter().all(|r| *r == 1.0));
+    }
+
+    #[test]
+    fn a_harmony_voice_takes_the_chords_note_and_sings_in_tune() {
+        let key = Key { tonic: 0, minor: false };
+        // G sung 30 cents flat (G3 = 196 Hz), then E. A third above G is B, a fourth is C.
+        let flat = 196.0 * 2f32.powf(-0.3 / 12.0);
+        let x = voice(&[(flat, 0.6), (164.81, 0.6)], 48_000);
+        let f0 = track_pitch(&x, 48_000);
+        let above = |r: f32| 12.0 * (r * if r > 1.2 { flat } else { 1.0 } / 196.0).log2();
+        // With no music: the third, in tune (B is 4 semitones over G).
+        let plain = voice_ratios(&f0, key, |_| 2, None);
+        assert!((above(plain[30]) - 4.0).abs() < 0.08, "{}", above(plain[30]));
+        // Over a C chord (C E G) the voice takes C over the G, and G over the E.
+        let chord: Vec<f32> = (0..48_000 * 2).map(|i| [130.81f32, 164.81, 196.0, 261.63].iter().map(|hz| (std::f32::consts::TAU * hz * i as f32 / 48_000.0).sin()).sum::<f32>() * 0.1).collect();
+        let music = chroma(&chord, 48_000);
+        let voiced = voice_ratios(&f0, key, |_| 2, Some(&music));
+        assert!((above(voiced[30]) - 5.0).abs() < 0.08, "{}", above(voiced[30]));
+        assert!((12.0 * voiced[90].log2() - 3.0).abs() < 0.08, "{}", 12.0 * voiced[90].log2());
+        // Another voice: the note is the same with the colour moved, and it comes in late.
+        let y = shift_voice(&x, 48_000, &f0, &voiced, 1.08);
+        let got = sung(&track_pitch(&y[..24_000], 48_000));
+        assert!((got - 261.63).abs() < 2.0, "{got}");
+        let after = late(&x, 48_000);
+        assert!(after[..500].iter().all(|v| *v == 0.0) && after[48_000..].iter().any(|v| v.abs() > 0.05));
     }
 
     #[test]

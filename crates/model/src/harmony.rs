@@ -17,6 +17,11 @@ pub struct Harmony {
     /// Stretches that differ from the rest, in time order, never overlapping.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parts: Vec<HarmonyPart>,
+    /// Sung as a second singer would: each note the chord's (a fourth where a third would
+    /// clash), in tune, a moment late and in a voice of its own. Without it: the line
+    /// copied the same distance away all through.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub voice: bool,
 }
 
 /// A stretch of a harmony with its own interval, or silent.
@@ -55,7 +60,7 @@ impl Harmony {
     pub fn describe(&self) -> String {
         match self.semitones {
             Some(st) => format!("{:.0} semitone{} {}", st.abs(), if st.abs() == 1.0 { "" } else { "s" }, if st > 0.0 { "above" } else { "below" }),
-            None => format!("{} in {}", interval_name(self.steps), self.key),
+            None => format!("{} in {}{}", interval_name(self.steps), self.key, if self.voice { ", as a second voice" } else { "" }),
         }
     }
 }
@@ -82,7 +87,7 @@ mod tests {
 
     #[test]
     fn a_part_takes_the_place_of_what_was_there() {
-        let mut h = Harmony { of: 1, steps: 2, semitones: None, key: "A minor".into(), parts: Vec::new() };
+        let mut h = Harmony { of: 1, steps: 2, semitones: None, key: "A minor".into(), parts: Vec::new(), voice: false };
         h.set_part(10.0, 20.0, Some(-2));
         h.set_part(14.0, 16.0, None);
         assert_eq!(h.parts.iter().map(|p| (p.from_s, p.to_s, p.steps)).collect::<Vec<_>>(), vec![(10.0, 14.0, Some(-2)), (14.0, 16.0, None), (16.0, 20.0, Some(-2))]);
