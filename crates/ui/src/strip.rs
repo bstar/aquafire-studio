@@ -26,6 +26,8 @@ pub enum Action {
     Slow(Command, &'static str),
     /// Turn editing the volume line in the lane on or off.
     Edit(bool),
+    /// Open the pitch editor on this track.
+    Notes,
 }
 
 fn compressor(track: &str) -> Command {
@@ -357,6 +359,12 @@ pub fn cards(ui: &mut Ui, v: &View, sound: bool) -> Vec<Action> {
                     let on = tune.is_some_and(|n| (n.amount * 100.0 - percent).abs() < 0.5);
                     if crate::tone::toggle_chip(ui, t, &format!("{percent:.0}%"), on) && !on {
                         out.push(Action::Slow(set(None, None, Some(percent)), TUNING));
+                    }
+                }
+                if tune.is_some() {
+                    ui.add_space(6.0);
+                    if crate::tone::toggle_chip(ui, t, "Edit notes", false) {
+                        out.push(Action::Notes);
                     }
                 }
             });

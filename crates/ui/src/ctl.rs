@@ -31,6 +31,7 @@ pub(crate) enum UiCmd {
     #[serde(alias = "note_editor")]
     DrumEditor { open: Option<bool>, track: Option<Value>, grid: Option<String>, zoom: Option<f32>, follow: Option<bool>, paint: Option<bool>, used_only: Option<bool>, bar: Option<f64> },
     TabView { open: Option<bool>, track: Option<Value>, zoom: Option<f32>, follow: Option<bool>, bar: Option<f64> },
+    PitchView { open: Option<bool>, track: Option<Value>, zoom: Option<f32>, row: Option<f32>, follow: Option<bool>, bar: Option<f64>, low: Option<String> },
     Tuner { open: bool },
     VolumeLine { open: bool },
     ToneBlock { block: String },
@@ -319,6 +320,7 @@ impl App {
                     let id = id.filter(|id| song.track(*id).is_some_and(|t| t.is_midi())).ok_or("the note editor edits a drum or keyboard track: give track=, or select_track one first")?;
                     if open == Some(true) || track.is_some() || self.roll.open.is_some() {
                         self.tab.show(None);
+                        self.pitch.show(None);
                         self.roll.show(Some(id));
                     } else {
                         return Err("the drum editor is closed: open=true opens it".into());
@@ -355,6 +357,7 @@ impl App {
                     let id = id.filter(|id| song.track(*id).is_some_and(crate::tab_track)).ok_or("the Tab view shows a guitar track: give track=, or select_track a guitar track first")?;
                     if open == Some(true) || track.is_some() || self.tab.open.is_some() {
                         self.roll.show(None);
+                        self.pitch.show(None);
                         self.tab.show(Some(id));
                     } else {
                         return Err("the Tab view is closed: open=true opens it".into());
@@ -370,6 +373,40 @@ impl App {
                     }
                 } else {
                     self.tab.show(None);
+                }
+            }
+            UiCmd::PitchView { open, track, zoom, row, follow, bar, low } => {
+                if open != Some(false) {
+                    let id = match &track {
+                        Some(v) => Some(self.track_named(v)?),
+                        None => self.pitch.open.or(self.selected_track),
+                    };
+                    let song = self.snap.song.as_deref().ok_or("no song is open")?;
+                    let id = id.filter(|id| song.track(*id).is_some_and(|t| !t.is_midi())).ok_or("the pitch editor shows a sung audio track: give track=, or select_track one first")?;
+                    if open == Some(true) || track.is_some() || self.pitch.open.is_some() {
+                        self.roll.show(None);
+                        self.tab.show(None);
+                        self.pitch.show(Some(id));
+                    } else {
+                        return Err("the pitch editor is closed: open=true opens it".into());
+                    }
+                    if let Some(z) = zoom {
+                        self.pitch.zoom = z.clamp(crate::pitch::ZOOM_MIN, crate::pitch::ZOOM_MAX);
+                    }
+                    if let Some(r) = row {
+                        self.pitch.row = r.clamp(crate::pitch::ROW_MIN, crate::pitch::ROW_MAX);
+                    }
+                    if let Some(f) = follow {
+                        self.pitch.follow = f;
+                    }
+                    if let Some(b) = bar {
+                        self.pitch.go_to(b, song.beats_per_bar);
+                    }
+                    if let Some(l) = low {
+                        self.pitch.low = aquafire_studio_model::harmony::parse_pitch(&l).ok_or("low is a pitch: \"C3\" or a MIDI number")?;
+                    }
+                } else {
+                    self.pitch.show(None);
                 }
             }
             UiCmd::Tuner { open } => self.tuner_show(open),
@@ -728,6 +765,17 @@ impl App {
                     "cents": self.tuner_reading.map(|r| (r.cents * 10.0).round() / 10.0),
                     "hz": self.tuner_reading.map(|r| (r.hz * 100.0).round() / 100.0),
                 }),
+                "pitch_view": self.pitch_track().and_then(|id| song.and_then(|s| s.track(id))).map(|t| json!({
+                    "track": t.name,
+                    "tuned": t.tune.is_some(),
+                    "notes": self.pitch.data.as_ref().map(|d| d.1.notes.len()),
+                    "notes_set_by_hand": t.tune.as_ref().map(|n| n.notes.len()),
+                    "zoom_px_per_beat": self.pitch.zoom,
+                    "row_px_per_semitone": self.pitch.row,
+                    "left_bar": song.filter(|_| self.pitch.left_beat.is_finite()).map(|s| ((1.0 + self.pitch.left_beat / s.beats_per_bar as f64) * 100.0).round() / 100.0),
+                    "lowest_pitch": Some(self.pitch.low).filter(|l| l.is_finite()).map(|l| aquafire_studio_model::harmony::pitch_text(l.round())),
+                    "follow": self.pitch.follow,
+                })),
                 "tab_view": self.tab_track().and_then(|id| song.and_then(|s| s.track(id))).map(|t| json!({
                     "track": t.name,
                     "has_tab": t.tab.is_some(),

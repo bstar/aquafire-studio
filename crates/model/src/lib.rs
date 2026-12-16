@@ -1493,6 +1493,9 @@ impl Song {
                 k.start_s = later(k.start_s);
             }
             t.strip.insert_time(at_s, len_s);
+            if let Some(n) = &mut t.tune {
+                n.insert_time(at_s, len_s);
+            }
             if let Some(m) = &mut t.midi {
                 let copies: Vec<Note> = copy_from_s.map_or(vec![], |from| m.notes.iter().filter(|n| n.t_s >= from - EPS && n.t_s < from + len_s - EPS).map(|n| Note { t_s: at_s + (n.t_s - from), ..n.clone() }).collect());
                 for n in &mut m.notes {
@@ -1587,6 +1590,9 @@ impl Song {
             } else {
                 t.strip.insert_time(at_s, d);
             }
+            if let Some(n) = &mut t.tune {
+                if d < 0.0 { n.remove_time(at_s, at_s - d) } else { n.insert_time(at_s, d) }
+            }
         }
         self.move_tempo(|t| if t >= at_s - EPS { (t + d).max(at_s) } else { t });
         self.length_s += d;
@@ -1630,6 +1636,9 @@ impl Song {
                 k.start_s = up(k.start_s);
             }
             t.strip.remove_time(a, b);
+            if let Some(n) = &mut t.tune {
+                n.remove_time(a, b);
+            }
             if let Some(m) = &mut t.midi {
                 m.notes.retain(|n| !(n.t_s >= a - EPS && n.t_s < b - EPS));
                 m.notes.iter_mut().for_each(|n| n.t_s = up(n.t_s));

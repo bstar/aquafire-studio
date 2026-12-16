@@ -677,6 +677,105 @@ pub fn shift(x: &[f32], sample_rate: u32, f0: &[f32], ratios: &[f32]) -> Vec<f32
     shift_voice(x, sample_rate, f0, ratios, 1.0)
 }
 
+/// One sung note of a tuned line: its frames (`from` up to `to`), the pitch it was sung on
+/// and the pitch it plays on, MIDI (60.5: halfway between C4 and C#4).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SungNote {
+    pub from: usize,
+    pub to: usize,
+    pub sung: f32,
+    pub plays: f32,
+}
+
+fn median(v: &mut [f32]) -> f32 {
+    v.sort_by(f32::total_cmp);
+    v[v.len() / 2]
+}
+
+/// The notes a line plays once `ratios` have moved it: each stretch sung in one breath is
+/// cut where it goes to another semitone, and what is too short to be a note (a scoop, a
+/// fall) belongs to the note it leads into.
+pub fn sung_notes(f0: &[f32], ratios: &[f32]) -> Vec<SungNote> {
+    const SHORT: usize = 6;
+    let line = centres(f0);
+    let n = line.len();
+    let plays: Vec<f32> = (0..n).map(|i| line[i] + 12.0 * ratios.get(i).copied().unwrap_or(1.0).max(1e-3).log2()).collect();
+    let mut out = Vec::new();
+    let mut a = 0;
+    while a < n {
+        if line[a].is_nan() {
+            a += 1;
+            continue;
+        }
+        let b = (a..n).find(|i| line[*i].is_nan()).unwrap_or(n);
+        // Runs on one semitone, then the short ones given to a neighbour (the next first).
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for i in a..b {
+            match runs.last_mut() {
+                Some(r) if plays[r.0].round() == plays[i].round() => r.1 = i + 1,
+                _ => runs.push((i, i + 1)),
+            }
+        }
+        while runs.len() > 1 {
+            let Some(k) = (0..runs.len()).filter(|k| runs[*k].1 - runs[*k].0 < SHORT).min_by_key(|k| runs[*k].1 - runs[*k].0) else { break };
+            if k + 1 < runs.len() {
+                runs[k + 1].0 = runs[k].0;
+            } else {
+                runs[k - 1].1 = runs[k].1;
+            }
+            runs.remove(k);
+        }
+        // Neighbours that ended up on the same semitone are one note.
+        let pitch = |r: &(usize, usize), of: &[f32]| median(&mut of[r.0..r.1].to_vec());
+        let mut notes: Vec<SungNote> = Vec::new();
+        for r in &runs {
+            let note = SungNote { from: r.0, to: r.1, sung: pitch(r, &line), plays: pitch(r, &plays) };
+            match notes.last_mut() {
+                Some(last) if last.plays.round() == note.plays.round() => {
+                    last.to = note.to;
+                    let whole = (last.from, last.to);
+                    last.sung = pitch(&whole, &line);
+                    last.plays = pitch(&whole, &plays);
+                }
+                _ => notes.push(note),
+            }
+        }
+        out.extend(notes);
+        a = b;
+    }
+    out
+}
+
+/// Notes put where they are wanted by hand, over what [`tune_ratios`] decided: for each
+/// pin (frames `from` up to `to`, and a MIDI pitch) the sung frames there are moved as one
+/// so the middle of what is sung lands on that pitch. Vibrato and slides inside stay.
+pub fn pin_notes(f0: &[f32], ratios: &mut [f32], pins: &[(usize, usize, f32)]) {
+    let line = centres(f0);
+    let n = line.len().min(ratios.len());
+    let mut edges = Vec::new();
+    for (from, to, pitch) in pins {
+        let (from, to) = ((*from).min(n), (*to).min(n));
+        let mut sung: Vec<f32> = line[from..to].iter().copied().filter(|v| !v.is_nan()).collect();
+        if sung.is_empty() || !pitch.is_finite() {
+            continue;
+        }
+        let by = (pitch - median(&mut sung)).clamp(-12.0, 12.0);
+        ratios[from..to].fill(2f32.powf(by / 12.0));
+        edges.extend([from, to]);
+    }
+    // Into and out of a pinned note inside a breath: eased over a few frames, not a jump.
+    let was = ratios.to_vec();
+    for e in edges {
+        if e < 2 || e + 2 > n || line[e - 1].is_nan() || line[e].is_nan() {
+            continue;
+        }
+        for i in e - 2..e + 2 {
+            let around = &was[i.saturating_sub(2)..(i + 3).min(n)];
+            ratios[i] = 2f32.powf(around.iter().map(|r| r.log2()).sum::<f32>() / around.len() as f32);
+        }
+    }
+}
+
 /// Pitch correction's shifter: `x` with each sung frame's pitch moved by `ratios`, in time
 /// with it. The sound itself is played a little faster or slower, and when that has run a
 /// pitch period ahead or behind, one period is skipped or repeated where the wave lines up
@@ -908,6 +1007,28 @@ mod tests {
         // A third below A is F#.
         let down = ratios(&f0, Interval::Steps(-2, key));
         assert!((down[20] - 2f32.powf(-3.0 / 12.0)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_tuned_line_is_cut_into_its_notes_and_a_note_can_be_pinned() {
+        // Half a second on A3, a short scoop, half a second on C4, a rest, then B3.
+        let hz = |m: f32| 440.0 * 2f32.powf((m - 69.0) / 12.0);
+        let mut f0 = vec![hz(57.1); 50];
+        f0.extend((0..4).map(|i| hz(58.0 + i as f32 * 0.4)));
+        f0.extend(vec![hz(60.2); 50]);
+        f0.extend(vec![0.0; 20]);
+        f0.extend(vec![hz(59.0); 40]);
+        let mut ratios = vec![1.0f32; f0.len()];
+        let notes = sung_notes(&f0, &ratios);
+        assert_eq!(notes.len(), 3, "{notes:?}");
+        assert_eq!((notes[0].from, notes[1].to, notes[2].from), (0, 104, 124));
+        assert!((notes[0].sung - 57.1).abs() < 0.05 && (notes[1].plays - 60.2).abs() < 0.05, "{notes:?}");
+        // The second note pinned to B3: it plays there, its neighbours stay.
+        pin_notes(&f0, &mut ratios, &[(notes[1].from, notes[1].to, 59.0)]);
+        let after = sung_notes(&f0, &ratios);
+        assert!((after.iter().find(|n| n.to == 104).unwrap().plays - 59.0).abs() < 0.05, "{after:?}");
+        assert!((after[0].plays - 57.1).abs() < 0.05 && (after.last().unwrap().plays - 59.0).abs() < 0.05, "{after:?}");
+        assert!(ratios[..40].iter().chain(&ratios[110..]).all(|r| *r == 1.0));
     }
 
     #[test]

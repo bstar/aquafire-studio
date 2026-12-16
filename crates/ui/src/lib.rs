@@ -34,6 +34,7 @@ mod stack;
 mod stage;
 mod strip;
 mod record;
+mod pitch;
 mod roll;
 mod songs;
 mod t3k;
@@ -524,6 +525,7 @@ pub struct App {
     roll: roll::State,
     /// The Tab view (a guitar track's tablature over the song area).
     tab: tab::State,
+    pitch: pitch::State,
     /// The tuner panel: open, its pitch reader (made when first opened), what it hears.
     tuner_open: bool,
     /// Under the Tuner button: where the panel hangs.
@@ -679,6 +681,7 @@ impl App {
             roll: roll::State::default(),
             rides_edit: false,
             tab: tab::State::default(),
+            pitch: pitch::State::default(),
             tuner_open: false,
             tuner_at: Pos2::new(640.0, 64.0),
             tuner: None,
@@ -2036,6 +2039,7 @@ impl App {
     fn tab_show(&mut self, track: Option<u32>) {
         if track.is_some() {
             self.roll.show(None);
+            self.pitch.show(None);
         }
         self.tab.show(track);
     }
@@ -2053,6 +2057,36 @@ impl App {
             match a {
                 tab::Action::Locate(bar) => self.quick(Command::Locate { bar: bar.into() }),
                 tab::Action::Close => self.tab.show(None),
+            }
+        }
+    }
+
+    /// The track the pitch editor shows: an audio track that is still there.
+    fn pitch_track(&self) -> Option<u32> {
+        let id = self.pitch.open?;
+        self.snap.song.as_deref()?.track(id).filter(|t| !t.is_midi()).map(|t| t.id)
+    }
+
+    fn pitch_draw(&mut self, ui: &mut egui::Ui, rect: Rect, track: u32) {
+        use std::hash::{Hash, Hasher};
+        let Some(song) = self.snap.song.clone() else { return };
+        let Some(tr) = song.track(track) else { return };
+        // What it sings is asked of the engine again when the tuning or the clips change.
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        format!("{:?}{:?}", tr.tune, tr.clips()).hash(&mut h);
+        let key = h.finish();
+        if self.pitch.data.as_ref().map(|d| d.0) != Some(key)
+            && let Ok(e) = self.engine.try_lock()
+        {
+            self.pitch.data = e.tune_view(track).map(|v| (key, v));
+        }
+        let t = self.theme;
+        let v = pitch::View { t: &t, song: &song, track: tr, color: lanes::track_color(&t, tr), play_s: self.play_s(), playing: self.transport.playing(), loop_bars: self.snap.loop_bars };
+        for a in pitch::draw(ui, rect, &v, &mut self.pitch) {
+            match a {
+                pitch::Action::Run(cmd) => self.quick(cmd),
+                pitch::Action::Locate(bar) => self.quick(Command::Locate { bar: bar.into() }),
+                pitch::Action::Close => self.pitch.show(None),
             }
         }
     }
@@ -2141,7 +2175,9 @@ impl App {
         if ctx.egui_wants_keyboard_input() {
             return;
         }
-        if let Some(id) = self.roll_track() {
+        if self.pitch_track().is_some() {
+            // Drawn with its keys in the song area.
+        } else if let Some(id) = self.roll_track() {
             // The editor's keys come first and are taken, so the lanes' don't also fire.
             self.roll_draw(None, ctx, id);
         } else if self.tab_track().is_some() {
@@ -3197,6 +3233,11 @@ impl App {
                                     strip::Action::Run(cmd) => track_acts.push(track::Action::Run(cmd)),
                                     strip::Action::Slow(cmd, label) => track_acts.push(track::Action::RunSlow(cmd, label)),
                                     strip::Action::Edit(on) => self.rides_edit = on,
+                                    strip::Action::Notes => {
+                                        self.roll.show(None);
+                                        self.tab.show(None);
+                                        self.pitch.show(Some(tr.id));
+                                    }
                                 }
                             }
                             ui.add_space(CARD_GAP);
@@ -3210,6 +3251,11 @@ impl App {
                                 strip::Action::Run(cmd) => track_acts.push(track::Action::Run(cmd)),
                                 strip::Action::Slow(cmd, label) => track_acts.push(track::Action::RunSlow(cmd, label)),
                                 strip::Action::Edit(on) => self.rides_edit = on,
+                                strip::Action::Notes => {
+                                    self.roll.show(None);
+                                    self.tab.show(None);
+                                    self.pitch.show(Some(tr.id));
+                                }
                             }
                         }
                         ui.add_space(CARD_GAP);
@@ -3409,6 +3455,7 @@ impl App {
                 keys::Action::Edit(id) => {
                     if id.is_some() {
                         self.tab.show(None);
+                        self.pitch.show(None);
                     }
                     self.roll.show(id)
                 }
@@ -3459,6 +3506,7 @@ impl App {
                 drums::Action::Edit(id) => {
                     if id.is_some() {
                         self.tab.show(None);
+                        self.pitch.show(None);
                     }
                     self.roll.show(id)
                 }
@@ -3633,7 +3681,9 @@ impl eframe::App for Shell {
         app.title_bar(ui, title);
         // The song area always shows the tracks the same way; the modes only change the
         // right-hand column.
-        if let Some(id) = app.roll_track() {
+        if let Some(id) = app.pitch_track() {
+            app.pitch_draw(&mut *ui, song_rect, id);
+        } else if let Some(id) = app.roll_track() {
             app.roll_draw(Some((&mut *ui, song_rect)), &ctx, id);
         } else if let Some(id) = app.tab_track() {
             app.tab_draw(Some((&mut *ui, song_rect)), &ctx, id);

@@ -671,6 +671,30 @@ pub enum Command {
         #[serde(default)]
         key: Option<String>,
     },
+    /// A note of a tuned track put where it is wanted by hand: what is sung from `from` to
+    /// `to` plays on `pitch` ("A3", "C#4 +20" for 20 cents above, or a MIDI number), moved
+    /// as one so its vibrato and slides stay. Without `pitch` the stretch goes back to what
+    /// the tuning decides (no `from` and `to`: every note set by hand does). The notes and
+    /// where they start and end: `tune_notes`.
+    SetTuneNote {
+        track: String,
+        #[serde(default)]
+        from: Option<Pos>,
+        #[serde(default)]
+        to: Option<Pos>,
+        #[serde(default)]
+        pitch: Option<String>,
+    },
+    /// Lists a tuned track's notes between `from` and `to` (the whole song without): where
+    /// each starts and ends, the pitch it was sung on, the pitch it plays on, what the
+    /// followed track sings there, and whether it was set by hand. Changes nothing.
+    TuneNotes {
+        track: String,
+        #[serde(default)]
+        from: Option<Pos>,
+        #[serde(default)]
+        to: Option<Pos>,
+    },
     /// Changes what a harmony track sings and sings it again from its track as it is now
     /// (so also: after a new take, with nothing else given). `steps`, `semitones`, `key`: the
     /// whole harmony. With `from` and `to`: only that stretch sings `steps`, or nothing with
@@ -1317,10 +1341,62 @@ fn yes() -> bool {
     true
 }
 
+/// What tuning heard in one source of a tuned track (its own file or a take) and decided.
+struct TuneLine {
+    /// Where the source's start sits in the song.
+    at_s: f64,
+    /// The pitch sung and the pitch the followed track sings, per pitch frame (Hz, 0: none).
+    f0: Vec<f32>,
+    guide: Vec<f32>,
+    /// How far each frame is moved, before any note set by hand.
+    auto: Vec<f32>,
+    report: an::harmony::Tuned,
+}
+
+impl TuneLine {
+    /// How far each frame is moved with `notes` set by hand.
+    fn ratios(&self, notes: &[aquafire_studio_model::harmony::TuneNote]) -> Vec<f32> {
+        let mut ratios = self.auto.clone();
+        let frame = |t: f64| ((t - self.at_s) / an::harmony::HOP_S).round().max(0.0) as usize;
+        let pins: Vec<(usize, usize, f32)> = notes.iter().map(|n| (frame(n.from_s), frame(n.to_s), n.pitch)).filter(|(a, b, _)| b > a).collect();
+        an::harmony::pin_notes(&self.f0, &mut ratios, &pins);
+        ratios
+    }
+}
+
+/// A tuned track's pitch for the pitch editor ([`Engine::tune_view`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TuneView {
+    pub lines: Vec<TuneViewLine>,
+    pub notes: Vec<TuneViewNote>,
+}
+
+/// One stretch a clip plays: MIDI pitch every 10 ms from `from_s` (NaN: nothing sung).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TuneViewLine {
+    pub from_s: f64,
+    pub sung: Vec<f32>,
+    pub plays: Vec<f32>,
+    /// The followed track, in the octave of the singing.
+    pub guide: Vec<f32>,
+}
+
+/// A sung note: where it is in the song, the pitch it was sung on and plays on, and what
+/// the followed track sings under it (in the singing's octave).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TuneViewNote {
+    pub from_s: f64,
+    pub to_s: f64,
+    pub sung: f32,
+    pub plays: f32,
+    pub guide: Option<f32>,
+    pub by_hand: bool,
+}
+
 impl Command {
     /// Transport and loop commands are not song edits: no undo entry.
     fn is_edit(&self) -> bool {
-        !matches!(self, Command::Locate { .. } | Command::Play | Command::Stop | Command::Arm { .. } | Command::Record | Command::ListenTake { .. } | Command::SetLoop { .. } | Command::LoopSection { .. } | Command::ClearLoop | Command::OpenSong { .. } | Command::NextSong | Command::PreviousSong | Command::NewAlbum { .. } | Command::RenameAlbum { .. } | Command::DeleteAlbum { .. } | Command::MoveSong { .. } | Command::ComparePart { .. } | Command::CompareKit { .. } | Command::KitFocus { .. } | Command::KitListen { .. } | Command::KitMark | Command::Bounce { .. } | Command::DrumChart { .. } | Command::CompareBars { .. } | Command::MatchKit { .. }) && !self.is_setting() && !self.is_tone()
+        !matches!(self, Command::Locate { .. } | Command::Play | Command::Stop | Command::Arm { .. } | Command::Record | Command::ListenTake { .. } | Command::SetLoop { .. } | Command::LoopSection { .. } | Command::ClearLoop | Command::OpenSong { .. } | Command::NextSong | Command::PreviousSong | Command::NewAlbum { .. } | Command::RenameAlbum { .. } | Command::DeleteAlbum { .. } | Command::MoveSong { .. } | Command::ComparePart { .. } | Command::CompareKit { .. } | Command::KitFocus { .. } | Command::KitListen { .. } | Command::KitMark | Command::Bounce { .. } | Command::DrumChart { .. } | Command::CompareBars { .. } | Command::MatchKit { .. } | Command::TuneNotes { .. }) && !self.is_setting() && !self.is_tone()
     }
     /// Guitar tone and rig commands: they need no song and are saved to the tone, not undone.
     pub fn is_tone(&self) -> bool {
@@ -1438,6 +1514,9 @@ pub struct Engine {
     /// Pitch-corrected copies of what tuned tracks play: by track, take (none: the track's
     /// file) and a key of the settings and audio they were made from.
     tuned: HashMap<(u32, Option<u32>, u64), Arc<Audio>>,
+    /// What the tuning heard and decided for each of those, before any note set by hand:
+    /// kept so moving a note does not listen to the whole take again.
+    tune_lines: HashMap<(u32, Option<u32>, u64), Arc<TuneLine>>,
     /// The track Record records onto.
     armed: Option<u32>,
     /// The track picked in the app: a MIDI keyboard plays it when it is a MIDI track.
@@ -1582,6 +1661,7 @@ impl Engine {
             comparing: false,
             takes: HashMap::new(),
             tuned: HashMap::new(),
+            tune_lines: HashMap::new(),
             armed: None,
             picked: None,
             tone_track: None,
@@ -2476,6 +2556,11 @@ impl Engine {
             && let Err(e) = s.save(dir) {
                 log::error!("saving after undo: {e}");
             }
+        // A tuned track's notes as they were: its corrected copy is made again if it went.
+        let tuned: Vec<u32> = self.song.iter().flat_map(|s| s.tracks.iter().filter(|t| t.tune.is_some()).map(|t| t.id)).collect();
+        for id in tuned {
+            let _ = self.retune(id);
+        }
         self.recompute_activity();
         self.publish();
         Some(c.label)
@@ -4062,6 +4147,8 @@ impl Engine {
             }
             Command::MergeTracks { tracks, name, keep_originals } => self.merge_tracks(tracks, name, *keep_originals)?,
             Command::Tune { track, on, to, amount, key } => self.tune(track, *on, to.as_deref(), *amount, key.as_deref())?,
+            Command::SetTuneNote { track, from, to, pitch } => self.set_tune_note(track, from.as_ref(), to.as_ref(), pitch.as_deref())?,
+            Command::TuneNotes { track, from, to } => self.tune_notes(track, from.as_ref(), to.as_ref())?,
             Command::Harmonize { track, steps, semitones, key, name, parallel } => self.harmonize(track, *steps, *semitones, key.as_deref(), name.as_deref(), !*parallel)?,
             Command::SetHarmony { track, steps, semitones, key, from, to, silent, whole, voice } => self.set_harmony(track, *steps, *semitones, key.as_deref(), from.as_ref(), to.as_ref(), *silent, *whole, *voice)?,
             Command::GroupTracks { tracks, group } => {
@@ -5455,6 +5542,7 @@ impl Engine {
         self.comparing = false;
         self.transport.set_loop(0, 0);
         self.tuned.clear();
+        self.tune_lines.clear();
         let tuned: Vec<u32> = self.song.iter().flat_map(|s| s.tracks.iter().filter(|t| t.tune.is_some()).map(|t| t.id)).collect();
         for id in tuned {
             let _ = self.retune(id);
@@ -5745,6 +5833,22 @@ impl Engine {
     /// copy is kept under, where the audio's start sits in the song, and the audio.
     fn tune_source(&self, t: &Track, src: Option<u32>) -> Option<(u64, f64, &Arc<Audio>)> {
         use std::hash::{Hash, Hasher};
+        let (base, at, audio) = self.tune_heard(t, src)?;
+        let notes = &t.tune.as_ref()?.notes;
+        if notes.is_empty() {
+            return Some((base, at, audio));
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        base.hash(&mut h);
+        for n in notes {
+            (n.from_s.to_bits(), n.to_s.to_bits(), n.pitch.to_bits()).hash(&mut h);
+        }
+        Some((h.finish(), at, audio))
+    }
+
+    /// The same without the notes set by hand: the key of what the tuning itself decided.
+    fn tune_heard(&self, t: &Track, src: Option<u32>) -> Option<(u64, f64, &Arc<Audio>)> {
+        use std::hash::{Hash, Hasher};
         let tune = t.tune.as_ref()?;
         let audio = match src {
             None => self.audio.get(&t.id),
@@ -5778,25 +5882,45 @@ impl Engine {
             Some(k) => Some(harmony::Key::parse(k).ok_or_else(|| Error::Invalid(format!("{k:?} is not a key: say it like \"A minor\" or \"F# major\"")))?),
             None => None,
         };
-        // The followed track as its clips play it, whether or not it is muted.
-        let mut alone = (*s).clone();
-        alone.tracks.iter_mut().for_each(|o| o.tune = if o.id == tune.to { None } else { o.tune.take() });
-        let guide = harmony::track_pitch(&self.line_of(&alone, tune.to)?, s.sample_rate);
-        if guide.iter().filter(|v| **v > 0.0).count() < 20 {
-            return Err(Error::Invalid(format!("nothing in {} is sung on a pitch", to.name)));
-        }
+        // The followed track as its clips play it, whether or not it is muted. Listened to
+        // only when a source has not been heard yet.
+        let mut guide: Option<Vec<f32>> = None;
         let (mut sung, mut followed, mut keyed, mut off) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
         for (src, k, at, audio) in todo {
-            let f0 = harmony::track_pitch(&an::to_mono(&audio.channels), audio.sample_rate);
-            let first = (at / harmony::HOP_S).round() as i64;
-            let there: Vec<f32> = (0..f0.len() as i64).map(|i| usize::try_from(first + i).ok().and_then(|j| guide.get(j)).copied().unwrap_or(0.0)).collect();
-            let (ratios, r) = harmony::tune_ratios(&f0, &there, key, tune.amount);
-            let n = f0.iter().filter(|v| **v > 0.0).count() as f32;
+            let base = self.tune_heard(t, src).map_or(k, |(b, ..)| b);
+            let line = match self.tune_lines.get(&(id, src, base)) {
+                Some(line) => line.clone(),
+                None => {
+                    if guide.is_none() {
+                        let mut alone = (*s).clone();
+                        alone.tracks.iter_mut().for_each(|o| o.tune = if o.id == tune.to { None } else { o.tune.take() });
+                        let g = harmony::track_pitch(&self.line_of(&alone, tune.to)?, s.sample_rate);
+                        if g.iter().filter(|v| **v > 0.0).count() < 20 {
+                            return Err(Error::Invalid(format!("nothing in {} is sung on a pitch", to.name)));
+                        }
+                        guide = Some(g);
+                    }
+                    let guide = guide.as_ref().unwrap();
+                    let f0 = harmony::track_pitch(&an::to_mono(&audio.channels), audio.sample_rate);
+                    let first = (at / harmony::HOP_S).round() as i64;
+                    let there: Vec<f32> = (0..f0.len() as i64).map(|i| usize::try_from(first + i).ok().and_then(|j| guide.get(j)).copied().unwrap_or(0.0)).collect();
+                    let (auto, report) = harmony::tune_ratios(&f0, &there, key, tune.amount);
+                    let line = Arc::new(TuneLine { at_s: at, f0, guide: there, auto, report });
+                    self.tune_lines.retain(|(i, sr, _), _| !(*i == id && *sr == src));
+                    self.tune_lines.insert((id, src, base), line.clone());
+                    line
+                }
+            };
+            let r = line.report;
+            let n = line.f0.iter().filter(|v| **v > 0.0).count() as f32;
             sung += n;
             followed += n * r.followed;
             keyed += n * r.keyed;
             off += n * (r.followed + r.keyed) * r.off_cents;
-            let channels = audio.channels.iter().map(|ch| harmony::retune(ch, audio.sample_rate, &f0, &ratios)).collect();
+            let ratios = line.ratios(&tune.notes);
+            let channels = audio.channels.iter().map(|ch| harmony::retune(ch, audio.sample_rate, &line.f0, &ratios)).collect();
+            // One corrected copy of each source: the one its notes are now.
+            self.tuned.retain(|(i, sr, _), _| !(*i == id && *sr == src));
             self.tuned.insert((id, src, k), Arc::new(Audio { sample_rate: audio.sample_rate, channels }));
         }
         if sung == 0.0 {
@@ -5867,7 +5991,7 @@ impl Engine {
             Some(k) => Some(an::harmony::Key::parse(k).ok_or_else(|| Error::Invalid(format!("{k:?} is not a key: say it like \"A minor\" or \"F# major\"")))?.name()),
             None => t.tune.as_ref().and_then(|n| n.key.clone()),
         };
-        let tune = aquafire_studio_model::harmony::Tune { to, amount, key };
+        let tune = aquafire_studio_model::harmony::Tune { to, amount, key, notes: t.tune.as_ref().map(|n| n.notes.clone()).unwrap_or_default() };
         let what = tune.describe(&s.track(to).unwrap().name);
         let before = self.song.clone();
         self.edit(|song| {
@@ -5881,6 +6005,145 @@ impl Engine {
                 Err(e)
             }
         }
+    }
+
+    /// [`Command::SetTuneNote`].
+    fn set_tune_note(&mut self, track: &str, from: Option<&Pos>, to: Option<&Pos>, pitch: Option<&str>) -> Result<String, Error> {
+        use aquafire_studio_model::harmony::{parse_pitch, pitch_text};
+        if self.rec.is_some() {
+            return Err(Error::Invalid("stop recording first".into()));
+        }
+        let s = self.song.clone().ok_or(Error::NoSong)?;
+        let id = Self::find_track(&s, track)?;
+        let t = s.track(id).unwrap();
+        if t.tune.is_none() {
+            return Err(Error::Invalid(format!("{} is not tuned: turn its tuning on first (tune)", t.name)));
+        }
+        let pitch = match pitch {
+            Some(p) => Some(parse_pitch(p).ok_or_else(|| Error::Invalid(format!("{p:?} is not a pitch: say it like \"A3\", \"C#4 +20\" or a MIDI number")))?),
+            None => None,
+        };
+        let (a, b) = match (from, to) {
+            (Some(a), Some(b)) => (resolve_pos(&s, a).map_err(Error::Invalid)?, resolve_pos(&s, b).map_err(Error::Invalid)?),
+            (None, None) if pitch.is_none() => (0.0, s.length_s),
+            _ => return Err(Error::Invalid("say where the note is: from and to".into())),
+        };
+        if b <= a {
+            return Err(Error::Invalid("the note's end has to be after its start".into()));
+        }
+        let before = self.song.clone();
+        self.edit(|song| {
+            song.track_mut(id).unwrap().tune.as_mut().unwrap().pin(a, b, pitch);
+            Ok(())
+        })?;
+        if let Err(e) = self.retune(id) {
+            self.song = before;
+            return Err(e);
+        }
+        let span = format!("bars {:.2} to {:.2}", s.s_to_bar(a), s.s_to_bar(b));
+        Ok(match pitch {
+            Some(p) => format!("{} sings {} over {span}", t.name, pitch_text(p)),
+            None if from.is_none() => format!("{} has no notes set by hand any more", t.name),
+            None => format!("{} is tuned as before over {span}", t.name),
+        })
+    }
+
+    /// [`Command::TuneNotes`].
+    fn tune_notes(&self, track: &str, from: Option<&Pos>, to: Option<&Pos>) -> Result<String, Error> {
+        use aquafire_studio_model::harmony::pitch_text;
+        let s = self.song.as_ref().ok_or(Error::NoSong)?;
+        let id = Self::find_track(s, track)?;
+        let t = s.track(id).unwrap();
+        let view = self.tune_view(id).ok_or_else(|| Error::Invalid(format!("{} is not tuned: turn its tuning on first (tune)", t.name)))?;
+        let a = from.map(|p| resolve_pos(s, p).map_err(Error::Invalid)).transpose()?.unwrap_or(0.0);
+        let b = to.map(|p| resolve_pos(s, p).map_err(Error::Invalid)).transpose()?.unwrap_or(f64::MAX);
+        let notes: Vec<&TuneViewNote> = view.notes.iter().filter(|n| n.to_s > a && n.from_s < b).collect();
+        if notes.is_empty() {
+            return Ok(format!("{} sings no notes there", t.name));
+        }
+        let mut out = format!("{}: {} notes (bars from–to: sung → plays; what {} sings there)\n", t.name, notes.len(), s.track(t.tune.as_ref().unwrap().to).map_or("the followed track", |o| o.name.as_str()));
+        for n in notes {
+            out.push_str(&format!("{:.3}–{:.3}: {} → {}{}{}\n", s.s_to_bar(n.from_s), s.s_to_bar(n.to_s), pitch_text(n.sung), pitch_text(n.plays), n.guide.map(|g| format!("; {}", pitch_text(g.round()))).unwrap_or_default(), if n.by_hand { " (set by hand)" } else { "" }));
+        }
+        Ok(out)
+    }
+
+    /// A tuned track's pitch as the pitch editor shows it: what was sung, what plays and
+    /// what the followed track sings, for each stretch its clips play, and its notes.
+    /// `None` when the track is not tuned or its tuning has not been worked out.
+    pub fn tune_view(&self, id: u32) -> Option<TuneView> {
+        use an::harmony;
+        let s = self.song.as_ref()?;
+        let t = s.track(id)?;
+        let tune = t.tune.as_ref()?;
+        let midi = |hz: f32| if hz > 0.0 { 69.0 + 12.0 * (hz / 440.0).log2() } else { f32::NAN };
+        let mut view = TuneView::default();
+        let mut sources: Vec<Option<u32>> = Vec::new();
+        for c in t.clips() {
+            if !sources.contains(&c.take) {
+                sources.push(c.take);
+            }
+        }
+        for src in sources {
+            let (base, ..) = self.tune_heard(t, src)?;
+            let line = self.tune_lines.get(&(id, src, base))?;
+            let ratios = line.ratios(&tune.notes);
+            let sung: Vec<f32> = line.f0.iter().map(|hz| midi(*hz)).collect();
+            let plays: Vec<f32> = sung.iter().zip(&ratios).map(|(m, r)| m + 12.0 * r.max(1e-3).log2()).collect();
+            // The followed track in the octave the singing is in.
+            let mut octave = 0.0f32;
+            let guide: Vec<f32> = line
+                .guide
+                .iter()
+                .zip(&plays)
+                .map(|(hz, p)| {
+                    let g = midi(*hz);
+                    if !g.is_nan() && !p.is_nan() {
+                        octave = 12.0 * ((p - g) / 12.0).round();
+                    }
+                    g + octave
+                })
+                .collect();
+            let middle = |of: &[f32]| {
+                let mut v: Vec<f32> = of.iter().copied().filter(|v| !v.is_nan()).collect();
+                v.sort_by(f32::total_cmp);
+                v.get(v.len() / 2).copied()
+            };
+            // The notes, cut too where a note set by hand starts or ends inside one.
+            let frame = |t: f64| ((t - line.at_s) / harmony::HOP_S).round().max(0.0) as usize;
+            let mut cuts: Vec<usize> = tune.notes.iter().flat_map(|p| [frame(p.from_s), frame(p.to_s)]).collect();
+            cuts.sort_unstable();
+            let mut notes: Vec<(usize, usize)> = Vec::new();
+            for n in harmony::sung_notes(&line.f0, &ratios) {
+                let mut from = n.from;
+                for c in cuts.iter().filter(|c| **c >= n.from + 3 && **c + 3 <= n.to) {
+                    if *c > from {
+                        notes.push((from, *c));
+                        from = *c;
+                    }
+                }
+                notes.push((from, n.to));
+            }
+            let at = |i: usize| line.at_s + i as f64 * harmony::HOP_S;
+            for c in t.clips().iter().filter(|c| c.take == src) {
+                let (from_s, to_s) = (c.start_s, c.start_s + c.len_s);
+                let (a, b) = ((((from_s - line.at_s) / harmony::HOP_S).ceil().max(0.0) as usize).min(sung.len()), (((to_s - line.at_s) / harmony::HOP_S).floor().max(0.0) as usize).min(sung.len()));
+                if b <= a {
+                    continue;
+                }
+                for (from, to) in notes.iter().filter(|n| n.0 < b && n.1 > a) {
+                    let (i, j) = ((*from).max(a), (*to).min(b));
+                    let (Some(was), Some(now)) = (middle(&sung[i..j]), middle(&plays[i..j])) else { continue };
+                    let there = guide[i..j].iter().filter(|v| !v.is_nan()).count();
+                    let (from_s, to_s) = (at(i), at(j));
+                    let by_hand = tune.notes.iter().any(|p| p.from_s < to_s - 0.015 && p.to_s > from_s + 0.015);
+                    view.notes.push(TuneViewNote { from_s, to_s, sung: was, plays: now, guide: middle(&guide[i..j]).filter(|_| there * 3 >= j - i), by_hand });
+                }
+                view.lines.push(TuneViewLine { from_s: at(a), sung: sung[a..b].to_vec(), plays: plays[a..b].to_vec(), guide: guide[a..b].to_vec() });
+            }
+        }
+        view.notes.sort_by(|a, b| a.from_s.total_cmp(&b.from_s));
+        Some(view)
     }
 
     /// The harmony `h` sung from its track as it is now, written to a new file in the song's
@@ -7378,6 +7641,34 @@ mod tests {
         e.undo().unwrap();
         e.undo().unwrap();
         assert!((pitch(&e) - 220.0).abs() < 0.7, "{}", pitch(&e));
+        // One held note, played on the A. Its second half set by hand to B: two notes, the
+        // second where it was put, and the first as it was. Undo and it is one again.
+        let notes = |e: &Engine| e.tune_view(0).unwrap().notes;
+        assert_eq!(notes(&e).len(), 1);
+        assert!((notes(&e)[0].sung - 57.35).abs() < 0.03 && (notes(&e)[0].plays - 57.0).abs() < 0.03 && !notes(&e)[0].by_hand, "{:?}", notes(&e));
+        let note = |from: Option<&str>, to: Option<&str>, pitch: Option<&str>| Command::SetTuneNote { track: "vox".into(), from: from.map(|p| Pos::At(p.into())), to: to.map(|p| Pos::At(p.into())), pitch: pitch.map(String::from) };
+        assert!(e.execute(note(Some("1s"), None, Some("B3")), Who::You).is_err());
+        assert!(e.execute(note(Some("1s"), Some("2s"), Some("H3")), Who::You).is_err());
+        assert_eq!(e.execute(note(Some("1s"), Some("2s"), Some("B3")), Who::You).unwrap(), "Vox sings B3 over bars 1.50 to 2.00");
+        let now = notes(&e);
+        assert_eq!(now.len(), 2, "{now:?}");
+        assert!((now[0].plays - 57.0).abs() < 0.03 && !now[0].by_hand && (now[1].plays - 59.0).abs() < 0.03 && now[1].by_hand && (now[1].from_s - 1.0).abs() < 0.04, "{now:?}");
+        assert!(e.summary().unwrap().tracks[0].contains("tuned 100% to Lead stem, 1 note set by hand"));
+        let listed = e.execute(Command::TuneNotes { track: "vox".into(), from: None, to: None }, Who::You).unwrap();
+        assert!(listed.starts_with("Vox: 2 notes") && listed.contains("A3 +35 → B3; A3 (set by hand)"), "{listed}");
+        // What plays there is the B.
+        let late = |e: &Engine| {
+            let line = e.line_of(&e.song().unwrap(), 0).unwrap();
+            let mut late: Vec<f32> = an::harmony::track_pitch(&line[60_000..], 48_000).into_iter().filter(|v| *v > 0.0).collect();
+            late.sort_by(f32::total_cmp);
+            late[late.len() / 2]
+        };
+        assert!((late(&e) - 246.94).abs() < 1.0, "{}", late(&e));
+        assert_eq!(e.execute(note(None, None, None), Who::You).unwrap(), "Vox has no notes set by hand any more");
+        assert_eq!(notes(&e).len(), 1);
+        e.undo().unwrap();
+        assert_eq!(notes(&e).len(), 2);
+        assert!((late(&e) - 246.94).abs() < 1.0, "{}", late(&e));
         let _ = std::fs::remove_dir_all(dir);
     }
 
