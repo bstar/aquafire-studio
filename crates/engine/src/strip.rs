@@ -81,6 +81,7 @@ pub struct Params {
     /// How wide the track is made, 0 to 1.
     pub spread: f32,
     pub echo: Option<DelayParams>,
+    pub deess: Option<aquafire_studio_model::strip::DeEss>,
 }
 
 impl Params {
@@ -88,7 +89,7 @@ impl Params {
         let group = c.group.as_ref().map(|g| StageParams::of(&g.tape, &g.eq, &g.comp, sample_rate)).unwrap_or_default();
         let own = StageParams::of(&c.tape, &c.eq, &c.post.comp, sample_rate);
         let send = c.post.send.as_ref().map(|(send, r)| SendParams { kind: r.kind.index(), decay_s: r.decay_s, pre_ms: r.predelay_ms, tone: r.tone, gain: send * 10f32.powf(r.level_db / 20.0) });
-        Params { stages: [group, own], send, spread: c.post.spread, echo: c.post.echo.as_ref().map(|(e, bpm)| crate::eq::echo_params(e, *bpm, sample_rate)) }
+        Params { stages: [group, own], send, spread: c.post.spread, echo: c.post.echo.as_ref().map(|(e, bpm)| crate::eq::echo_params(e, *bpm, sample_rate)), deess: c.post.deess }
     }
 }
 
@@ -206,6 +207,7 @@ pub(crate) struct StripRun {
     verb: SendReverb,
     verb_set: Option<SendParams>,
     spread: crate::eq::Spread,
+    deess: crate::eq::DeEsser,
     echo: Delay,
     /// The echo ran on the last block.
     echoing: bool,
@@ -230,6 +232,7 @@ impl StripRun {
         }
         self.echo.clear();
         self.echoing = false;
+        self.deess.clear();
     }
 
     /// How many frames late the tape machines in the path bring the audio out.
@@ -248,6 +251,9 @@ impl StripRun {
                 Some(false) => self.w = self.w.min(0.0),
                 None => {}
             }
+        }
+        if let Some(d) = &p.deess {
+            self.deess.run(d, self.sample_rate, l, Some(&mut *r));
         }
         match &p.echo {
             Some(e) => {
@@ -345,7 +351,7 @@ pub(crate) struct StripLive {
 
 impl StripLive {
     pub fn new(sample_rate: u32) -> StripLive {
-        let run = StripRun { stages: [StageRun::new(sample_rate), StageRun::new(sample_rate)], verb: SendReverb::new(sample_rate as f32, 0, 1.0, 0.0, 0.5, 0.0), spread: crate::eq::Spread::new(sample_rate), echo: Delay::new(sample_rate as f32), echoing: false, verb_set: None, w: 0.0, epoch: 0, sample_rate };
+        let run = StripRun { stages: [StageRun::new(sample_rate), StageRun::new(sample_rate)], verb: SendReverb::new(sample_rate as f32, 0, 1.0, 0.0, 0.5, 0.0), spread: crate::eq::Spread::new(sample_rate), echo: Delay::new(sample_rate as f32), echoing: false, deess: Default::default(), verb_set: None, w: 0.0, epoch: 0, sample_rate };
         StripLive { run: Arc::new(LiveStrip { slot: Mutex::new(run) }), building: [None, None], has: [false; 2], failed: false, sample_rate, epoch: 0, live: false, leaving: None, used: Instant::now() }
     }
 
@@ -451,7 +457,7 @@ mod tests {
             group: Some(Stage { tape: Tape::default(), eq: eq(800.0, 6.0), comp }),
             tape: Tape::default(),
             eq: eq(3000.0, -9.0),
-            post: Post { comp, send: Some((0.5, Reverb::default().clamped())), spread: 0.0, echo: None },
+            post: Post { comp, send: Some((0.5, Reverb::default().clamped())), spread: 0.0, echo: None, deess: None },
         };
         let want = crate::eq::run(&src, &chain);
         assert_eq!(want.channels.len(), 2);

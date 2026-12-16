@@ -38,6 +38,37 @@ pub struct Strip {
     /// and the reverb send); `None` is none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub echo: Option<Echo>,
+    /// Turns the track's "s" and "sh" sounds down (after its compressor, before the echo);
+    /// `None` is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deess: Option<DeEss>,
+}
+
+/// A de-esser: only the top of the sound is turned down, and only while it is most of the
+/// sound, as in an "s"; so it does not depend on how loud the track is.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeEss {
+    /// Where the top starts, Hz (3000 to 10000).
+    pub freq_hz: f32,
+    /// The most it is turned down, dB (1 to 18).
+    pub amount_db: f32,
+}
+
+impl Default for DeEss {
+    fn default() -> DeEss {
+        DeEss { freq_hz: 6000.0, amount_db: 8.0 }
+    }
+}
+
+impl DeEss {
+    pub fn clamped(mut self) -> DeEss {
+        let d = DeEss::default();
+        let ok = |v: f32, d: f32| if v.is_finite() { v } else { d };
+        self.freq_hz = ok(self.freq_hz, d.freq_hz).clamp(3000.0, 10_000.0);
+        self.amount_db = ok(self.amount_db, d.amount_db).clamp(1.0, 18.0);
+        self
+    }
 }
 
 /// A track's echo: one voice in the middle, repeating in time with the song.
@@ -116,6 +147,7 @@ impl Strip {
         self.rides = out;
         self.send_db = self.send_db.filter(|v| v.is_finite()).map(|v| v.clamp(-40.0, 6.0));
         self.echo = self.echo.map(Echo::clamped);
+        self.deess = self.deess.map(DeEss::clamped);
         self.spread = if self.spread.is_finite() { self.spread.clamp(0.0, 1.0) } else { 0.0 };
     }
 

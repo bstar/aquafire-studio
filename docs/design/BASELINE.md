@@ -201,6 +201,18 @@ The UI must follow this document closely through the early milestones. Change it
 
 ## Changes made while building
 
+- **2026-12-15: a de-esser on a track.** A compressed, bright vocal has "s" and "sh" sounds that stand out, and there
+  was nothing to turn them down but an EQ cut, which dulls every word.
+  - **De-esser card** on a track's Sound tab, under Compressor (audio tracks): an on button, **Amount** (the most
+    it turns down, 1 to 18 dB, 8 at first) and **From** (where the top starts, 3 to 10 kHz, 6 at first). The card's
+    title line reads "up to 8 dB off above 6.0 kHz".
+  - **How it works**: the sound is split in two at From (the halves add back up exactly). The top is turned down
+    while it is most of the sound (from 14 dB under the whole sound, fully at 4 dB under), which an "s" is and a
+    vowel is not. It compares the top with the whole, so there is no threshold and the track's level does not matter.
+  - **Order**: tape, EQ, compressor, de-esser, echo, spread, reverb send, fader. Heard while the song plays, and
+    in the render and bounce alike.
+  - **Control:** `set_de_esser` (`track`, `amount_db`, `freq_hz`, `on`); the song summary's track line says
+    "de-esser 8 dB above 6.0 kHz".
 - **2026-12-15: a harmony is a second voice.** A harmony was the line copied a fixed number of scale steps away: the same voice at the same instant, out of tune wherever the line was, and wrong wherever the chord did not hold that note.
   - **It now sings as a second singer would.** Each held note takes the note the song's chord has: a third above becomes a fourth where the third is not in the chord and the fourth is, and it stays on the note it already sings when it can. Its notes are sung in tune even where the line is off. It comes in 11 to 29 ms after the line, never by the same amount, its pitch drifts a few cents, and the voice itself is a little lighter (above) or darker (below) than the line's.
   - **Harmony card:** **A second voice · An exact copy**. New harmonies are a second voice; ones made before are an exact copy until changed.

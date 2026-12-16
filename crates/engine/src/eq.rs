@@ -9,7 +9,7 @@
 use crate::render::RenderTrack;
 use aquafire_studio_devices::dsp;
 use aquafire_studio_devices::fx::{Delay, DelayParams};
-use aquafire_studio_model::strip::Echo;
+use aquafire_studio_model::strip::{DeEss, Echo};
 use aquafire_studio_model::{Compressor, Eq, Reverb, Song, Tape, Track};
 use aquafire_studio_project::Audio;
 use std::collections::HashMap;
@@ -89,6 +89,55 @@ pub struct Post {
     pub spread: f32,
     /// The track's echo and the song's tempo (before the spread).
     pub echo: Option<(Echo, f64)>,
+    /// The de-esser (after the compressor, before the echo).
+    pub deess: Option<DeEss>,
+}
+
+/// A de-esser's state. The sound is split in two at the de-esser's frequency (the two
+/// halves add up to the sound exactly); the top is turned down while it is most of the
+/// sound, which is what an "s" is and a sung vowel is not.
+#[derive(Debug, Clone, Default)]
+pub struct DeEsser {
+    low: [[f32; 2]; 2],
+    top: f32,
+    all: f32,
+    down_db: f32,
+}
+
+impl DeEsser {
+    pub fn clear(&mut self) {
+        *self = DeEsser::default();
+    }
+
+    /// In place; `r` for a second channel. Realtime-safe.
+    pub fn run(&mut self, p: &DeEss, sample_rate: u32, l: &mut [f32], mut r: Option<&mut [f32]>) {
+        let sr = sample_rate.max(8_000) as f32;
+        let a = 1.0 - (-std::f32::consts::TAU * p.freq_hz / sr).exp();
+        let coef = |ms: f32| 1.0 - (-1.0 / (ms * 0.001 * sr)).exp();
+        let (rise, fall, quick, slow) = (coef(0.5), coef(30.0), coef(2.0), coef(50.0));
+        for i in 0..l.len() {
+            let x = [l[i], r.as_ref().map_or(l[i], |r| r[i])];
+            let mut top = [0.0f32; 2];
+            for c in 0..2 {
+                self.low[c][0] += a * (x[c] - self.low[c][0]);
+                self.low[c][1] += a * (self.low[c][0] - self.low[c][1]);
+                top[c] = x[c] - self.low[c][1];
+            }
+            let (t, m) = (((top[0] + top[1]) * 0.5).abs(), ((x[0] + x[1]) * 0.5).abs());
+            self.top += if t > self.top { rise } else { fall } * (t - self.top);
+            self.all += if m > self.all { rise } else { fall } * (m - self.all);
+            // How much of the sound is its top, dB: an "s" is near 0, a vowel far under.
+            let share = if self.top > 1e-4 { 20.0 * (self.top / self.all.max(1e-6)).log10() } else { -60.0 };
+            let k = ((share + 14.0) / 10.0).clamp(0.0, 1.0);
+            let want = p.amount_db * k * k * (3.0 - 2.0 * k);
+            self.down_db += if want > self.down_db { quick } else { slow } * (want - self.down_db);
+            let g = 10f32.powf(-self.down_db / 20.0);
+            l[i] = self.low[0][1] + top[0] * g;
+            if let Some(r) = r.as_mut() {
+                r[i] = self.low[1][1] + top[1] * g;
+            }
+        }
+    }
 }
 
 /// An echo as the delay line takes it.
@@ -137,11 +186,11 @@ impl Spread {
 
 impl Post {
     pub fn of(song: &Song, t: &Track) -> Post {
-        Post { comp: t.strip.comp, send: t.strip.send_db.map(|db| (10f32.powf(db / 20.0), song.reverb.clamped())), spread: t.strip.spread.clamp(0.0, 1.0), echo: t.strip.echo.map(|e| (e.clamped(), song.bpm)) }
+        Post { comp: t.strip.comp, send: t.strip.send_db.map(|db| (10f32.powf(db / 20.0), song.reverb.clamped())), spread: t.strip.spread.clamp(0.0, 1.0), echo: t.strip.echo.map(|e| (e.clamped(), song.bpm)), deess: t.strip.deess.map(DeEss::clamped) }
     }
 
     pub fn active(&self) -> bool {
-        self.comp.on || self.send.is_some() || self.spread > 0.0 || self.echo.is_some()
+        self.comp.on || self.send.is_some() || self.spread > 0.0 || self.echo.is_some() || self.deess.is_some()
     }
 
     fn key(&self) -> u64 {
@@ -162,6 +211,9 @@ impl Post {
         if let Some((e, bpm)) = &self.echo {
             ("echo", e.beats.to_bits(), e.feedback.to_bits(), e.level_db.to_bits(), e.high_cut_hz.to_bits(), bpm.to_bits()).hash(&mut h);
         }
+        if let Some(d) = &self.deess {
+            ("deess", d.freq_hz.to_bits(), d.amount_db.to_bits()).hash(&mut h);
+        }
         if self.active() { h.finish() | 1 } else { 0 }
     }
 
@@ -173,6 +225,10 @@ impl Post {
         }
         if self.comp.on {
             crate::master::compress(&self.comp, sample_rate, channels);
+        }
+        if let Some(d) = &self.deess {
+            let (a, b) = channels.split_at_mut(1);
+            DeEsser::default().run(d, sample_rate, &mut a[0], b.first_mut().map(|r| r.as_mut_slice()));
         }
         if let Some((e, bpm)) = &self.echo {
             let p = echo_params(e, *bpm, sample_rate);
@@ -393,6 +449,28 @@ mod tests {
     }
 
     #[test]
+    fn a_de_esser_turns_down_an_s_and_leaves_a_vowel() {
+        let sr = 48_000;
+        let tone = |hz: f32, n: usize| -> Vec<f32> { (0..n).map(|i| (std::f32::consts::TAU * hz * i as f32 / sr as f32).sin() * 0.3).collect() };
+        let level = |x: &[f32]| (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt();
+        let post = Post { deess: Some(DeEss { freq_hz: 6000.0, amount_db: 10.0 }), ..Default::default() };
+        assert!(post.active() && post.key() != Post::default().key());
+        // A vowel (low) goes through as it was; an "s" (high) comes out about 10 dB down.
+        let mut vowel = vec![tone(300.0, 24_000)];
+        post.run(sr, &mut vowel);
+        assert!((level(&vowel[0][12_000..]) / level(&tone(300.0, 12_000)) - 1.0).abs() < 0.02);
+        let mut ess = vec![tone(9000.0, 24_000), tone(9000.0, 24_000)];
+        post.run(sr, &mut ess);
+        let down = 20.0 * (level(&ess[0][12_000..]) / level(&tone(9000.0, 12_000))).log10();
+        assert!((-10.5..-6.0).contains(&down) && ess[0] == ess[1], "{down}");
+        // A vowel with an "s" far under it is a vowel still.
+        let mut both = vec![tone(300.0, 24_000).iter().zip(tone(9000.0, 24_000)).map(|(a, b)| a + b * 0.05).collect::<Vec<f32>>()];
+        let before = both[0].clone();
+        post.run(sr, &mut both);
+        assert!(both[0][12_000..].iter().zip(&before[12_000..]).all(|(a, b)| (a - b).abs() < 2e-3));
+    }
+
+    #[test]
     fn an_echo_repeats_a_track_in_time_with_the_song() {
         // One click; an eighth at 120 BPM is a quarter of a second.
         let mut ch = vec![vec![0.0f32; 48_000]];
@@ -421,9 +499,9 @@ mod tests {
         assert!(l.iter().zip(&r).zip(&mono).all(|((a, b), m)| ((a + b) * 0.5 - m).abs() < 1e-5), "left plus right is the sound as it was");
         // In the strip: one channel becomes two, and no spread leaves it alone.
         let mut ch = vec![mono.clone()];
-        Post { comp: Compressor::default(), send: None, spread: 0.5, echo: None }.run(48_000, &mut ch);
+        Post { comp: Compressor::default(), send: None, spread: 0.5, echo: None, deess: None }.run(48_000, &mut ch);
         assert_eq!(ch.len(), 2);
-        assert!(!Post { comp: Compressor::default(), send: None, spread: 0.0, echo: None }.active());
+        assert!(!Post { comp: Compressor::default(), send: None, spread: 0.0, echo: None, deess: None }.active());
     }
 
     #[test]
@@ -433,7 +511,7 @@ mod tests {
             let (decay_s, predelay_ms) = kind.defaults();
             let mut dry = noise(sr * 2).iter().map(|v| v * 0.25).collect::<Vec<_>>();
             dry.extend(vec![0.0; sr]);
-            let post = Post { comp: Compressor::default(), spread: 0.0, echo: None, send: Some((1.0, Reverb { kind, decay_s, predelay_ms, ..Default::default() })) };
+            let post = Post { comp: Compressor::default(), spread: 0.0, echo: None, deess: None, send: Some((1.0, Reverb { kind, decay_s, predelay_ms, ..Default::default() })) };
             let mut ch = vec![dry.clone()];
             post.run(sr as u32, &mut ch);
             assert_eq!(ch.len(), 2, "the reverb is stereo");
@@ -455,7 +533,7 @@ mod tests {
     #[test]
     fn the_compressor_turns_loud_parts_down_and_leaves_quiet_ones() {
         let tone = |a: f32| (0..48_000).map(|i| (i as f32 * 0.06).sin() * a).collect::<Vec<f32>>();
-        let post = Post { comp: Compressor { on: true, threshold_db: -20.0, ratio: 4.0, ..Default::default() }, send: None, spread: 0.0, echo: None };
+        let post = Post { comp: Compressor { on: true, threshold_db: -20.0, ratio: 4.0, ..Default::default() }, send: None, spread: 0.0, echo: None, deess: None };
         let (mut loud, mut quiet) = (vec![tone(0.5)], vec![tone(0.02), tone(0.02)]);
         post.run(48_000, &mut loud);
         post.run(48_000, &mut quiet);

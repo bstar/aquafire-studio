@@ -110,6 +110,52 @@ pub fn cards(ui: &mut Ui, v: &View, sound: bool) -> Vec<Action> {
         ui.add_space(crate::CARD_GAP);
     }
 
+    // ── De-esser ──
+    let deess = tr.strip.deess;
+    if sound && !tr.is_midi() {
+        card(ui, t, |ui| {
+            ui.horizontal(|ui| {
+                widgets::card_fold(ui, t, "De-esser", deess.is_some());
+                let text = match deess {
+                    Some(d) => format!("up to {:.0} dB off above {:.1} kHz", d.amount_db, d.freq_hz / 1000.0),
+                    None => "off".into(),
+                };
+                ui.label(RichText::new(text).font(fonts::ui(12.0)).color(t.dim));
+            });
+            if widgets::folded(ui) {
+                return;
+            }
+            let set = |on: Option<bool>| Command::SetDeEsser { track: name.clone(), on, freq_hz: None, amount_db: None };
+            let d = deess.unwrap_or_default();
+            let color = if deess.is_some() { v.color } else { t.dim };
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                ui.vertical(|ui| {
+                    ui.add_space(34.0);
+                    if widgets::fl_button(ui, t, "De-esser", Some(deess.is_some()), if deess.is_some() { crate::fl::Face::On } else { crate::fl::Face::Up }, 24.0).on_hover_text("Turn the \"s\" and \"sh\" sounds down, and nothing else").clicked() {
+                        out.push(Action::Run(set(Some(deess.is_none()))));
+                    }
+                });
+                if let Some(x) = knob(ui, t, "Amount", d.amount_db, 1.0, 18.0, 8.0, &format!("{:.1} dB", d.amount_db), color) {
+                    let mut cmd = set(None);
+                    if let Command::SetDeEsser { amount_db, .. } = &mut cmd {
+                        *amount_db = Some((x * 2.0).round() / 2.0);
+                    }
+                    out.push(Action::Run(cmd));
+                }
+                if let Some(x) = knob(ui, t, "From", d.freq_hz, 3000.0, 10_000.0, 6000.0, &format!("{:.1} kHz", d.freq_hz / 1000.0), color) {
+                    let mut cmd = set(None);
+                    if let Command::SetDeEsser { freq_hz, .. } = &mut cmd {
+                        *freq_hz = Some((x / 100.0).round() * 100.0);
+                    }
+                    out.push(Action::Run(cmd));
+                }
+            });
+            dim(ui, t, "After the compressor. Only the top of the sound is turned down, and only while an \"s\" is most of what is heard; vowels pass as they are.");
+        });
+        ui.add_space(crate::CARD_GAP);
+    }
+
     // ── Level: the track's fader, pan and spread ──
     // A keyboard or drum track's sound is shaped in one place: these show in Sound too.
     let in_sound = sound;
