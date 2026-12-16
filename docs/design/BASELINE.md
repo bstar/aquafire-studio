@@ -201,6 +201,14 @@ The UI must follow this document closely through the early milestones. Change it
 
 ## Changes made while building
 
+- **2026-12-15: tuning corrects a wrong note, not only a flat one.** A sung note more than three quarters of a
+  semitone from the reference's note was taken for another note and tuned to the nearest note of the scale: a
+  note sung a step off stayed a step off, in tune.
+  - **The reference's note wins where it is held**: a note the reference holds under most (60%) of a sung note is
+    the note it goes to, up to four semitones away. Sung a little early or late (the reference's note half beside
+    it), the same up to two and a half semitones. Otherwise as before: the nearest of the reference's notes there,
+    then the key or the reference's own scale.
+  - **Control:** nothing new; `tune` again (or loading the song) tunes with it.
 - **2026-12-15: a de-esser on a track.** A compressed, bright vocal has "s" and "sh" sounds that stand out, and there
   was nothing to turn them down but an EQ cut, which dulls every word.
   - **De-esser card** on a track's Sound tab, under Compressor (audio tracks): an on button, **Amount** (the most

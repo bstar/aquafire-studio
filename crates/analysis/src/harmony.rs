@@ -321,8 +321,9 @@ fn centres(f0: &[f32]) -> Vec<f32> {
 
 /// Pitch correction: how much to move each frame of a sung line so its notes sit where the
 /// `reference` (the same part sung in tune, in time with it; any octave) has them. Each
-/// note is moved as a whole, so the singer's own vibrato and slides stay. Where the
-/// reference sings nothing near, the note goes to the nearest note of `key`, or without
+/// note is moved as a whole, so the singer's own vibrato and slides stay. A note sung
+/// wrong goes to the reference's note too, when the reference holds it under most of the
+/// sung note. Where the reference sings nothing there, the note goes to the nearest note of `key`, or without
 /// one to the nearest of the notes the reference sings anywhere, when it is close. `amount` 0 to 1: how much of the way.
 pub fn tune_ratios(f0: &[f32], reference: &[f32], key: Option<Key>, amount: f32) -> (Vec<f32>, Tuned) {
     let (line, guide) = (centres(f0), centres(reference));
@@ -377,7 +378,7 @@ pub fn tune_ratios(f0: &[f32], reference: &[f32], key: Option<Key>, amount: f32)
             }
             let d = notes[j] - rest;
             let d = d - 12.0 * (d / 12.0).round();
-            if d.abs() > 1.2 {
+            if d.abs() > 4.5 {
                 continue;
             }
             let inside = (a..b).contains(&j);
@@ -396,11 +397,18 @@ pub fn tune_ratios(f0: &[f32], reference: &[f32], key: Option<Key>, amount: f32)
         // far longer than a near one to be the one meant, and one further still only when
         // the reference holds it under nearly all of the sung note.
         let near = |c: i32| (-(c as f32 / 50.0).powi(2)).exp();
-        let best = with
+        let len = (b - a) as f32;
+        let nearest = with
             .iter()
             .copied()
-            .filter(|(c, w, inside)| *w >= 3.0f32.min((b - a) as f32 * 0.5) && (c.abs() <= 75 || *inside >= 0.8 * (b - a) as f32))
+            .filter(|(c, w, _)| *w >= 3.0f32.min(len * 0.5) && c.abs() <= 75)
             .max_by(|x, y| (x.1 * near(x.0)).total_cmp(&(y.1 * near(y.0))));
+        // The reference is the part as written: a note it holds under most of the sung
+        // note is the note, however far off it was sung (a wrong note, not only a flat one).
+        let under = with.iter().copied().filter(|(_, _, inside)| *inside >= 0.6 * len).max_by(|x, y| x.2.total_cmp(&y.2));
+        // Sung a little early or late, the reference's note is half beside the sung one.
+        let beside = with.iter().copied().filter(|(c, w, inside)| c.abs() <= 250 && *w >= 0.6 * len && *inside >= 0.3 * len).max_by(|x, y| x.1.total_cmp(&y.1));
+        let best = under.or(nearest).or(beside);
         let moved = match (best, key) {
             (Some((cents, ..)), _) => Some((cents as f32 / 100.0, 1)),
             (None, Some(k)) => Some((k.note(k.nearest(rest)) - rest, 2)).filter(|(d, _)| d.abs() <= 1.0),
@@ -729,6 +737,11 @@ mod tests {
         assert!(report.keyed > 0.95 && (keyed[50] - 2f32.powf(0.4 / 12.0)).abs() < 2e-3, "{report:?}");
         let (left, report) = tune_ratios(&f0, &[], None, 1.0);
         assert!(report.left > 0.95 && left.iter().all(|r| *r == 1.0));
+        // A wrong note, a whole step under what the reference holds there, goes to it too.
+        let x = voice(&[(196.0, 1.0)], 48_000);
+        let f0 = track_pitch(&x, 48_000);
+        let (ratios, report) = tune_ratios(&f0, &track_pitch(&voice(&[(440.0, 1.0)], 48_000), 48_000), None, 1.0);
+        assert!(report.followed > 0.95 && (ratios[50] - 220.0 / 196.0).abs() < 4e-3, "{report:?} {}", ratios[50]);
     }
 
     #[test]
