@@ -201,6 +201,12 @@ The UI must follow this document closely through the early milestones. Change it
 
 ## Changes made while building
 
+- **2026-12-16: tuning no longer glitches on short notes and quick runs.** Glitches were heard where the tuner made big moves for a moment. Measured on a take and fixed:
+  - A note the singer holds keeps one target: changing note costs five times as much while the sung pitch is not moving, a third as much while it is. A quick run in the stem under a held sung note no longer bends that note in the middle.
+  - A stem note counts in full only when the stem holds it (0.25 s or more); a note it touches in a run counts for 30%, and a stem note outside the scale for 30% of that. A sung note more than a semitone from the stem's is moved to it only when the stem clearly holds that note there.
+  - A note shorter than 0.2 s is never moved more than about a semitone: it goes to the nearest note of the scale instead.
+  - The cost of this: a wrong note sung against a quick stem note is now pulled to the nearest scale note, not to the stem's.
+  - **Control:** unchanged.
 - **2026-12-16: a track's reverb send can move through the song (a reverb swell).** An audio track gets a send line beside its volume line: points of dB on top of its send, a straight line between them, held outside. A swell turns up what goes into the reverb, so the tail already ringing is not jumped and rings on after the voice stops.
   - The Reverb card (Mix tab) says "send moves · N points" under the Send knob when the track has a send line, with a **Steady** button that clears it. The line is not drawn in the lane yet; it is written with the commands.
   - It is in the track's kept copy (playback and bounce). While the track's stack is being changed, and for a moment after, the send is heard steady.
