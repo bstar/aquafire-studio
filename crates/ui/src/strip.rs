@@ -22,6 +22,8 @@ pub struct View<'a> {
 
 pub enum Action {
     Run(Command),
+    /// A command that takes a moment, and what to say while it runs.
+    Slow(Command, &'static str),
     /// Turn editing the volume line in the lane on or off.
     Edit(bool),
 }
@@ -135,6 +137,90 @@ pub fn cards(ui: &mut Ui, v: &View, sound: bool) -> Vec<Action> {
                     out.push(Action::Run(Command::SetSpread { track: name.clone(), percent: x.round() }));
                 }
             });
+        });
+        ui.add_space(crate::CARD_GAP);
+    }
+
+    // ── Harmony: what a harmony track sings ──
+    if let (Some(h), false) = (&tr.harmony, sound) {
+        card(ui, t, |ui| {
+            ui.horizontal(|ui| {
+                widgets::card_fold(ui, t, "Harmony", true);
+                let of = v.song.track(h.of).map_or("a track that is gone", |o| o.name.as_str());
+                ui.label(RichText::new(format!("{of} · {}", h.describe())).font(fonts::ui(12.0)).color(t.dim));
+            });
+            if widgets::folded(ui) {
+                return;
+            }
+            let set = || Command::SetHarmony { track: name.clone(), steps: None, semitones: None, key: None, from: None, to: None, silent: false, whole: false };
+            let at = |s: f64| Some(Pos::At(format!("{s:.4}s")));
+            const SINGING: &str = "Singing the harmony…";
+            ui.label(crate::fl::caps(ui.painter(), if v.range.is_some() { "The selected stretch sings" } else { "It sings" }, 10.0, t.dim));
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for (label, n) in [("Octave below", -7), ("5th below", -4), ("4th below", -3), ("3rd below", -2), ("3rd above", 2), ("4th above", 3), ("5th above", 4), ("6th above", 5), ("Octave above", 7)] {
+                    let on = v.range.is_none() && h.semitones.is_none() && h.steps == n;
+                    if crate::tone::toggle_chip(ui, t, label, on) && !on {
+                        let mut cmd = set();
+                        if let Command::SetHarmony { steps, from, to, .. } = &mut cmd {
+                            *steps = Some(n);
+                            if let Some((a, b)) = v.range {
+                                (*from, *to) = (at(a), at(b));
+                            }
+                        }
+                        out.push(Action::Slow(cmd, SINGING));
+                    }
+                }
+                if let Some((a, b)) = v.range
+                    && crate::tone::toggle_chip(ui, t, "Nothing", false)
+                {
+                    let mut cmd = set();
+                    if let Command::SetHarmony { from, to, silent, .. } = &mut cmd {
+                        (*from, *to, *silent) = (at(a), at(b), true);
+                    }
+                    out.push(Action::Slow(cmd, SINGING));
+                }
+            });
+            ui.add_space(4.0);
+            ui.label(crate::fl::caps(ui.painter(), "Key", 10.0, t.dim));
+            let (tonic, minor) = h.key.split_once(' ').map_or((h.key.as_str(), false), |(a, b)| (a, b == "minor"));
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let mut pick = |ui: &mut Ui, label: &str, on: bool, key: String| {
+                    if crate::tone::toggle_chip(ui, t, label, on) && !on {
+                        let mut cmd = set();
+                        if let Command::SetHarmony { key: k, .. } = &mut cmd {
+                            *k = Some(key);
+                        }
+                        out.push(Action::Slow(cmd, SINGING));
+                    }
+                };
+                for n in ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"] {
+                    pick(ui, n, n == tonic, format!("{n} {}", if minor { "minor" } else { "major" }));
+                }
+                ui.add_space(6.0);
+                pick(ui, "major", !minor, format!("{tonic} major"));
+                pick(ui, "minor", minor, format!("{tonic} minor"));
+            });
+            ui.add_space(4.0);
+            for p in &h.parts {
+                let what = p.steps.map_or("nothing".to_string(), aquafire_studio_model::harmony::interval_name);
+                dim(ui, t, &format!("Bars {}–{}: {what}", aquafire_studio_engine::fmt_bar(v.song.s_to_bar(p.from_s)), aquafire_studio_engine::fmt_bar(v.song.s_to_bar(p.to_s))));
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if widgets::pill_small(ui, t, "Sing it again").on_hover_text("Makes the harmony again from its track as it is now: after a new take or an edit to the line").clicked() {
+                    out.push(Action::Slow(set(), SINGING));
+                }
+                if !h.parts.is_empty() && widgets::pill_small(ui, t, "One harmony all through").on_hover_text("Forgets the stretches that sing something else or nothing").clicked() {
+                    let mut cmd = set();
+                    if let Command::SetHarmony { whole, .. } = &mut cmd {
+                        *whole = true;
+                    }
+                    out.push(Action::Slow(cmd, SINGING));
+                }
+            });
+            dim(ui, t, "Select a stretch in the lanes to give just that part another interval, or nothing. The key decides which notes a third or a fifth lands on: if notes sound wrong, try the song's other likely keys.");
         });
         ui.add_space(crate::CARD_GAP);
     }

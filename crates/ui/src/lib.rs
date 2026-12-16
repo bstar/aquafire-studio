@@ -3195,6 +3195,7 @@ impl App {
                             for a in strip::cards(ui, &sv, true) {
                                 match a {
                                     strip::Action::Run(cmd) => track_acts.push(track::Action::Run(cmd)),
+                                    strip::Action::Slow(cmd, label) => track_acts.push(track::Action::RunSlow(cmd, label)),
                                     strip::Action::Edit(on) => self.rides_edit = on,
                                 }
                             }
@@ -3207,6 +3208,7 @@ impl App {
                         for a in strip::cards(ui, &sv, false) {
                             match a {
                                 strip::Action::Run(cmd) => track_acts.push(track::Action::Run(cmd)),
+                                strip::Action::Slow(cmd, label) => track_acts.push(track::Action::RunSlow(cmd, label)),
                                 strip::Action::Edit(on) => self.rides_edit = on,
                             }
                         }

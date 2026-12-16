@@ -223,7 +223,7 @@ pub fn import_zip(zip_path: &Path, album_dir: &Path) -> Result<(PathBuf, Song), 
             tone: None,
             eq: Default::default(), tape: Default::default(), strip: Default::default(),
             reference: None,
-            line_in: None,
+            line_in: None, harmony: None,
             grades: Vec::new(),
             dismissed: Vec::new(),
         });

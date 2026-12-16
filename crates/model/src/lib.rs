@@ -147,6 +147,9 @@ pub struct Track {
     /// line, with no guitar tone. `None`: the guitar input, through the tone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line_in: Option<u8>,
+    /// A harmony track: what it sings, so it can be changed and sung again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harmony: Option<harmony::Harmony>,
     /// How its takes measured up, one per graded take.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub grades: Vec<Grade>,
@@ -922,6 +925,7 @@ pub use keys_preset::KeysPreset;
 pub mod feel;
 pub mod eq;
 pub mod tape;
+pub mod harmony;
 pub mod strip;
 pub mod stack;
 pub use stack::{Stack, StackPreset};

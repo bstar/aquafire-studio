@@ -603,6 +603,27 @@ pub enum Command {
         #[serde(default)]
         name: Option<String>,
     },
+    /// Changes what a harmony track sings and sings it again from its track as it is now
+    /// (so also: after a new take, with nothing else given). `steps`, `semitones`, `key`: the
+    /// whole harmony. With `from` and `to`: only that stretch sings `steps`, or nothing with
+    /// `silent`. `whole` forgets the stretches first.
+    SetHarmony {
+        track: String,
+        #[serde(default)]
+        steps: Option<i32>,
+        #[serde(default)]
+        semitones: Option<f32>,
+        #[serde(default)]
+        key: Option<String>,
+        #[serde(default)]
+        from: Option<Pos>,
+        #[serde(default)]
+        to: Option<Pos>,
+        #[serde(default)]
+        silent: bool,
+        #[serde(default)]
+        whole: bool,
+    },
     /// Merge tracks into one new track: their audio as it plays (clips, fades, level and pan,
     /// heard even if muted) bounced to a file in the song's audio folder. The originals are
     /// removed (or only muted with `keep_originals`). One undo step.
@@ -3747,7 +3768,7 @@ impl Engine {
                 };
                 let midi = instrument.map(|instrument| Midi { instrument, notes: Vec::new(), mix: Default::default(), profile: None, feel: Default::default() });
                 let id = s.tracks.iter().map(|t| t.id).max().map_or(0, |m| m + 1);
-                let track = Track { id, name: name.to_string(), role, source: Source::Recorded, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(Vec::new()), takes: Vec::new(), group_id: None, midi, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default(), reference: None, line_in: (role == Role::LeadVocal).then_some(2), grades: Vec::new(), dismissed: Vec::new() };
+                let track = Track { id, name: name.to_string(), role, source: Source::Recorded, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(Vec::new()), takes: Vec::new(), group_id: None, midi, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default(), reference: None, line_in: (role == Role::LeadVocal).then_some(2), harmony: None, grades: Vec::new(), dismissed: Vec::new() };
                 self.edit(|song| {
                     song.tracks.push(track);
                     Ok(())
@@ -3859,6 +3880,7 @@ impl Engine {
             }
             Command::MergeTracks { tracks, name, keep_originals } => self.merge_tracks(tracks, name, *keep_originals)?,
             Command::Harmonize { track, steps, semitones, key, name } => self.harmonize(track, *steps, *semitones, key.as_deref(), name.as_deref())?,
+            Command::SetHarmony { track, steps, semitones, key, from, to, silent, whole } => self.set_harmony(track, *steps, *semitones, key.as_deref(), from.as_ref(), to.as_ref(), *silent, *whole)?,
             Command::GroupTracks { tracks, group } => {
                 let s = self.song.as_ref().ok_or(Error::NoSong)?;
                 let mut ids: Vec<u32> = Vec::new();
@@ -5444,27 +5466,9 @@ impl Engine {
         }
     }
 
-    /// [`Command::Harmonize`].
-    fn harmonize(&mut self, track: &str, steps: Option<i32>, semitones: Option<f32>, key: Option<&str>, name: Option<&str>) -> Result<String, Error> {
-        use an::harmony::{self, Interval, Key};
-        if self.rec.is_some() {
-            return Err(Error::Invalid("stop recording first".into()));
-        }
-        let s = self.song.clone().ok_or(Error::NoSong)?;
-        let dir = self.song_dir.clone().ok_or(Error::NoSong)?;
-        let id = Self::find_track(&s, track)?;
-        let from = s.track(id).unwrap().clone();
-        if from.is_midi() {
-            return Err(Error::Invalid(format!("{} plays notes, not a sung line: a harmony is made from audio", from.name)));
-        }
-        if steps.is_some() && semitones.is_some() {
-            return Err(Error::Invalid("give steps (in the key) or semitones, not both".into()));
-        }
-        if steps.is_some_and(|n| n == 0 || n.abs() > 14) || semitones.is_some_and(|n| !n.is_finite() || n == 0.0 || n.abs() > 12.0) {
-            return Err(Error::Invalid("steps is 1 to 14 either way (2 = a third above, -2 = a third below); semitones up to 12 either way".into()));
-        }
-        // The line alone as its clips play it, before any stack, level or pan.
-        let mut heard = (*s).clone();
+    /// A track's line alone as its clips play it, before any stack, level or pan.
+    fn line_of(&self, s: &Song, id: u32) -> Result<Vec<f32>, Error> {
+        let mut heard = s.clone();
         for t in &mut heard.tracks {
             t.mute = t.id != id;
             t.solo = false;
@@ -5477,77 +5481,196 @@ impl Engine {
         let length = (s.length_s * sr as f64) as u64;
         let state = RenderState { rides: Vec::new(), master: None, live_tones: Vec::new(), live_drums: Vec::new(), live_strips: Vec::new(), sample_rate: sr, length_frames: length, master_gain: 1.0, tracks: self.mix_tracks(&heard, None).into_iter().filter(|t| t.gain > 0.0).collect(), click: None, part: None, speed: 1.0, count_in: None, midi: Vec::new(), focus: None };
         if state.tracks.is_empty() {
-            return Err(Error::Invalid(format!("{} has no audio to make a harmony from", from.name)));
+            return Err(Error::Invalid(format!("{} has no audio to sing from", s.track(id).map_or("the track", |t| t.name.as_str()))));
         }
         let (l, r, _) = render::render_offline(&state, 0, length, false, &mut |_| {});
-        let line: Vec<f32> = l.iter().zip(&r).map(|(a, b)| (a + b) * 0.5).collect();
+        Ok(l.iter().zip(&r).map(|(a, b)| (a + b) * 0.5).collect())
+    }
+
+    /// The song's key as its pitched instruments (not `but`, drums or voices) say it.
+    fn key_heard(&self, s: &Song, but: u32) -> Option<an::harmony::Key> {
+        let mut music: Vec<f32> = Vec::new();
+        for t in s.tracks.iter().filter(|t| t.id != but && !t.is_midi() && t.harmony.is_none() && !matches!(t.role, Role::Drums | Role::Percussion | Role::LeadVocal | Role::BackingVocal)) {
+            if let Some(a) = self.audio.get(&t.id) {
+                if music.len() < a.frames() {
+                    music.resize(a.frames(), 0.0);
+                }
+                for ch in &a.channels {
+                    music.iter_mut().zip(ch).for_each(|(m, v)| *m += v);
+                }
+            }
+        }
+        an::harmony::key_of_music(&music, s.sample_rate)
+    }
+
+    /// The harmony `h` sung from its track as it is now, written to a new file in the song's
+    /// audio folder named after `name`.
+    fn sing(&self, s: &Song, h: &aquafire_studio_model::harmony::Harmony, name: &str) -> Result<(PathBuf, Arc<project::Audio>), Error> {
+        use an::harmony::{self, Interval, Key};
+        let dir = self.song_dir.clone().ok_or(Error::NoSong)?;
+        let from = s.track(h.of).ok_or_else(|| Error::Invalid("the track this harmony sings is gone: make the harmony again from another".into()))?;
+        let key = Key::parse(&h.key).ok_or_else(|| Error::Invalid(format!("{:?} is not a key: say it like \"A minor\" or \"F# major\"", h.key)))?;
+        let sr = s.sample_rate;
+        let line = self.line_of(s, h.of)?;
         let f0 = harmony::track_pitch(&line, sr);
         if f0.iter().filter(|v| **v > 0.0).count() < 20 {
             return Err(Error::Invalid(format!("nothing in {} is sung on a pitch", from.name)));
         }
-        let (interval, what) = match semitones {
-            Some(st) => (Interval::Semitones(st), format!("{:.0} semitone{} {}", st.abs(), if st.abs() == 1.0 { "" } else { "s" }, if st > 0.0 { "above" } else { "below" })),
-            None => {
-                let (key, how) = match key {
-                    Some(k) => (Key::parse(k).ok_or_else(|| Error::Invalid(format!("{k:?} is not a key: say it like \"A minor\" or \"F# major\"")))?, ""),
-                    None => {
-                        // The song's pitched instruments say the key; a line alone says less.
-                        let mut music = vec![0.0f32; 0];
-                        for t in s.tracks.iter().filter(|t| t.id != id && !t.is_midi() && !matches!(t.role, Role::Drums | Role::Percussion | Role::LeadVocal | Role::BackingVocal)) {
-                            if let Some(a) = self.audio.get(&t.id) {
-                                if music.len() < a.frames() {
-                                    music.resize(a.frames(), 0.0);
-                                }
-                                for ch in &a.channels {
-                                    music.iter_mut().zip(ch).for_each(|(m, v)| *m += v);
-                                }
-                            }
-                        }
-                        match harmony::key_of_music(&music, sr).or_else(|| harmony::estimate_key(&f0)) {
-                            Some(k) => (k, " (the key as heard from the song: give \"key\" if it is another)"),
-                            None => return Err(Error::Invalid("the song's key could not be heard: give \"key\", like \"A minor\"".into())),
-                        }
-                    }
-                };
-                let n = steps.unwrap_or(2);
-                let size = match n.abs() {
-                    1 => "a second".to_string(),
-                    2 => "a third".to_string(),
-                    3 => "a fourth".to_string(),
-                    4 => "a fifth".to_string(),
-                    5 => "a sixth".to_string(),
-                    6 => "a seventh".to_string(),
-                    7 => "an octave".to_string(),
-                    k => format!("{k} steps"),
-                };
-                (Interval::Steps(n, key), format!("{size} {} in {}{how}", if n > 0 { "above" } else { "below" }, key.name()))
-            }
+        let base = match h.semitones {
+            Some(st) => Interval::Semitones(st),
+            None => Interval::Steps(h.steps, key),
         };
-        let sung = harmony::shift(&line, sr, &f0, &harmony::ratios(&f0, interval));
+        let ratios = harmony::ratios_each(&f0, |frame| match h.part_at((frame as f64 + 0.5) * harmony::HOP_S).and_then(|p| p.steps) {
+            Some(steps) => Interval::Steps(steps, key),
+            None => base,
+        });
+        let mut sung = harmony::shift(&line, sr, &f0, &ratios);
+        // Where it does not sing: out and in again over a moment.
+        let fade = (0.01 * sr as f64) as usize;
+        for p in h.parts.iter().filter(|p| p.steps.is_none()) {
+            let (a, b) = (((p.from_s * sr as f64) as usize).min(sung.len()), ((p.to_s * sr as f64) as usize).min(sung.len()));
+            for (i, v) in sung[a..b].iter_mut().enumerate() {
+                let edge = i.min(b - a - 1 - i);
+                *v *= if edge < fade { 1.0 - (edge + 1) as f32 / fade as f32 } else { 0.0 };
+            }
+        }
         let audio = Arc::new(project::Audio { sample_rate: sr, channels: vec![sung] });
+        let safe: String = name.chars().map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' || c == '_' { c } else { '_' }).collect();
+        let rel = (1..).map(|n: u32| PathBuf::from("audio").join(if n == 1 { format!("{safe}.wav") } else { format!("{safe} ({n}).wav") })).find(|p| !dir.join(p).exists()).unwrap_or_default();
+        std::fs::create_dir_all(dir.join("audio")).map_err(|e| Error::Invalid(format!("{}: {e}", dir.display())))?;
+        project::write_wav(&dir.join(&rel), &audio)?;
+        Ok((rel, audio))
+    }
 
+    /// [`Command::Harmonize`].
+    fn harmonize(&mut self, track: &str, steps: Option<i32>, semitones: Option<f32>, key: Option<&str>, name: Option<&str>) -> Result<String, Error> {
+        use an::harmony::{self, Key};
+        if self.rec.is_some() {
+            return Err(Error::Invalid("stop recording first".into()));
+        }
+        let s = self.song.clone().ok_or(Error::NoSong)?;
+        let id = Self::find_track(&s, track)?;
+        let from = s.track(id).unwrap().clone();
+        if from.is_midi() {
+            return Err(Error::Invalid(format!("{} plays notes, not a sung line: a harmony is made from audio", from.name)));
+        }
+        if steps.is_some() && semitones.is_some() {
+            return Err(Error::Invalid("give steps (in the key) or semitones, not both".into()));
+        }
+        Self::harmony_range(steps, semitones)?;
+        let (key, how) = match key {
+            Some(k) => (Key::parse(k).ok_or_else(|| Error::Invalid(format!("{k:?} is not a key: say it like \"A minor\" or \"F# major\"")))?, ""),
+            // The song's pitched instruments say the key; a line alone says less.
+            None => match self.key_heard(&s, id).or_else(|| self.line_of(&s, id).ok().and_then(|l| harmony::estimate_key(&harmony::track_pitch(&l, s.sample_rate)))) {
+                Some(k) => (k, if semitones.is_some() { "" } else { " (the key as heard from the song: give \"key\" if it is another)" }),
+                // A fixed distance needs no key; one is kept for stretches set later.
+                None if semitones.is_some() => (Key { tonic: 0, minor: false }, ""),
+                None => return Err(Error::Invalid("the song's key could not be heard: give \"key\", like \"A minor\"".into())),
+            },
+        };
+        let h = aquafire_studio_model::harmony::Harmony { of: id, steps: steps.unwrap_or(2), semitones, key: key.name(), parts: Vec::new() };
         let taken = |n: &str| s.tracks.iter().any(|t| t.name.eq_ignore_ascii_case(n));
         let name = match name.map(str::trim).filter(|n| !n.is_empty()) {
             Some(n) if taken(n) => return Err(Error::Invalid(format!("there is already a track called {n}"))),
             Some(n) => n.to_string(),
             None => (1..).map(|n: u32| if n == 1 { format!("{} harmony", from.name) } else { format!("{} harmony {n}", from.name) }).find(|n| !taken(n)).unwrap_or_default(),
         };
-        let safe: String = name.chars().map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' || c == '_' { c } else { '_' }).collect();
-        let rel = (1..).map(|n: u32| PathBuf::from("audio").join(if n == 1 { format!("{safe}.wav") } else { format!("{safe} ({n}).wav") })).find(|p| !dir.join(p).exists()).unwrap_or_default();
-        std::fs::create_dir_all(dir.join("audio")).map_err(|e| Error::Invalid(format!("{}: {e}", dir.display())))?;
-        project::write_wav(&dir.join(&rel), &audio)?;
-
+        let (rel, audio) = self.sing(&s, &h, &name)?;
+        let what = h.describe();
         let new_id = s.tracks.iter().map(|t| t.id).max().map_or(0, |m| m + 1);
         let mut strip = from.strip.clone();
         strip.rides.clear();
-        let new = Track { id: new_id, name: name.clone(), role: Role::BackingVocal, source: Source::Stem, file: rel, gain_db: (from.gain_db - 6.0).max(-96.0), pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::whole(audio.seconds())]), takes: Vec::new(), group_id: from.group_id, midi: None, tab: None, tone: None, eq: from.eq.clone(), tape: from.tape.clone(), strip, reference: None, line_in: None, grades: Vec::new(), dismissed: Vec::new() };
+        let new = Track { id: new_id, name: name.clone(), role: Role::BackingVocal, source: Source::Stem, file: rel, gain_db: (from.gain_db - 6.0).max(-96.0), pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::whole(audio.seconds())]), takes: Vec::new(), group_id: from.group_id, midi: None, tab: None, tone: None, eq: from.eq.clone(), tape: from.tape.clone(), strip, reference: None, line_in: None, harmony: Some(h), grades: Vec::new(), dismissed: Vec::new() };
         self.audio.insert(new_id, audio);
         self.edit(|song| {
             let at = song.tracks.iter().position(|t| t.id == id).map_or(song.tracks.len(), |i| i + 1);
             song.tracks.insert(at, new);
             Ok(())
         })?;
-        Ok(format!("{name}: {} sung {what}", from.name))
+        Ok(format!("{name}: {} sung {what}{how}", from.name))
+    }
+
+    fn harmony_range(steps: Option<i32>, semitones: Option<f32>) -> Result<(), Error> {
+        if steps.is_some_and(|n| n == 0 || n.abs() > 14) || semitones.is_some_and(|n| !n.is_finite() || n == 0.0 || n.abs() > 12.0) {
+            return Err(Error::Invalid("steps is 1 to 14 either way (2 = a third above, -2 = a third below); semitones up to 12 either way".into()));
+        }
+        Ok(())
+    }
+
+    /// [`Command::SetHarmony`]: changes what a harmony track sings and sings it again from
+    /// its track as it is now. The track is put in again under a new id with the new file,
+    /// so undo brings the old one back with its own audio.
+    #[allow(clippy::too_many_arguments)]
+    fn set_harmony(&mut self, track: &str, steps: Option<i32>, semitones: Option<f32>, key: Option<&str>, from: Option<&Pos>, to: Option<&Pos>, silent: bool, whole: bool) -> Result<String, Error> {
+        if self.rec.is_some() {
+            return Err(Error::Invalid("stop recording first".into()));
+        }
+        let s = self.song.clone().ok_or(Error::NoSong)?;
+        let id = Self::find_track(&s, track)?;
+        let old = s.track(id).unwrap().clone();
+        let Some(mut h) = old.harmony.clone() else {
+            return Err(Error::Invalid(format!("{} is not a harmony track: harmonize makes one", old.name)));
+        };
+        if steps.is_some() && semitones.is_some() {
+            return Err(Error::Invalid("give steps (in the key) or semitones, not both".into()));
+        }
+        Self::harmony_range(steps, semitones)?;
+        if let Some(k) = key {
+            h.key = an::harmony::Key::parse(k).ok_or_else(|| Error::Invalid(format!("{k:?} is not a key: say it like \"A minor\" or \"F# major\"")))?.name();
+        }
+        if whole {
+            h.parts.clear();
+        }
+        let said = match (from, to) {
+            (Some(a), Some(b)) => {
+                let (a, b) = (resolve_pos(&s, a).map_err(Error::Invalid)?, resolve_pos(&s, b).map_err(Error::Invalid)?);
+                if b <= a {
+                    return Err(Error::Invalid("the stretch's end has to be after its start".into()));
+                }
+                let part = match (silent, steps) {
+                    (true, _) => None,
+                    (false, Some(n)) => Some(n),
+                    (false, None) => return Err(Error::Invalid("say what the stretch sings: steps, or \"silent\":true".into())),
+                };
+                h.set_part(a, b, part);
+                format!("{} from {} to {}", part.map_or("silent".to_string(), aquafire_studio_model::harmony::interval_name), format!("bar {}", fmt_bar(s.s_to_bar(a))), fmt_bar(s.s_to_bar(b)))
+            }
+            (None, None) => {
+                if silent {
+                    return Err(Error::Invalid("silent needs a stretch: from and to".into()));
+                }
+                if let Some(n) = steps {
+                    (h.steps, h.semitones) = (n, None);
+                } else if semitones.is_some() {
+                    h.semitones = semitones;
+                }
+                h.describe()
+            }
+            _ => return Err(Error::Invalid("a stretch needs both from and to".into())),
+        };
+        let (rel, audio) = self.sing(&s, &h, &old.name)?;
+        let new_id = s.tracks.iter().map(|t| t.id).max().map_or(0, |m| m + 1);
+        let new = Track { id: new_id, file: rel, clips: Some(vec![Clip::whole(audio.seconds())]), harmony: Some(h), ..old.clone() };
+        self.audio.insert(new_id, audio);
+        self.edit(|song| {
+            let at = song.tracks.iter().position(|t| t.id == id).ok_or(Error::NoSong)?;
+            song.tracks[at] = new;
+            for t in &mut song.tracks {
+                if t.reference == Some(id) {
+                    t.reference = Some(new_id);
+                }
+                if let Some(h) = &mut t.harmony {
+                    if h.of == id {
+                        h.of = new_id;
+                    }
+                }
+            }
+            if song.practice.part == Some(id) {
+                song.practice.part = Some(new_id);
+            }
+            Ok(())
+        })?;
+        Ok(format!("{} sung again: {said}", old.name))
     }
 
     /// [`Command::MergeTracks`]: bounces the tracks to `audio/<name>.wav` (32-bit float, no
@@ -5613,7 +5736,7 @@ impl Engine {
         // The new track takes the first one's place, so it keeps its role (and colour).
         let role = roles[0];
         let id = s.tracks.iter().map(|t| t.id).max().map_or(0, |m| m + 1);
-        let track = Track { id, name: name.to_string(), role, source: Source::Stem, file: rel.clone(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::whole(audio.seconds())]), takes: Vec::new(), group_id: join, midi: None, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default(), reference: None, line_in: None, grades: Vec::new(), dismissed: Vec::new() };
+        let track = Track { id, name: name.to_string(), role, source: Source::Stem, file: rel.clone(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::whole(audio.seconds())]), takes: Vec::new(), group_id: join, midi: None, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default(), reference: None, line_in: None, harmony: None, grades: Vec::new(), dismissed: Vec::new() };
         self.audio.insert(id, audio);
         let merged: Vec<String> = s.tracks.iter().filter(|t| ids.contains(&t.id)).map(|t| t.name.clone()).collect();
         self.edit(|song| {
@@ -6404,7 +6527,7 @@ mod tests {
         e.set_autosave(false);
         let mut song = empty_song();
         let midi = Midi { instrument: aquafire_studio_model::Instrument::DrumGizmo { kit: "/no/such/kit.xml".into() }, notes: vec![], mix: Default::default(), profile: None, feel: Default::default() };
-        song.tracks = vec![Track { id: 0, name: "Kit".into(), role: Role::Drums, source: Source::Stem, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: None, takes: vec![], group_id: None, midi: Some(midi), tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default(), reference: None, line_in: None, grades: Vec::new(), dismissed: Vec::new() }];
+        song.tracks = vec![Track { id: 0, name: "Kit".into(), role: Role::Drums, source: Source::Stem, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: None, takes: vec![], group_id: None, midi: Some(midi), tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default(), reference: None, line_in: None, harmony: None, grades: Vec::new(), dismissed: Vec::new() }];
         e.song = Some(Arc::new(song));
         e.song_dir = Some(dir.clone());
         (e, dir)
@@ -6649,7 +6772,7 @@ mod tests {
         e.set_autosave(false);
         let mut song = empty_song();
         song.length_s = 1.0;
-        let stem = |id: u32, name: &str, pan: f32, mute: bool| Track { id, name: name.into(), role: Role::Guitar, source: Source::Stem, file: PathBuf::new(), gain_db: -6.0, pan, mute, solo: false, clips: Some(vec![Clip::whole(1.0)]), takes: vec![], group_id: None, midi: None, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default(), reference: None, line_in: None, grades: Vec::new(), dismissed: Vec::new() };
+        let stem = |id: u32, name: &str, pan: f32, mute: bool| Track { id, name: name.into(), role: Role::Guitar, source: Source::Stem, file: PathBuf::new(), gain_db: -6.0, pan, mute, solo: false, clips: Some(vec![Clip::whole(1.0)]), takes: vec![], group_id: None, midi: None, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default(), reference: None, line_in: None, harmony: None, grades: Vec::new(), dismissed: Vec::new() };
         song.tracks = vec![stem(0, "Drums", 0.0, false), stem(1, "Gtr L", -1.0, false), stem(2, "Gtr R", 1.0, true)];
         song.tracks[0].role = Role::Drums;
         e.song = Some(Arc::new(song));
@@ -6679,7 +6802,7 @@ mod tests {
         e.set_autosave(false);
         let mut song = empty_song();
         song.length_s = 1.0;
-        song.tracks = vec![Track { id: 0, name: "Bass".into(), role: Role::Bass, source: Source::Stem, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::whole(1.0)]), takes: vec![], group_id: None, midi: None, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default(), reference: None, line_in: None, grades: Vec::new(), dismissed: Vec::new() }];
+        song.tracks = vec![Track { id: 0, name: "Bass".into(), role: Role::Bass, source: Source::Stem, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::whole(1.0)]), takes: vec![], group_id: None, midi: None, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default(), reference: None, line_in: None, harmony: None, grades: Vec::new(), dismissed: Vec::new() }];
         e.song = Some(Arc::new(song));
         e.song_dir = Some(dir);
         let tone: Vec<f32> = (0..48_000).map(|i| (i as f32 * 100.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5).collect();
@@ -6721,7 +6844,7 @@ mod tests {
         e.set_autosave(false);
         let mut song = empty_song();
         song.length_s = 1.0;
-        song.tracks = vec![Track { id: 0, name: "Bass".into(), role: Role::Bass, source: Source::Stem, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::whole(1.0)]), takes: vec![], group_id: None, midi: None, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default(), reference: None, line_in: None, grades: Vec::new(), dismissed: Vec::new() }];
+        song.tracks = vec![Track { id: 0, name: "Bass".into(), role: Role::Bass, source: Source::Stem, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::whole(1.0)]), takes: vec![], group_id: None, midi: None, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default(), reference: None, line_in: None, harmony: None, grades: Vec::new(), dismissed: Vec::new() }];
         e.song = Some(Arc::new(song));
         e.song_dir = Some(dir);
         let tone: Vec<f32> = (0..48_000).map(|i| (i as f32 * 100.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5).collect();
@@ -6792,7 +6915,7 @@ mod tests {
         e.set_autosave(false);
         let mut song = empty_song();
         song.length_s = 1.0;
-        song.tracks = vec![Track { id: 0, name: "Vox".into(), role: Role::Guitar, source: Source::Stem, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::whole(1.0)]), takes: vec![], group_id: None, midi: None, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default(), reference: None, line_in: None, grades: Vec::new(), dismissed: Vec::new() }];
+        song.tracks = vec![Track { id: 0, name: "Vox".into(), role: Role::Guitar, source: Source::Stem, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::whole(1.0)]), takes: vec![], group_id: None, midi: None, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default(), reference: None, line_in: None, harmony: None, grades: Vec::new(), dismissed: Vec::new() }];
         e.song = Some(Arc::new(song));
         e.song_dir = Some(dir);
         let tone: Vec<f32> = (0..48_000).map(|i| (i as f32 * 220.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5).collect();
@@ -6824,7 +6947,7 @@ mod tests {
         e.set_autosave(false);
         let mut song = empty_song();
         song.length_s = 2.0;
-        song.tracks = vec![Track { id: 0, name: "Vox".into(), role: Role::LeadVocal, source: Source::Stem, file: PathBuf::new(), gain_db: -3.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::whole(2.0)]), takes: Vec::new(), group_id: None, midi: None, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default(), reference: None, line_in: None, grades: Vec::new(), dismissed: Vec::new() }];
+        song.tracks = vec![Track { id: 0, name: "Vox".into(), role: Role::LeadVocal, source: Source::Stem, file: PathBuf::new(), gain_db: -3.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::whole(2.0)]), takes: Vec::new(), group_id: None, midi: None, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default(), reference: None, line_in: None, harmony: None, grades: Vec::new(), dismissed: Vec::new() }];
         song.tracks[0].strip.send_db = Some(-12.0);
         e.song = Some(Arc::new(song));
         e.song_dir = Some(dir.clone());
@@ -6848,7 +6971,29 @@ mod tests {
         assert!((sung[sung.len() / 2] - 277.18).abs() < 3.0, "{}", sung[sung.len() / 2]);
         assert_eq!(e.execute(harm(None, Some(-12.0), None), Who::You).unwrap(), "Vox harmony 2: Vox sung 12 semitones below");
         e.undo();
-        e.undo();
+        // Changed and sung again: the same track in the same place, a third below (F#) now.
+        let set = |steps, from: Option<&str>, to: Option<&str>, silent| Command::SetHarmony { track: "vox harmony".into(), steps, semitones: None, key: None, from: from.map(|p| Pos::At(p.into())), to: to.map(|p| Pos::At(p.into())), silent, whole: false };
+        assert_eq!(e.execute(set(Some(-2), None, None, false), Who::You).unwrap(), "Vox harmony sung again: a third below in A major");
+        let s = e.song().unwrap();
+        let t = &s.tracks[1];
+        assert_eq!((s.tracks.len(), t.name.as_str(), t.gain_db), (2, "Vox harmony", -9.0));
+        let f0 = an::harmony::track_pitch(&e.audio[&t.id].channels[0], 48_000);
+        let mut sung: Vec<f32> = f0.iter().copied().filter(|v| *v > 0.0).collect();
+        sung.sort_by(f32::total_cmp);
+        assert!((sung[sung.len() / 2] - 185.0).abs() < 3.0, "{}", sung[sung.len() / 2]);
+        // A stretch that does not sing, and one that sings something else.
+        assert!(e.execute(set(None, Some("1s"), Some("2s"), false), Who::You).is_err(), "a stretch says what it sings");
+        e.execute(set(None, Some("1s"), Some("2s"), true), Who::You).unwrap();
+        e.execute(set(Some(2), Some("0s"), Some("0.5s"), false), Who::You).unwrap();
+        let s = e.song().unwrap();
+        let t = &s.tracks[1];
+        assert_eq!(t.harmony.as_ref().unwrap().parts.len(), 2);
+        let a = &e.audio[&t.id].channels[0];
+        assert!(a[52_800..91_200].iter().all(|v| *v == 0.0) && a[30_000..40_000].iter().any(|v| v.abs() > 0.01));
+        assert!(e.execute(Command::SetHarmony { track: "vox".into(), steps: Some(2), semitones: None, key: None, from: None, to: None, silent: false, whole: false }, Who::You).is_err(), "not a harmony track");
+        for _ in 0..4 {
+            e.undo();
+        }
         assert_eq!(e.song().unwrap().tracks.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -6859,7 +7004,7 @@ mod tests {
         e.set_autosave(false);
         let mut song = empty_song();
         song.length_s = 10.0;
-        song.tracks = vec![Track { id: 0, name: "Vox".into(), role: Role::Guitar, source: Source::Stem, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::whole(10.0)]), takes: vec![], group_id: None, midi: None, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default(), reference: None, line_in: None, grades: Vec::new(), dismissed: Vec::new() }];
+        song.tracks = vec![Track { id: 0, name: "Vox".into(), role: Role::Guitar, source: Source::Stem, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::whole(10.0)]), takes: vec![], group_id: None, midi: None, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default(), reference: None, line_in: None, harmony: None, grades: Vec::new(), dismissed: Vec::new() }];
         e.song = Some(Arc::new(song));
         e.song_dir = Some(std::env::temp_dir());
         let src = Arc::new(project::Audio { sample_rate: 48_000, channels: vec![(0..480_000).map(|i| (i as f32 * 0.05).sin() * 0.25).collect()] });
@@ -6919,7 +7064,7 @@ mod tests {
         let mut e = Engine::new(std::env::temp_dir().join("aquafire-studio-no-album"));
         e.set_autosave(false);
         let mut song = empty_song();
-        let tr = |id: u32, name: &str| Track { id, name: name.into(), role: Role::Guitar, source: Source::Stem, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::whole(1.0)]), takes: vec![], group_id: None, midi: None, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default(), reference: None, line_in: None, grades: Vec::new(), dismissed: Vec::new() };
+        let tr = |id: u32, name: &str| Track { id, name: name.into(), role: Role::Guitar, source: Source::Stem, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::whole(1.0)]), takes: vec![], group_id: None, midi: None, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default(), reference: None, line_in: None, harmony: None, grades: Vec::new(), dismissed: Vec::new() };
         song.tracks = vec![tr(0, "Gtr L"), tr(1, "Drums"), tr(2, "Gtr R"), tr(3, "Bass")];
         e.song = Some(Arc::new(song));
         e.song_dir = Some(std::env::temp_dir());
@@ -7162,7 +7307,7 @@ mod tests {
         let mut e = Engine::new(dir.join("album"));
         e.set_autosave(false);
         let take = |id: u32, file: &str| Take { id, number: id, group: 1, file: file.into(), di: None, start_s: 0.0, len_s: 16.5, lead_s: 0.0, tone: String::new(), tone_key: None, level_db: Some(0.0), peak_db: -6.0 };
-        let track = |id: u32, name: &str, source: Source, takes: Vec<Take>| Track { id, name: name.into(), role: Role::Guitar, source, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: None, takes, group_id: None, midi: None, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default(), reference: None, line_in: None, grades: Vec::new(), dismissed: Vec::new() };
+        let track = |id: u32, name: &str, source: Source, takes: Vec<Take>| Track { id, name: name.into(), role: Role::Guitar, source, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: None, takes, group_id: None, midi: None, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default(), reference: None, line_in: None, harmony: None, grades: Vec::new(), dismissed: Vec::new() };
         let mut song = empty_song();
         song.tracks = vec![track(1, "Guitar", Source::Stem, vec![]), track(2, "Rhythm", Source::Recorded, vec![take(1, "audio/gtr/take-1.wav"), take(2, "audio/gtr/take-2.wav")])];
         song.tracks[1].clips = Some(vec![Clip::of_take(&song.tracks[1].takes[1])]);
@@ -7222,7 +7367,7 @@ mod tests {
         tone.gate.on = false;
         let take = Take { id: 1, number: 1, group: 1, file: "audio/gtr/take-1.wav".into(), di: Some("audio/gtr/take-1-di.wav".into()), start_s: 0.0, len_s: 0.5, lead_s: 0.0, tone: String::new(), tone_key: None, level_db: Some(0.0), peak_db: 0.0 };
         let mut song = empty_song();
-        song.tracks = vec![Track { eq: Default::default(), tape: Default::default(), strip: Default::default(), reference: None, line_in: None, grades: Vec::new(), dismissed: Vec::new(), id: 1, name: "Gtr".into(), role: Role::Guitar, source: Source::Recorded, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(Vec::new()), takes: vec![take], group_id: None, midi: None, tab: None, tone: Some(tone) }];
+        song.tracks = vec![Track { eq: Default::default(), tape: Default::default(), strip: Default::default(), reference: None, line_in: None, harmony: None, grades: Vec::new(), dismissed: Vec::new(), id: 1, name: "Gtr".into(), role: Role::Guitar, source: Source::Recorded, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(Vec::new()), takes: vec![take], group_id: None, midi: None, tab: None, tone: Some(tone) }];
         e.song = Some(Arc::new(song));
         e.song_dir = Some(dir.clone());
         e.takes.insert((1, 1), Arc::new(silent));
@@ -7272,7 +7417,7 @@ mod tests {
         let take = Take { id: 1, number: 1, group: 1, file: "audio/gtr/take-1.wav".into(), di: Some("audio/gtr/take-1-di.wav".into()), start_s: 0.0, len_s: 0.5, lead_s: 0.0, tone: String::new(), tone_key: None, level_db: Some(-6.0), peak_db: 0.0 };
         let mut song = empty_song();
         song.click.enabled = false;
-        song.tracks = vec![Track { eq: Default::default(), tape: Default::default(), strip: Default::default(), reference: None, line_in: None, grades: Vec::new(), dismissed: Vec::new(), id: 1, name: "Gtr".into(), role: Role::Guitar, source: Source::Recorded, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::of_take(&take)]), takes: vec![take], group_id: None, midi: None, tab: None, tone: Some(tone.clone()) }];
+        song.tracks = vec![Track { eq: Default::default(), tape: Default::default(), strip: Default::default(), reference: None, line_in: None, harmony: None, grades: Vec::new(), dismissed: Vec::new(), id: 1, name: "Gtr".into(), role: Role::Guitar, source: Source::Recorded, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::of_take(&take)]), takes: vec![take], group_id: None, midi: None, tab: None, tone: Some(tone.clone()) }];
         e.song = Some(Arc::new(song));
         e.song_dir = Some(dir.clone());
         e.takes.insert((1, 1), Arc::new(silent));
@@ -7323,7 +7468,7 @@ mod tests {
         let mut e = Engine::new(std::env::temp_dir().join("aquafire-studio-no-album"));
         e.set_autosave(false);
         let mut song = empty_song();
-        let tr = |id: u32, name: &str, source| Track { id, name: name.into(), role: Role::Guitar, source, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(Vec::new()), takes: vec![], group_id: None, midi: None, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default(), reference: None, line_in: None, grades: Vec::new(), dismissed: Vec::new() };
+        let tr = |id: u32, name: &str, source| Track { id, name: name.into(), role: Role::Guitar, source, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(Vec::new()), takes: vec![], group_id: None, midi: None, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default(), reference: None, line_in: None, harmony: None, grades: Vec::new(), dismissed: Vec::new() };
         song.tracks = vec![tr(0, "Stem", Source::Stem), tr(1, "Rhythm L", Source::Recorded), tr(2, "Rhythm R", Source::Recorded)];
         e.song = Some(Arc::new(song));
         e.song_dir = Some(std::env::temp_dir());
@@ -7389,7 +7534,7 @@ mod tests {
         let mut e = Engine::new(std::env::temp_dir().join("aquafire-studio-no-album"));
         e.set_autosave(false);
         let mut song = empty_song();
-        let tr = |id: u32, name: &str, pan: f32| Track { id, name: name.into(), role: Role::Guitar, source: Source::Recorded, file: PathBuf::new(), gain_db: 0.0, pan, mute: false, solo: false, clips: Some(Vec::new()), takes: vec![], group_id: None, midi: None, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default(), reference: None, line_in: None, grades: Vec::new(), dismissed: Vec::new() };
+        let tr = |id: u32, name: &str, pan: f32| Track { id, name: name.into(), role: Role::Guitar, source: Source::Recorded, file: PathBuf::new(), gain_db: 0.0, pan, mute: false, solo: false, clips: Some(Vec::new()), takes: vec![], group_id: None, midi: None, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default(), reference: None, line_in: None, harmony: None, grades: Vec::new(), dismissed: Vec::new() };
         song.tracks = vec![tr(1, "Gtr L", -0.6), tr(2, "Gtr R", 0.6), tr(3, "Lead", 0.0)];
         e.song = Some(Arc::new(song));
         e.song_dir = Some(std::env::temp_dir());
@@ -7461,7 +7606,7 @@ mod tests {
     #[test]
     fn an_older_song_with_one_sound_for_a_group_gets_a_group_stack() {
         let mut song = empty_song();
-        let tr = |id: u32, name: &str| Track { id, name: name.into(), role: Role::Guitar, source: Source::Recorded, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(Vec::new()), takes: vec![], group_id: Some(1), midi: None, tab: None, tone: None, eq: Default::default(), tape: aquafire_studio_model::Tape { on: true, ..Default::default() }, strip: Default::default(), reference: None, line_in: None, grades: Vec::new(), dismissed: Vec::new() };
+        let tr = |id: u32, name: &str| Track { id, name: name.into(), role: Role::Guitar, source: Source::Recorded, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(Vec::new()), takes: vec![], group_id: Some(1), midi: None, tab: None, tone: None, eq: Default::default(), tape: aquafire_studio_model::Tape { on: true, ..Default::default() }, strip: Default::default(), reference: None, line_in: None, harmony: None, grades: Vec::new(), dismissed: Vec::new() };
         song.tracks = vec![tr(1, "Gtr L"), tr(2, "Gtr R")];
         let mut v = serde_json::to_value(&song).unwrap();
         v["groups"] = serde_json::json!([{ "id": 1, "name": "Guitars", "shared": true }]);
@@ -7480,7 +7625,7 @@ mod tests {
         let mut e = Engine::new(std::env::temp_dir().join("aquafire-studio-no-album"));
         e.set_autosave(false);
         let mut song = empty_song();
-        let tr = |id: u32, name: &str| Track { id, name: name.into(), role: Role::Guitar, source: Source::Stem, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::whole(1.0)]), takes: vec![], group_id: None, midi: None, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default(), reference: None, line_in: None, grades: Vec::new(), dismissed: Vec::new() };
+        let tr = |id: u32, name: &str| Track { id, name: name.into(), role: Role::Guitar, source: Source::Stem, file: PathBuf::new(), gain_db: 0.0, pan: 0.0, mute: false, solo: false, clips: Some(vec![Clip::whole(1.0)]), takes: vec![], group_id: None, midi: None, tab: None, tone: None, eq: Default::default(), tape: Default::default(), strip: Default::default(), reference: None, line_in: None, harmony: None, grades: Vec::new(), dismissed: Vec::new() };
         song.tracks = vec![tr(0, "Drums"), tr(1, "Gtr L"), tr(2, "Gtr R"), tr(3, "Bass"), tr(4, "Vox")];
         e.song = Some(Arc::new(song));
         e.song_dir = Some(std::env::temp_dir());

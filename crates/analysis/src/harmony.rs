@@ -228,15 +228,21 @@ pub enum Interval {
 
 /// How much higher (above 1) or lower the harmony is than the line, for each pitch frame.
 pub fn ratios(f0: &[f32], interval: Interval) -> Vec<f32> {
+    ratios_each(f0, |_| interval)
+}
+
+/// [`ratios`] with the interval of each pitch frame given by `each`.
+pub fn ratios_each(f0: &[f32], each: impl Fn(usize) -> Interval) -> Vec<f32> {
     let mut held: Option<i32> = None;
     let mut last = 1.0f32;
     f0.iter()
-        .map(|hz| {
+        .enumerate()
+        .map(|(frame, hz)| {
             if *hz <= 0.0 {
                 held = None;
                 return last;
             }
-            last = match interval {
+            last = match each(frame) {
                 Interval::Semitones(st) => 2f32.powf(st / 12.0),
                 Interval::Steps(steps, key) => {
                     let m = midi(*hz);

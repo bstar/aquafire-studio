@@ -201,6 +201,11 @@ The UI must follow this document closely through the early milestones. Change it
 
 ## Changes made while building
 
+- **2026-12-15: a harmony can be changed.** A harmony track was a plain audio file: another interval or key meant deleting it and making a new one, and it could not differ from one part of the song to the next.
+  - **A harmony track remembers what it sings** (the track, the interval, the key, and stretches that differ), so it can be changed and **sung again in place**: its name, level, pan, stack, sends and place in the song stay.
+  - **Mix tab, Harmony card** (first, on a harmony track only): the heading says "*Track* · a third above in A minor". Chips **Octave below · 5th below · 4th below · 3rd below · 3rd above · 4th above · 5th above · 6th above · Octave above** set the interval. With a stretch selected in the lanes the row is headed "The selected stretch sings", the chips change only that stretch, and a **Nothing** chip makes the harmony silent there (a harmony only in the choruses). **Key**: twelve note chips and **major · minor**. The stretches are listed ("Bars 41–49: a third below"). **Sing it again** makes it again from the track as it is now (after a new take); **One harmony all through** forgets the stretches.
+  - Each change is one undo step. A harmony made before this (a plain file) has no card: make it again.
+  - **Control:** `set_harmony {track, steps?, semitones?, key?, from?, to?, silent?, whole?}`.
 - **2026-12-15: a harmony voice from a sung track.** A recorded vocal had no way to get a harmony short of singing it.
   - **Make a harmony** (a track's right-click menu, audio tracks only): **A third above · A third below · A fifth above · A fourth below · An octave above · An octave below**. It makes a **new track right after the track**, named "*Track* harmony", playing a file in the song's audio folder: the track as its clips play it, before its stack, sung again at the new pitch.
   - **How it sounds**: the pitch of the line is followed, each note gets the note that many scale steps away **in the song's key** (so a third is major or minor as the key says), and the voice's pitch pulses are moved closer or apart with each pulse left as it was, so the voice keeps its character. Breaths and consonants are left as they are. A rough or out-of-tune line gives a rough harmony.
