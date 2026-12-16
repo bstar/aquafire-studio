@@ -466,7 +466,7 @@ mod tests {
             group: Some(Stage { tape: Tape::default(), eq: eq(800.0, 6.0), comp }),
             tape: Tape::default(),
             eq: eq(3000.0, -9.0),
-            post: Post { comp, send: Some((0.5, Reverb::default().clamped())), spread: 0.0, echo: None, deess: None, gate: None },
+            post: Post { comp, send: Some((0.5, Reverb::default().clamped())), spread: 0.0, echo: None, deess: None, gate: None, swell: Vec::new() },
         };
         let want = crate::eq::run(&src, &chain);
         assert_eq!(want.channels.len(), 2);

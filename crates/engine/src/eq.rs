@@ -88,6 +88,9 @@ pub struct Post {
     /// How wide the track is made, 0 to 1 (before the send).
     pub spread: f32,
     /// The track's echo and the song's tempo (before the spread).
+    /// The send changing through the audio (a reverb swell): (frame of the audio, gain on
+    /// top of the send) in frame order, a straight line in dB between them. Empty: steady.
+    pub swell: Vec<(u64, f32)>,
     pub echo: Option<(Echo, f64)>,
     /// The de-esser (after the compressor, before the echo).
     pub deess: Option<DeEss>,
@@ -222,7 +225,7 @@ impl Spread {
 
 impl Post {
     pub fn of(song: &Song, t: &Track) -> Post {
-        Post { comp: t.strip.comp, send: t.strip.send_db.map(|db| (10f32.powf(db / 20.0), song.reverb.clamped())), spread: t.strip.spread.clamp(0.0, 1.0), echo: t.strip.echo.map(|e| (e.clamped(), song.bpm)), deess: t.strip.deess.map(DeEss::clamped), gate: t.strip.gate.map(Gate::clamped) }
+        Post { comp: t.strip.comp, send: t.strip.send_db.map(|db| (10f32.powf(db / 20.0), song.reverb.clamped())), spread: t.strip.spread.clamp(0.0, 1.0), echo: t.strip.echo.map(|e| (e.clamped(), song.bpm)), swell: Vec::new(), deess: t.strip.deess.map(DeEss::clamped), gate: t.strip.gate.map(Gate::clamped) }
     }
 
     pub fn active(&self) -> bool {
@@ -240,6 +243,9 @@ impl Post {
         }
         if let Some((g, r)) = &self.send {
             (g.to_bits(), r.sound_key()).hash(&mut h);
+            for (at, g) in &self.swell {
+                (at, g.to_bits()).hash(&mut h);
+            }
         }
         if self.spread > 0.0 {
             ("spread", self.spread.to_bits()).hash(&mut h);
@@ -307,8 +313,15 @@ impl Post {
                 channels.push(channels[0].clone());
             }
             let (a, b) = channels.split_at_mut(1);
-            for (l, r) in a[0].iter_mut().zip(b[0].iter_mut()) {
-                let (wl, wr) = verb.run((*l + *r) * 0.5);
+            // The swell turns up what goes into the reverb, so a tail already ringing is
+            // left to ring.
+            let line = crate::render::Rides(std::sync::Arc::new(self.swell.clone()));
+            let mut g = 1.0f32;
+            for (i, (l, r)) in a[0].iter_mut().zip(b[0].iter_mut()).enumerate() {
+                if !self.swell.is_empty() && i % 64 == 0 {
+                    g = line.at(i as u64);
+                }
+                let (wl, wr) = verb.run((*l + *r) * 0.5 * g);
                 *l += wl;
                 *r += wr;
             }
@@ -372,6 +385,27 @@ pub fn run(audio: &Audio, c: &Chain) -> Audio {
     Audio { sample_rate: audio.sample_rate, channels }
 }
 
+/// A track's send rides as its audio meets them: each point's place in the song as a frame
+/// of the audio `t` plays there (the clip over it, or the nearest), with the gain it adds.
+pub fn swell(song: &Song, t: &RenderTrack) -> Vec<(u64, f32)> {
+    let Some(track) = song.tracks.get(t.owner) else { return Vec::new() };
+    if track.strip.send_rides.is_empty() || track.strip.send_db.is_none() || t.clips.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<(u64, f32)> = track
+        .strip
+        .send_rides
+        .iter()
+        .map(|r| {
+            let at = (r.t_s.max(0.0) * song.sample_rate as f64).round() as u64;
+            let c = t.clips.iter().min_by_key(|c| if at < c.start { c.start - at } else { at.saturating_sub(c.start + c.len) }).unwrap();
+            (c.src + at.clamp(c.start, c.start + c.len) - c.start, r.db)
+        })
+        .collect();
+    out.sort_by_key(|p| p.0);
+    out
+}
+
 impl EqCache {
     /// Swaps each track's audio for its EQ'd copy. `wait` makes missing copies now (a bounce);
     /// otherwise they are made in the background and [`EqCache::poll`] says when to call this
@@ -387,7 +421,8 @@ impl EqCache {
             // after another: a bounce right after opening a song has them all to make.
             let mut jobs: Vec<(usize, u64, Arc<Audio>, Chain)> = Vec::new();
             for t in tracks.iter() {
-                let Some(chain) = Chain::of(song, t.owner) else { continue };
+                let Some(mut chain) = Chain::of(song, t.owner) else { continue };
+                chain.post.swell = swell(song, t);
                 let ptr = Arc::as_ptr(&t.audio) as usize;
                 let key = chain.key();
                 // A track already swapped for its copy is found by the audio it came from.
@@ -409,7 +444,8 @@ impl EqCache {
             }
         }
         for (i, t) in tracks.iter_mut().enumerate() {
-            let Some(chain) = Chain::of(song, t.owner) else { continue };
+            let Some(mut chain) = Chain::of(song, t.owner) else { continue };
+            chain.post.swell = swell(song, t);
             let ptr = Arc::as_ptr(&t.audio) as usize;
             let key = chain.key();
             let e = self.map.entry(ptr).or_insert_with(|| Entry { src: t.audio.clone(), out: None, running: None, want: None, seen: true });
@@ -534,6 +570,23 @@ mod tests {
     }
 
     #[test]
+    fn a_swell_turns_the_reverb_up_where_it_is_and_nowhere_else() {
+        // A steady tone with a send; the swell adds 12 dB over the second half.
+        let tone: Vec<f32> = (0..96_000).map(|i| (i as f32 * 0.05).sin() * 0.3).collect();
+        let wet = |swell: Vec<(u64, f32)>| {
+            let post = Post { send: Some((0.5, Reverb::default().clamped())), swell, ..Default::default() };
+            let mut ch = vec![tone.clone()];
+            post.run(48_000, &mut ch);
+            let rms = |a: usize, b: usize| (ch[0][a..b].iter().zip(&tone[a..b]).map(|(y, x)| (y - x) * (y - x)).sum::<f32>() / (b - a) as f32).sqrt();
+            (rms(24_000, 40_000), rms(80_000, 96_000), post.key())
+        };
+        let (flat, up) = (wet(Vec::new()), wet(vec![(48_000, 0.0), (72_000, 12.0)]));
+        assert!((up.0 / flat.0 - 1.0).abs() < 0.01, "before the swell {} {}", up.0, flat.0);
+        assert!(up.1 / flat.1 > 3.0 && up.1 / flat.1 < 4.5, "after it {} {}", up.1, flat.1);
+        assert_ne!(up.2, flat.2);
+    }
+
+    #[test]
     fn an_echo_repeats_a_track_in_time_with_the_song() {
         // One click; an eighth at 120 BPM is a quarter of a second.
         let mut ch = vec![vec![0.0f32; 48_000]];
@@ -573,9 +626,9 @@ mod tests {
         assert!(l.iter().zip(&r).zip(&mono).all(|((a, b), m)| ((a + b) * 0.5 - m).abs() < 1e-5), "left plus right is the sound as it was");
         // In the strip: one channel becomes two, and no spread leaves it alone.
         let mut ch = vec![mono.clone()];
-        Post { comp: Compressor::default(), send: None, spread: 0.5, echo: None, deess: None, gate: None }.run(48_000, &mut ch);
+        Post { comp: Compressor::default(), send: None, spread: 0.5, echo: None, deess: None, gate: None, swell: Vec::new() }.run(48_000, &mut ch);
         assert_eq!(ch.len(), 2);
-        assert!(!Post { comp: Compressor::default(), send: None, spread: 0.0, echo: None, deess: None, gate: None }.active());
+        assert!(!Post { comp: Compressor::default(), send: None, spread: 0.0, echo: None, deess: None, gate: None, swell: Vec::new() }.active());
     }
 
     #[test]
@@ -585,7 +638,7 @@ mod tests {
             let (decay_s, predelay_ms) = kind.defaults();
             let mut dry = noise(sr * 2).iter().map(|v| v * 0.25).collect::<Vec<_>>();
             dry.extend(vec![0.0; sr]);
-            let post = Post { comp: Compressor::default(), spread: 0.0, echo: None, deess: None, gate: None, send: Some((1.0, Reverb { kind, decay_s, predelay_ms, ..Default::default() })) };
+            let post = Post { comp: Compressor::default(), spread: 0.0, echo: None, deess: None, gate: None, swell: Vec::new(), send: Some((1.0, Reverb { kind, decay_s, predelay_ms, ..Default::default() })) };
             let mut ch = vec![dry.clone()];
             post.run(sr as u32, &mut ch);
             assert_eq!(ch.len(), 2, "the reverb is stereo");
@@ -607,7 +660,7 @@ mod tests {
     #[test]
     fn the_compressor_turns_loud_parts_down_and_leaves_quiet_ones() {
         let tone = |a: f32| (0..48_000).map(|i| (i as f32 * 0.06).sin() * a).collect::<Vec<f32>>();
-        let post = Post { comp: Compressor { on: true, threshold_db: -20.0, ratio: 4.0, ..Default::default() }, send: None, spread: 0.0, echo: None, deess: None, gate: None };
+        let post = Post { comp: Compressor { on: true, threshold_db: -20.0, ratio: 4.0, ..Default::default() }, send: None, spread: 0.0, echo: None, deess: None, gate: None, swell: Vec::new() };
         let (mut loud, mut quiet) = (vec![tone(0.5)], vec![tone(0.02), tone(0.02)]);
         post.run(48_000, &mut loud);
         post.run(48_000, &mut quiet);

@@ -494,6 +494,15 @@ pub fn cards(ui: &mut Ui, v: &View, sound: bool) -> Vec<Action> {
                     });
                 });
             });
+            // A send that moves through the song (a swell): said here, and cleared.
+            if !tr.strip.send_rides.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("send moves · {} points", tr.strip.send_rides.len())).font(fonts::ui(12.0)).color(t.dim));
+                    if crate::tone::toggle_chip(ui, t, "Steady", false) {
+                        out.push(Action::Run(Command::SetSendRides { track: name.clone(), points: Vec::new() }));
+                    }
+                });
+            }
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
                 let color = t.accent;

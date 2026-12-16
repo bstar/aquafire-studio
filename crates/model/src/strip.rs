@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 pub const RIDE_OFF_DB: f32 = -60.0;
 pub const RIDE_MAX_DB: f32 = 12.0;
 
+/// The most a send ride adds to the send, and the least (the send shut), dB.
+pub const SEND_RIDE_MAX_DB: f32 = 24.0;
+
 /// One point of a volume ride: the level at a time, on top of the track's fader. Between two
 /// points the level moves in a straight line (in dB); before the first and after the last it
 /// stays where that point puts it.
@@ -30,6 +33,10 @@ pub struct Strip {
     /// is none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub send_db: Option<f32>,
+    /// The send changing through the song (a reverb swell): dB on top of `send_db` at each
+    /// time, a straight line between points and held outside them, as the volume rides are.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub send_rides: Vec<Ride>,
     /// How wide the track is made, 0 (as it is) to 1: its sides are turned up and a mono
     /// sound is given some, in a way that adds up to the same sound in mono.
     #[serde(default, skip_serializing_if = "crate::is_zero")]
@@ -179,6 +186,16 @@ impl Strip {
             }
         }
         self.rides = out;
+        self.send_rides.retain(|r| r.t_s.is_finite() && r.db.is_finite());
+        for r in &mut self.send_rides {
+            r.t_s = r.t_s.max(0.0);
+            r.db = r.db.clamp(RIDE_OFF_DB, SEND_RIDE_MAX_DB);
+        }
+        self.send_rides.sort_by(|a, b| a.t_s.total_cmp(&b.t_s));
+        self.send_rides.dedup_by(|b, a| (a.t_s - b.t_s).abs() < 1e-4 && {
+            *a = *b;
+            true
+        });
         self.send_db = self.send_db.filter(|v| v.is_finite()).map(|v| v.clamp(-40.0, 6.0));
         self.echo = self.echo.map(Echo::clamped);
         self.deess = self.deess.map(DeEss::clamped);
@@ -188,7 +205,15 @@ impl Strip {
 
     /// The ride's level at `t_s`, dB (0 with no rides).
     pub fn ride_db(&self, t_s: f64) -> f32 {
-        let r = &self.rides;
+        Self::line_db(&self.rides, t_s)
+    }
+
+    /// What the send rides add to the send at `t_s`, dB (0 with none).
+    pub fn send_ride_db(&self, t_s: f64) -> f32 {
+        Self::line_db(&self.send_rides, t_s)
+    }
+
+    fn line_db(r: &[Ride], t_s: f64) -> f32 {
         let i = r.partition_point(|p| p.t_s <= t_s);
         match (i.checked_sub(1).map(|k| r[k]), r.get(i)) {
             (None, None) => 0.0,
@@ -201,31 +226,43 @@ impl Strip {
     /// Puts a straight ride from `a` to `b` (seconds, dB) in place of what was between them,
     /// keeping the level outside as it was.
     pub fn ride(&mut self, a: Ride, b: Ride) {
-        let (before, after) = (self.ride_db(a.t_s), self.ride_db(b.t_s));
-        let had = !self.rides.is_empty();
-        self.rides.retain(|r| r.t_s < a.t_s - 1e-4 || r.t_s > b.t_s + 1e-4);
+        Self::put(&mut self.rides, a, b);
+        self.tidy();
+    }
+
+    /// The same for the send: a swell from `a` to `b`.
+    pub fn ride_send(&mut self, a: Ride, b: Ride) {
+        Self::put(&mut self.send_rides, a, b);
+        self.tidy();
+    }
+
+    fn put(rides: &mut Vec<Ride>, a: Ride, b: Ride) {
+        let (before, after) = (Self::line_db(rides, a.t_s), Self::line_db(rides, b.t_s));
+        let had = !rides.is_empty();
+        rides.retain(|r| r.t_s < a.t_s - 1e-4 || r.t_s > b.t_s + 1e-4);
         // Hold the level there was just outside, so only the stretch between changes.
         const EDGE: f64 = 0.002;
         if a.t_s > EDGE && (had || before != a.db) && (before - a.db).abs() > 0.01 {
-            self.rides.push(Ride { t_s: a.t_s - EDGE, db: before });
+            rides.push(Ride { t_s: a.t_s - EDGE, db: before });
         }
-        self.rides.push(a);
-        self.rides.push(b);
+        rides.push(a);
+        rides.push(b);
         if had && (after - b.db).abs() > 0.01 {
-            self.rides.push(Ride { t_s: b.t_s + EDGE, db: after });
+            rides.push(Ride { t_s: b.t_s + EDGE, db: after });
         }
-        self.tidy();
     }
 
     /// Time `len_s` put in at `at_s`: later points move later.
     pub fn insert_time(&mut self, at_s: f64, len_s: f64) {
-        self.rides.iter_mut().filter(|r| r.t_s >= at_s - 1e-6).for_each(|r| r.t_s += len_s);
+        self.rides.iter_mut().chain(&mut self.send_rides).filter(|r| r.t_s >= at_s - 1e-6).for_each(|r| r.t_s += len_s);
     }
 
     /// `a..b` taken out: points inside go, later ones move earlier.
     pub fn remove_time(&mut self, a: f64, b: f64) {
-        self.rides.retain(|r| !(r.t_s >= a - 1e-6 && r.t_s < b - 1e-6));
-        self.rides.iter_mut().filter(|r| r.t_s >= b - 1e-6).for_each(|r| r.t_s -= b - a);
+        for rides in [&mut self.rides, &mut self.send_rides] {
+            rides.retain(|r| !(r.t_s >= a - 1e-6 && r.t_s < b - 1e-6));
+            rides.iter_mut().filter(|r| r.t_s >= b - 1e-6).for_each(|r| r.t_s -= b - a);
+        }
         self.tidy();
     }
 
@@ -298,6 +335,10 @@ mod tests {
     fn a_ride_moves_in_a_straight_line_between_its_points_and_holds_outside() {
         let mut s = Strip::default();
         assert_eq!(s.ride_db(3.0), 0.0);
+        // A send ride is its own line: a swell at the end, the rest as it was.
+        s.ride_send(Ride { t_s: 4.0, db: 0.0 }, Ride { t_s: 6.0, db: 12.0 });
+        assert_eq!((s.send_ride_db(1.0), s.send_ride_db(5.0), s.send_ride_db(9.0), s.ride_db(5.0)), (0.0, 6.0, 12.0, 0.0));
+        s.send_rides.clear();
         s.rides = vec![Ride { t_s: 10.0, db: 0.0 }, Ride { t_s: 20.0, db: -12.0 }];
         assert_eq!((s.ride_db(0.0), s.ride_db(10.0), s.ride_db(15.0), s.ride_db(20.0), s.ride_db(99.0)), (0.0, 0.0, -6.0, -12.0, -12.0));
     }

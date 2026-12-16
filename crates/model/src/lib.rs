@@ -932,7 +932,7 @@ pub mod harmony;
 pub mod strip;
 pub mod stack;
 pub use stack::{Stack, StackPreset};
-pub use strip::{RIDE_MAX_DB, RIDE_OFF_DB, Reverb, Ride, Strip};
+pub use strip::{RIDE_MAX_DB, RIDE_OFF_DB, Reverb, Ride, SEND_RIDE_MAX_DB, Strip};
 pub mod folders;
 pub mod headphones;
 pub use headphones::{Headphone, Headphones};

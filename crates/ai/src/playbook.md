@@ -65,6 +65,7 @@ Sections need not cover the song. To give an uncovered stretch a section, use ad
 - A fade out: ride_volume with "from" where it starts, "to" where it is gone, "to_db" -60. A fade in: "from_db" -60, "to_db" 0.
 - A part that is too loud in one section: ride_volume with from and to a beat apart at the section's start and the same "from_db" (0) and "to_db" (say -4) reversed at its end: one move down at the start, one move back up at the end. Each ride holds its end level until the next point.
 - A single word or note that jumps out: a short dip (down 2–4 dB over a beat before it, back up after). For a whole vocal that is uneven, use the compressor instead.
+- A reverb swell ("the reverb grows at the end of the line", "the last word blooms"): ride_send on that track from where it starts to where it is biggest, "to_db" 8 to 12 (on top of its send, which it needs first). It holds after, so when the part goes on, bring it back with a second ride_send to 0 a beat or two later. The swell turns up what goes into the reverb, so the tail rings on after the voice stops; the audio has to run that long (a clip cut right after the last word cuts the tail). While a knob of the track is being moved, and for a moment after, the send is heard steady. Audio tracks only.
 - set_rides replaces the whole line; with "points":[] it clears it. The musician can also draw it: the Volume line card's "Draw in lane" (volume_line).
 
 ## Stacks: whose tone, tape, EQ and compressor it is (doubled guitars set once)

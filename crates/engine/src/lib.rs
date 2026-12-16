@@ -291,6 +291,20 @@ pub enum Command {
         from_db: Option<f32>,
         to_db: f32,
     },
+    /// A reverb swell (or a drying up) on a stretch of an audio track: how much of it goes to
+    /// the song's reverb moves from `from_db` (left out: what it is there) to `to_db`, dB on
+    /// top of its send (0 = the send as set, up to +24; −60 shuts it), and holds after. The
+    /// track needs a reverb send.
+    RideSend {
+        track: String,
+        from: Pos,
+        to: Pos,
+        #[serde(default)]
+        from_db: Option<f32>,
+        to_db: f32,
+    },
+    /// A track's whole send line: the points replace every one it had; none clears it.
+    SetSendRides { track: String, points: Vec<RidePoint> },
     /// A track's compressor, after its EQ and before its fader: evens out loud and soft.
     SetCompressor {
         track: String,
@@ -3090,6 +3104,49 @@ impl Engine {
                 })?;
                 let say = |v: f32| if v <= aquafire_studio_model::RIDE_OFF_DB { "silence".to_string() } else { format!("{v:+.1} dB") };
                 format!("{name} volume rides from {} to {}", say(a), say(b))
+            }
+            Command::RideSend { track, from, to, from_db, to_db } => {
+                let (name, a, b) = self.edit(|s| {
+                    let id = Self::find_track(s, track)?;
+                    let (a, b) = (resolve_pos(s, from).map_err(Error::Invalid)?, resolve_pos(s, to).map_err(Error::Invalid)?);
+                    if b <= a {
+                        return Err(Error::Invalid("the swell's end has to be after its start".into()));
+                    }
+                    if !to_db.is_finite() || from_db.is_some_and(|v| !v.is_finite()) {
+                        return Err(Error::Invalid("the swell's levels have to be numbers (dB)".into()));
+                    }
+                    let clamp = |v: f32| v.clamp(aquafire_studio_model::RIDE_OFF_DB, aquafire_studio_model::SEND_RIDE_MAX_DB);
+                    let t = s.track_mut(id).unwrap();
+                    if t.is_midi() {
+                        return Err(Error::Invalid(format!("{} plays notes: the send can be moved through the song on an audio track only", t.name)));
+                    }
+                    if t.strip.send_db.is_none() {
+                        return Err(Error::Invalid(format!("{} has no reverb send to move: give it one first (set_send)", t.name)));
+                    }
+                    let a_db = clamp(from_db.unwrap_or_else(|| t.strip.send_ride_db(a)));
+                    t.strip.ride_send(aquafire_studio_model::Ride { t_s: a, db: a_db }, aquafire_studio_model::Ride { t_s: b, db: clamp(*to_db) });
+                    Ok((t.name.clone(), a_db, clamp(*to_db)))
+                })?;
+                let say = |v: f32| if v <= aquafire_studio_model::RIDE_OFF_DB { "shut".to_string() } else { format!("{v:+.1} dB") };
+                format!("{name} reverb send rides from {} to {} (on top of its send)", say(a), say(b))
+            }
+            Command::SetSendRides { track, points } => {
+                let (name, n) = self.edit(|s| {
+                    let id = Self::find_track(s, track)?;
+                    let mut rides = Vec::with_capacity(points.len());
+                    for p in points {
+                        let t_s = resolve_pos(s, &p.at).map_err(Error::Invalid)?;
+                        rides.push(aquafire_studio_model::Ride { t_s: t_s.min(s.length_s), db: p.db });
+                    }
+                    let t = s.track_mut(id).unwrap();
+                    if t.is_midi() && !rides.is_empty() {
+                        return Err(Error::Invalid(format!("{} plays notes: the send can be moved through the song on an audio track only", t.name)));
+                    }
+                    t.strip.send_rides = rides;
+                    t.strip.tidy();
+                    Ok((t.name.clone(), t.strip.send_rides.len()))
+                })?;
+                if n == 0 { format!("{name} reverb send: steady") } else { format!("{name} reverb send: {n} points") }
             }
             Command::SetCompressor { track, on, threshold_db, ratio, attack_ms, release_ms, makeup_db } => {
                 let (name, c) = self.edit(|s| {
@@ -6418,7 +6475,7 @@ impl Engine {
             bpm: s.bpm,
             bar1_offset_s: s.bar1_offset_s,
             bars: s.bar_count(),
-            tracks: s.tracks.iter().map(|t| format!("{} ({:?}, {:+.1} dB{}{}{})", t.name, t.role, t.gain_db, if t.mute { ", muted" } else { "" }, if t.solo { ", solo" } else { "" }, s.group_of(t).map(|g| format!(", in group {}", g.name)).unwrap_or_default()) + &t.midi.as_ref().map(|m| format!(", MIDI drums playing {}{}, {} notes{}", m.instrument.label(), m.profile.as_ref().map(|p| format!(" (kit profile {p})")).unwrap_or_default(), m.notes.len(), drum_mix_text(&m.mix))).unwrap_or_default() + &if t.eq.bands.is_empty() { String::new() } else { format!(", EQ {}", t.eq.describe()) } + &if t.tape.on { format!(", tape {}", t.tape.describe()) } else { String::new() } + &if t.strip.comp.on { format!(", compressor {:.0} dB {:.1}:1", t.strip.comp.threshold_db, t.strip.comp.ratio) } else { String::new() } + &t.strip.send_db.map(|d| format!(", reverb send {d:+.1} dB")).unwrap_or_default() + &t.strip.gate.map(|g| format!(", gate {:.0} dB down under {:.0} dB", g.range_db, g.threshold_db)).unwrap_or_default() + &t.strip.deess.map(|d| format!(", de-esser {:.0} dB above {:.1} kHz", d.amount_db, d.freq_hz / 1000.0)).unwrap_or_default() + &t.tune.as_ref().map(|n| format!(", tuned {}", n.describe(s.track(n.to).map_or("a track that is gone", |o| o.name.as_str())))).unwrap_or_default() + &t.strip.echo.map(|e| format!(", echo {} {:+.1} dB{}", e.note(), e.level_db, if e.stereo { " stereo" } else { "" })).unwrap_or_default() + &if t.strip.spread > 0.0 { format!(", spread {:.0}%", t.strip.spread * 100.0) } else { String::new() } + &if t.strip.rides.is_empty() { String::new() } else { format!(", {}", t.strip.summary()) }).collect(),
+            tracks: s.tracks.iter().map(|t| format!("{} ({:?}, {:+.1} dB{}{}{})", t.name, t.role, t.gain_db, if t.mute { ", muted" } else { "" }, if t.solo { ", solo" } else { "" }, s.group_of(t).map(|g| format!(", in group {}", g.name)).unwrap_or_default()) + &t.midi.as_ref().map(|m| format!(", MIDI drums playing {}{}, {} notes{}", m.instrument.label(), m.profile.as_ref().map(|p| format!(" (kit profile {p})")).unwrap_or_default(), m.notes.len(), drum_mix_text(&m.mix))).unwrap_or_default() + &if t.eq.bands.is_empty() { String::new() } else { format!(", EQ {}", t.eq.describe()) } + &if t.tape.on { format!(", tape {}", t.tape.describe()) } else { String::new() } + &if t.strip.comp.on { format!(", compressor {:.0} dB {:.1}:1", t.strip.comp.threshold_db, t.strip.comp.ratio) } else { String::new() } + &t.strip.send_db.map(|d| format!(", reverb send {d:+.1} dB{}", if t.strip.send_rides.is_empty() { String::new() } else { format!(" moving through the song ({} points, up to {:+.1} dB on top)", t.strip.send_rides.len(), t.strip.send_rides.iter().map(|r| r.db).fold(f32::MIN, f32::max)) })).unwrap_or_default() + &t.strip.gate.map(|g| format!(", gate {:.0} dB down under {:.0} dB", g.range_db, g.threshold_db)).unwrap_or_default() + &t.strip.deess.map(|d| format!(", de-esser {:.0} dB above {:.1} kHz", d.amount_db, d.freq_hz / 1000.0)).unwrap_or_default() + &t.tune.as_ref().map(|n| format!(", tuned {}", n.describe(s.track(n.to).map_or("a track that is gone", |o| o.name.as_str())))).unwrap_or_default() + &t.strip.echo.map(|e| format!(", echo {} {:+.1} dB{}", e.note(), e.level_db, if e.stereo { " stereo" } else { "" })).unwrap_or_default() + &if t.strip.spread > 0.0 { format!(", spread {:.0}%", t.strip.spread * 100.0) } else { String::new() } + &if t.strip.rides.is_empty() { String::new() } else { format!(", {}", t.strip.summary()) }).collect(),
             sections: s.sections.clone(),
             sync: s.sync.clone(),
             clips: s.tracks.iter().filter_map(|t| describe_clips(s, t, self.file_len(t.id)).map(|d| format!("{}: {d}", t.name))).collect(),
@@ -7420,6 +7477,14 @@ mod tests {
         e.undo().unwrap();
         assert_eq!(e.song().unwrap().tracks[0].strip, strip);
         e.execute(Command::SetRides { track: "Vox".into(), points: vec![], stroke: None }, Who::You).unwrap();
+        // A reverb swell needs a send, then is its own line.
+        let swell = || Command::RideSend { track: "Vox".into(), from: Pos::At("6s".into()), to: Pos::At("8s".into()), from_db: None, to_db: 12.0 };
+        assert!(e.execute(swell(), Who::You).is_err());
+        e.execute(Command::SetSend { track: "Vox".into(), db: Some(-10.0) }, Who::You).unwrap();
+        assert_eq!(e.execute(swell(), Who::You).unwrap(), "Vox reverb send rides from +0.0 dB to +12.0 dB (on top of its send)");
+        assert_eq!(e.song().unwrap().tracks[0].strip.send_ride_db(7.0), 6.0);
+        assert_eq!(e.execute(Command::SetSendRides { track: "Vox".into(), points: vec![] }, Who::You).unwrap(), "Vox reverb send: steady");
+        e.execute(Command::SetSend { track: "Vox".into(), db: None }, Who::You).unwrap();
         assert!(e.render.load().rides[0].0.is_empty());
 
         // The compressor and the send change what the track plays: a stereo copy with a tail.
