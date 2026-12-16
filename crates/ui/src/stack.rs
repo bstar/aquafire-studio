@@ -82,7 +82,8 @@ pub fn header(ui: &mut Ui, t: &Theme, song: &Song, of: Of, album: &Path, st: &mu
             }
             Of::Track(tr) => {
                 badge(ui, "STACK · ON THIS TRACK", t.dim, t.bg);
-                text(ui, format!("{}. Tone, tape, EQ and compressor here are {}'s own.", Stack { tone: song.tone_of(tr).cloned(), ..Stack::of(tr) }.summary(), tr.name), t.dim);
+                let what = if tr.line_in.is_some() { "Tape, EQ and compressor" } else { "Tone, tape, EQ and compressor" };
+                text(ui, format!("{}. {what} here are {}'s own.", Stack { tone: song.tone_of(tr).cloned(), ..Stack::of(tr) }.summary(), tr.name), t.dim);
             }
         });
         ui.add_space(6.0);

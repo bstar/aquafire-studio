@@ -856,7 +856,7 @@ impl App {
     /// Runs a quick command on the UI thread (falls back to a worker if a job holds the engine).
     /// Picking a track recorded here puts its tone in use. Other tracks leave the tone alone.
     fn follow_track_tone(&mut self) {
-        let recorded = |t: &aquafire_studio_model::Track| t.source == aquafire_studio_model::Source::Recorded && t.midi.is_none();
+        let recorded = |t: &aquafire_studio_model::Track| t.takes_a_tone();
         let pick = self.selected_track.filter(|id| self.snap.song.as_ref().and_then(|s| s.track(*id)).is_some_and(recorded));
         // A picked group whose stack has a tone: the tone is reached through one of its tracks.
         let pick = pick.or_else(|| {
@@ -3151,6 +3151,21 @@ impl App {
                         let color = lanes::track_color(&t, tr);
                         let album = self.snap.tone.album.clone();
                         let mut own_cards = true;
+                        // What a track made here records: the guitar amp, or a microphone.
+                        if tr.source == aquafire_studio_model::Source::Recorded && tr.midi.is_none() {
+                            let inputs = self.audio.inputs().len().clamp(1, 8) as u8;
+                            widgets::card(ui, &t, |ui| {
+                                ui.add_space(6.0);
+                                for cmd in tone::input_row(ui, &t, &tr.name, tr.line_in, inputs) {
+                                    track_acts.push(track::Action::Run(cmd));
+                                }
+                                if let Some(n) = tr.line_in {
+                                    ui.label(RichText::new(format!("Input {n} as it is: no amp, cabinet or guitar effects. Arm it and set its level in Record.")).font(fonts::ui(12.0)).color(t.dim));
+                                }
+                                ui.add_space(4.0);
+                            });
+                            ui.add_space(CARD_GAP);
+                        }
                         if tr.midi.is_none() {
                             if let Some(g) = song.group_of(tr).filter(|g| g.stack.is_some()) {
                                 // The stack is the group's: none of it shows on the track.
@@ -3277,6 +3292,8 @@ impl App {
                     Mode::Tone if keys_shows => {}
                     // A track whose tone is its group's shows none: it is on the group.
                     Mode::Tone if self.tone_on_group() => {}
+                    // A track that records a microphone has no guitar tone.
+                    Mode::Tone if self.snap.song.as_deref().is_some_and(|s| self.selected_track.and_then(|id| s.track(id)).is_some_and(|t| t.line_in.is_some())) => {}
                     Mode::Tone => plugin_scope(ui, |ui| self.tone_workbench(ui)),
                     Mode::Record => {
                         // The guitar's way in: its port, meters and monitoring.

@@ -1619,6 +1619,24 @@ pub enum InputAction {
     Run(Command),
 }
 
+/// What a track made here records: the guitar input through the tone, or one of the
+/// interface's inputs as it is (a microphone). One row of buttons.
+pub fn input_row(ui: &mut Ui, t: &Theme, name: &str, line: Option<u8>, inputs: u8) -> Vec<Command> {
+    let mut out = Vec::new();
+    ui.horizontal_wrapped(|ui| {
+        dim(ui, t, &format!("{name} records"));
+        if widgets::fl_button(ui, t, "Guitar amp", Some(line.is_none()), crate::fl::Face::Up, 24.0).on_hover_text("The guitar input, played through the tone").clicked() && line.is_some() {
+            out.push(Command::SetTrackInput { track: name.to_string(), input: None });
+        }
+        for n in 1..=inputs.max(2) {
+            if widgets::fl_button(ui, t, &format!("Input {n}"), Some(line == Some(n)), crate::fl::Face::Up, 24.0).on_hover_text(format!("The interface's input {n} as it is: a microphone or a line, with no amp")).clicked() && line != Some(n) {
+                out.push(Command::SetTrackInput { track: name.to_string(), input: Some(n) });
+            }
+        }
+    });
+    out
+}
+
 /// The inspector's Input card in Tone mode.
 pub fn input_card(ui: &mut Ui, v: &InputView) -> Vec<InputAction> {
     let t = v.t;
@@ -1641,17 +1659,9 @@ pub fn input_card(ui: &mut Ui, v: &InputView) -> Vec<InputAction> {
         }
         // What the armed track records: the guitar through the tone, or an input as it is.
         if let Some(name) = v.armed {
-            ui.horizontal_wrapped(|ui| {
-                dim(ui, t, &format!("{name} records"));
-                if widgets::fl_button(ui, t, "Guitar amp", Some(v.line.is_none()), crate::fl::Face::Up, 24.0).on_hover_text("The guitar input, played through the tone").clicked() && v.line.is_some() {
-                    out.push(InputAction::Run(Command::SetTrackInput { track: name.to_string(), input: None }));
-                }
-                for n in 1..=v.inputs.max(2) {
-                    if widgets::fl_button(ui, t, &format!("Input {n}"), Some(v.line == Some(n)), crate::fl::Face::Up, 24.0).on_hover_text(format!("The interface's input {n} as it is: a microphone or a line, with no amp")).clicked() && v.line != Some(n) {
-                        out.push(InputAction::Run(Command::SetTrackInput { track: name.to_string(), input: Some(n) }));
-                    }
-                }
-            });
+            for cmd in input_row(ui, t, name, v.line, v.inputs) {
+                out.push(InputAction::Run(cmd));
+            }
         }
         if let Some(n) = v.line {
             meter(ui, t, "IN ", v.in_db, t.ok);
