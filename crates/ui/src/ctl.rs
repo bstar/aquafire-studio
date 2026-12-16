@@ -31,7 +31,7 @@ pub(crate) enum UiCmd {
     #[serde(alias = "note_editor")]
     DrumEditor { open: Option<bool>, track: Option<Value>, grid: Option<String>, zoom: Option<f32>, follow: Option<bool>, paint: Option<bool>, used_only: Option<bool>, bar: Option<f64> },
     TabView { open: Option<bool>, track: Option<Value>, zoom: Option<f32>, follow: Option<bool>, bar: Option<f64> },
-    PitchView { open: Option<bool>, track: Option<Value>, zoom: Option<f32>, row: Option<f32>, follow: Option<bool>, bar: Option<f64>, low: Option<String> },
+    PitchView { open: Option<bool>, track: Option<Value>, zoom: Option<f32>, row: Option<f32>, follow: Option<bool>, bar: Option<f64>, low: Option<String>, repeat_from: Option<f64>, repeat_to: Option<f64>, repeat: Option<bool> },
     Tuner { open: bool },
     VolumeLine { open: bool },
     ToneBlock { block: String },
@@ -375,7 +375,7 @@ impl App {
                     self.tab.show(None);
                 }
             }
-            UiCmd::PitchView { open, track, zoom, row, follow, bar, low } => {
+            UiCmd::PitchView { open, track, zoom, row, follow, bar, low, repeat_from, repeat_to, repeat } => {
                 if open != Some(false) {
                     let id = match &track {
                         Some(v) => Some(self.track_named(v)?),
@@ -404,6 +404,17 @@ impl App {
                     }
                     if let Some(l) = low {
                         self.pitch.low = aquafire_studio_model::harmony::parse_pitch(&l).ok_or("low is a pitch: \"C3\" or a MIDI number")?;
+                    }
+                    match (repeat_from, repeat_to, repeat) {
+                        (None, None, Some(false)) => self.pitch.range = None,
+                        (Some(a), Some(b), on) if on != Some(false) => {
+                            if !(a.is_finite() && b.is_finite() && b > a && a >= song.s_to_bar(0.0) - 1e-6 && b <= song.s_to_bar(song.length_s) + 1e-6) {
+                                return Err("the editor's repeat needs repeat_from < repeat_to, both bar numbers inside the song".into());
+                            }
+                            self.pitch.range = Some((a, b));
+                        }
+                        (None, None, _) => {}
+                        _ => return Err("the editor's repeat: repeat_from and repeat_to together (bar numbers, 54.5 is half way through bar 54), or repeat=false to end it".into()),
                     }
                 } else {
                     self.pitch.show(None);
@@ -775,6 +786,8 @@ impl App {
                     "left_bar": song.filter(|_| self.pitch.left_beat.is_finite()).map(|s| ((1.0 + self.pitch.left_beat / s.beats_per_bar as f64) * 100.0).round() / 100.0),
                     "lowest_pitch": Some(self.pitch.low).filter(|l| l.is_finite()).map(|l| aquafire_studio_model::harmony::pitch_text(l.round())),
                     "follow": self.pitch.follow,
+                    "repeat": self.pitch.range.map(|(a, b)| json!({ "from_bar": a, "to_bar": b })),
+                    "song_loop_kept": self.pitch.kept.flatten().map(|(a, b)| json!({ "from_bar": a, "to_bar": b })),
                 })),
                 "tab_view": self.tab_track().and_then(|id| song.and_then(|s| s.track(id))).map(|t| json!({
                     "track": t.name,

@@ -47,6 +47,9 @@ pub struct Resume {
     /// The track the pitch editor was open on.
     #[serde(default)]
     pub pitch_view: Option<u32>,
+    /// The pitch editor's own repeat (bar numbers).
+    #[serde(default)]
+    pub pitch_range: Option<(f64, f64)>,
 }
 
 fn resume_path() -> PathBuf {

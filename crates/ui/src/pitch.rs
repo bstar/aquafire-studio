@@ -2,7 +2,9 @@
 //! area. Time runs left to right and pitch bottom to top, one row a semitone. Each note is a
 //! block where it plays now, with the pitch as it was sung, as it plays and as the followed
 //! track sings it drawn through it. Drag a note up or down to put it on another pitch by
-//! hand; right-click one set by hand to give it back to the tuning.
+//! hand; right-click one set by hand to give it back to the tuning. The ruler on top moves the
+//! playhead (drag it, or the arrow keys) and takes the editor's own repeat: drag along it and
+//! that stretch goes round while the editor is open; the song's own loop comes back after.
 
 use crate::fonts;
 use crate::lanes;
@@ -31,6 +33,10 @@ enum Drag {
     Pan,
     /// A note being moved: the note as it was, and how far the pointer has gone (pixels up).
     Note { note: TuneViewNote, up: f32, free: bool },
+    /// The playhead taken along: the beat it was last put on.
+    Seek { last: f64 },
+    /// The repeat being drawn in the ruler: the beat it is held at and the beat under the pointer.
+    Range { from: f64, to: f64 },
 }
 
 pub struct State {
@@ -51,11 +57,23 @@ pub struct State {
     pub data: Option<(u64, TuneView)>,
     /// What the pointer is over, for the readout.
     pub hover: String,
+    /// The editor's own repeat (bar numbers): goes round while the editor is open, and is
+    /// kept for the track while the app runs.
+    pub range: Option<(f64, f64)>,
+    range_track: Option<u32>,
+    /// The repeat as it was last handed to the engine, and the song's own loop from before
+    /// the editor took over (put back when the repeat goes or the editor closes).
+    pub applied: Option<(f64, f64)>,
+    pub kept: Option<Option<(f64, f64)>>,
+    /// The song that repeat and loop belong to.
+    pub song: Option<std::path::PathBuf>,
+    /// Beats across the view, as last drawn.
+    pub visible: f64,
 }
 
 impl Default for State {
     fn default() -> State {
-        State { open: None, zoom: 110.0, row: 26.0, left_beat: f64::NAN, low: f32::NAN, follow: true, drag: Drag::None, data: None, hover: String::new() }
+        State { open: None, zoom: 110.0, row: 26.0, left_beat: f64::NAN, low: f32::NAN, follow: true, drag: Drag::None, data: None, hover: String::new(), range: None, range_track: None, applied: None, kept: None, song: None, visible: 0.0 }
     }
 }
 
@@ -67,6 +85,19 @@ impl State {
             self.low = f32::NAN;
             self.drag = Drag::None;
             self.data = None;
+        }
+        if let Some(id) = track
+            && self.range_track != Some(id)
+        {
+            self.range_track = Some(id);
+            self.range = None;
+        }
+    }
+
+    /// The playhead has been put on `beat` (from bar 1): the view comes along if it left it.
+    pub fn show_beat(&mut self, beat: f64) {
+        if self.visible > 0.0 && self.left_beat.is_finite() && (beat < self.left_beat + self.visible * 0.04 || beat > self.left_beat + self.visible * 0.96) {
+            self.left_beat = beat - self.visible * PLAYHEAD_AT;
         }
     }
 
@@ -91,6 +122,24 @@ pub enum Action {
     /// Move the playhead to this bar number.
     Locate(f64),
     Close,
+}
+
+/// The keys that would otherwise be the song view's, taken first: ← and → step the playhead a
+/// beat (Shift: a bar, Alt: a sixteenth), and L ends the editor's repeat. Gives the beat (from
+/// bar 1) the playhead goes to.
+pub fn early_keys(ctx: &egui::Context, st: &mut State, play_beat: f64, beats_per_bar: u32) -> Option<f64> {
+    if st.range.is_some() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::L)) {
+        st.range = None;
+    }
+    let (back, on) = ctx.input_mut(|i| (i.consume_key(egui::Modifiers::NONE, Key::ArrowLeft), i.consume_key(egui::Modifiers::NONE, Key::ArrowRight)));
+    if back == on {
+        return None;
+    }
+    let step = ctx.input(|i| if i.modifiers.shift { beats_per_bar as f64 } else if i.modifiers.alt { 0.25 } else { 1.0 });
+    let at = play_beat / step;
+    let to = if on { (at + 1e-3).floor() + 1.0 } else { (at - 1e-3).ceil() - 1.0 } * step;
+    st.show_beat(to);
+    Some(to)
 }
 
 /// The view's keys.
@@ -147,8 +196,14 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View, st: &mut State) -> Vec<Action> {
         if by_hand > 0 && widgets::pill_sized(ui, t, "All as tuned", false, 28.0).on_hover_text("Give every note set by hand back to the tuning").clicked() {
             out.push(Action::Run(Command::SetTuneNote { track: name.clone(), from: None, to: None, pitch: None }));
         }
+        if let Some((a, b)) = st.range {
+            let said = format!("Repeat {} → {}  ✕", aquafire_studio_model::fmt_position(a, song.beats_per_bar), aquafire_studio_model::fmt_position(b, song.beats_per_bar));
+            if widgets::pill_sized(ui, t, &said, true, 28.0).on_hover_text("L · end the editor's repeat; the song's own loop comes back").clicked() {
+                st.range = None;
+            }
+        }
         ui.add_space(6.0);
-        let text = if st.hover.is_empty() { "Drag a note up or down · Shift: between notes · Ctrl+click: cut it in two · right-click: as tuned · Alt+wheel: taller rows".to_string() } else { st.hover.clone() };
+        let text = if st.hover.is_empty() { "Drag a note up or down · Shift: between notes · Ctrl+click: cut it in two · right-click: as tuned · ruler: drag a repeat, drag the playhead · ← →: step".to_string() } else { st.hover.clone() };
         ui.label(egui::RichText::new(text).font(fonts::mono(12.0)).color(t.dim));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if widgets::pill_sized(ui, t, "Close (Esc)", false, 28.0).clicked() {
@@ -171,6 +226,7 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View, st: &mut State) -> Vec<Action> {
     let grid = Rect::from_min_max(Pos2::new(area.left() + RAIL_W, area.top() + HEAD_H), area.max);
     let head = Rect::from_min_max(Pos2::new(grid.left(), area.top()), Pos2::new(grid.right(), grid.top()));
     let visible = (grid.width() / st.zoom) as f64;
+    st.visible = visible;
     if st.low.is_nan() {
         // The rows as tall as lets everything sung fit, but for the odd stray note.
         let mut all: Vec<f32> = data.notes.iter().filter(|n| n.to_s - n.from_s > 0.08).map(|n| n.plays).collect();
@@ -228,15 +284,48 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View, st: &mut State) -> Vec<Action> {
     let s_at0 = |x: f32| s_of(left0, x);
 
     // ---- The pointer ----------------------------------------------------------------------
-    let shift = ui.input(|i| i.modifiers.shift);
+    let (shift, alt) = ui.input(|i| (i.modifiers.shift, i.modifiers.alt));
+    // A place in time under the pointer: on the beat, or with Shift anywhere.
+    let beat_at0 = |x: f32, free: bool| {
+        let b = (left0 + ((x - grid.left()) / zoom) as f64).clamp(beat_of(0.0), total);
+        let fine = if zoom >= 240.0 { 4.0 } else if zoom >= 90.0 { 2.0 } else { 1.0 };
+        if free { b } else { ((b * fine).round() / fine).clamp(beat_of(0.0), total) }
+    };
+    let bar_of = |beat: f64| 1.0 + beat / bpb;
+    let edge_x = |bar: f64| grid.left() + (((bar - 1.0) * bpb - left0) * zoom as f64) as f32;
+    let play_x0 = grid.left() + ((play_beat - left0) * zoom as f64) as f32;
     if resp.drag_started_by(egui::PointerButton::Primary) {
-        st.drag = match resp.interact_pointer_pos().and_then(note_at0) {
-            Some(note) => Drag::Note { note, up: 0.0, free: shift },
-            None => Drag::Pan,
+        st.drag = match resp.interact_pointer_pos() {
+            // Alt: the playhead taken along, as in the ruler.
+            Some(pos) if alt => {
+                let b = beat_at0(pos.x, shift);
+                out.push(Action::Locate(bar_of(b)));
+                Drag::Seek { last: b }
+            }
+            pos => match pos.and_then(note_at0) {
+                Some(note) => Drag::Note { note, up: 0.0, free: shift },
+                None => Drag::Pan,
+            },
         };
     }
-    if resp.dragged_by(egui::PointerButton::Primary) {
-        let d = resp.drag_delta();
+    if head_resp.drag_started_by(egui::PointerButton::Primary)
+        && let Some(pos) = ui.input(|i| i.pointer.press_origin())
+    {
+        let near = |x: f32| (pos.x - x).abs() <= 7.0;
+        st.drag = match st.range {
+            // The playhead, an end of the repeat, or a new repeat from here.
+            _ if near(play_x0) => Drag::Seek { last: play_beat },
+            Some((a, b)) if near(edge_x(a)) => Drag::Range { from: (b - 1.0) * bpb, to: (a - 1.0) * bpb },
+            Some((a, b)) if near(edge_x(b)) => Drag::Range { from: (a - 1.0) * bpb, to: (b - 1.0) * bpb },
+            _ => {
+                let b = beat_at0(pos.x, shift);
+                Drag::Range { from: b, to: b }
+            }
+        };
+    }
+    if resp.dragged_by(egui::PointerButton::Primary) || head_resp.dragged_by(egui::PointerButton::Primary) {
+        let d = if resp.dragged() { resp.drag_delta() } else { head_resp.drag_delta() };
+        let at = ui.input(|i| i.pointer.interact_pos()).map(|q| q.x.clamp(grid.left(), grid.right()));
         match &mut st.drag {
             Drag::Note { up, free, .. } => {
                 *up -= d.y;
@@ -246,8 +335,27 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View, st: &mut State) -> Vec<Action> {
                 st.left_beat -= (d.x / zoom) as f64;
                 st.low += d.y / row;
             }
+            Drag::Seek { last } => {
+                if let Some(b) = at.map(|x| beat_at0(x, shift)).filter(|b| (b - *last).abs() > 1e-6) {
+                    *last = b;
+                    out.push(Action::Locate(bar_of(b)));
+                }
+            }
+            Drag::Range { to, .. } => {
+                if let Some(x) = at {
+                    *to = beat_at0(x, shift);
+                }
+            }
             Drag::None => {}
         }
+    }
+    if head_resp.drag_stopped() {
+        if let Drag::Range { from, to } = st.drag
+            && (to - from).abs() >= 0.2
+        {
+            st.range = Some((bar_of(from.min(to)), bar_of(from.max(to))));
+        }
+        st.drag = Drag::None;
     }
     if resp.drag_stopped() {
         if let Drag::Note { note, up, free } = st.drag {
@@ -257,9 +365,6 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View, st: &mut State) -> Vec<Action> {
             }
         }
         st.drag = Drag::None;
-    }
-    if head_resp.dragged() {
-        st.left_beat -= (head_resp.drag_delta().x / zoom) as f64;
     }
     if let Some(pos) = resp.interact_pointer_pos().filter(|_| resp.clicked()) {
         match note_at0(pos) {
@@ -322,7 +427,19 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View, st: &mut State) -> Vec<Action> {
         hp.rect_filled(Rect::from_min_max(Pos2::new(a + 1.0, head.top() + 4.0), Pos2::new(b - 1.0, head.top() + 20.0)), CornerRadius::same(4), theme::mix(t.panel, c, 0.35));
         hp.text(Pos2::new(a.max(grid.left()) + 8.0, head.top() + 12.0), Align2::LEFT_CENTER, s.name.to_uppercase(), fonts::semi(11.0), t.bright);
     }
-    if let Some((a, b)) = v.loop_bars {
+    // The repeat: the editor's own (or the one being drawn), else the song's loop as a thin band.
+    let drawn = match st.drag {
+        Drag::Range { from, to } if (to - from).abs() >= 0.2 => Some((bar_of(from.min(to)), bar_of(from.max(to)))),
+        _ => st.range,
+    };
+    if let Some((a, b)) = drawn {
+        let (xa, xz) = (xb((a - 1.0) * bpb), xb((b - 1.0) * bpb));
+        gp.rect_filled(Rect::from_min_max(Pos2::new(xa, grid.top()), Pos2::new(xz, grid.bottom())), CornerRadius::ZERO, t.accent.gamma_multiply(0.07));
+        hp.rect_filled(Rect::from_min_max(Pos2::new(xa, head.top() + 21.0), Pos2::new(xz, head.bottom())), CornerRadius::ZERO, t.accent.gamma_multiply(0.3));
+        for x in [xa, xz] {
+            hp.line_segment([Pos2::new(x, head.top() + 21.0), Pos2::new(x, grid.bottom())], Stroke::new(1.5, t.accent.gamma_multiply(0.8)));
+        }
+    } else if let Some((a, b)) = v.loop_bars {
         hp.rect_filled(Rect::from_min_max(Pos2::new(xb((a - 1.0) * bpb), head.top() + 22.0), Pos2::new(xb((b - 1.0) * bpb), head.top() + 25.0)), CornerRadius::ZERO, t.accent);
     }
     let (first_bar, last_bar) = (((left / bpb).floor() as i64).max(0) as u32, (((left + visible) / bpb).ceil() as i64).clamp(0, bars as i64) as u32);
@@ -417,9 +534,13 @@ pub fn draw(ui: &mut Ui, rect: Rect, v: &View, st: &mut State) -> Vec<Action> {
     if over.is_some() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
     }
+    if matches!(st.drag, Drag::Seek { .. } | Drag::Range { .. }) || head_resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    }
     let px = xb(play_beat);
     if px >= grid.left() && px <= grid.right() {
         hp.line_segment([Pos2::new(px, head.top() + 24.0), Pos2::new(px, grid.bottom())], Stroke::new(2.0, t.accent));
+        hp.add(egui::Shape::convex_polygon(vec![Pos2::new(px - 6.0, head.top() + 22.0), Pos2::new(px + 6.0, head.top() + 22.0), Pos2::new(px, head.top() + 31.0)], t.accent, Stroke::NONE));
     }
     // What the lines are.
     let legend = format!("bright line: as it plays · thin: as sung · wide: {}", followed.as_deref().unwrap_or("the followed track"));

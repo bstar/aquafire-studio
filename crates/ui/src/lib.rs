@@ -1899,6 +1899,7 @@ impl App {
             self.drums.kit_ui.part = r.kit_part;
             self.tab.show(r.tab_view.filter(|id| e.song().and_then(|s| s.track(*id)).is_some_and(tab_track)));
             self.pitch.show(r.pitch_view.filter(|id| e.song().and_then(|s| s.track(*id)).is_some_and(|t| !t.is_midi())));
+            self.pitch.range = r.pitch_range.filter(|_| self.pitch.open.is_some());
         }
         if let Some((a, b)) = r.loop_bars {
             let _ = e.execute(Command::SetLoop { start_bar: a, end_bar: b }, Who::You);
@@ -1934,7 +1935,8 @@ impl App {
             update::Resume {
                 song: e.song_dir().map(|p| p.to_path_buf()),
                 play_s: self.play_s(),
-                loop_bars: e.loop_bars(),
+                loop_bars: if self.pitch.applied.is_some() { self.pitch.kept.flatten() } else { e.loop_bars() },
+                pitch_range: self.pitch.range,
                 mode: MODES.iter().position(|m| m.1 == self.mode).unwrap_or(0),
                 chat_input: self.chat_input.clone(),
                 history: e.export_history(),
@@ -2069,6 +2071,42 @@ impl App {
         self.snap.song.as_deref()?.track(id).filter(|t| !t.is_midi()).map(|t| t.id)
     }
 
+    /// The pitch editor's own repeat goes round while the editor is open; the song's own loop
+    /// is kept aside meanwhile and put back when the repeat goes or the editor closes.
+    fn pitch_repeat(&mut self) {
+        let want = self.pitch_track().and(self.pitch.range);
+        if want == self.pitch.applied {
+            return;
+        }
+        let Ok(mut e) = self.engine.try_lock() else { return };
+        let dir = e.song_dir().map(|p| p.to_path_buf());
+        if self.pitch.song != dir {
+            // Another song: the repeat and the loop kept aside were the last song's.
+            self.pitch.song = dir;
+            if self.pitch.applied.is_some() || self.pitch.kept.is_some() {
+                (self.pitch.applied, self.pitch.kept, self.pitch.range) = (None, None, None);
+                return;
+            }
+        }
+        if self.pitch.kept.is_none() {
+            self.pitch.kept = Some(e.loop_bars());
+        }
+        let cmd = match want {
+            Some((a, b)) => Command::SetLoop { start_bar: a, end_bar: b },
+            None => match self.pitch.kept.take().flatten() {
+                Some((a, b)) => Command::SetLoop { start_bar: a, end_bar: b },
+                None => Command::ClearLoop,
+            },
+        };
+        if let Err(err) = e.execute(cmd, Who::You) {
+            // A repeat the song cannot take is dropped, not asked for again every frame.
+            self.pitch.range = None;
+            self.error = Some((err.to_string(), Instant::now()));
+            return;
+        }
+        self.pitch.applied = want;
+    }
+
     fn pitch_draw(&mut self, ui: &mut egui::Ui, rect: Rect, track: u32) {
         use std::hash::{Hash, Hasher};
         let Some(song) = self.snap.song.clone() else { return };
@@ -2178,7 +2216,14 @@ impl App {
             return;
         }
         if self.pitch_track().is_some() {
-            // Drawn with its keys in the song area.
+            // Drawn with its keys in the song area; the ones the song view also has come first.
+            if let Some(song) = self.snap.song.clone() {
+                let beat = (self.play_s() - song.bar1_offset_s) / song.beat_s();
+                if let Some(to) = pitch::early_keys(ctx, &mut self.pitch, beat, song.beats_per_bar) {
+                    let bar = (1.0 + to / song.beats_per_bar as f64).clamp(song.s_to_bar(0.0), song.s_to_bar(song.length_s));
+                    self.quick(Command::Locate { bar: bar.into() });
+                }
+            }
         } else if let Some(id) = self.roll_track() {
             // The editor's keys come first and are taken, so the lanes' don't also fire.
             self.roll_draw(None, ctx, id);
@@ -3606,6 +3651,7 @@ impl eframe::App for Shell {
         app.poll_jobs();
         app.refresh_extra();
         app.refresh_snapshot();
+        app.pitch_repeat();
         app.follow_track_tone();
         // An armed track that records a microphone: its input is connected.
         let line = Some(app.transport.line_in()).filter(|n| *n > 0);
