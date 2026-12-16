@@ -150,6 +150,9 @@ pub struct Track {
     /// A harmony track: what it sings, so it can be changed and sung again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harmony: Option<harmony::Harmony>,
+    /// Pitch correction: the track plays with its notes moved to another track's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tune: Option<harmony::Tune>,
     /// How its takes measured up, one per graded take.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub grades: Vec<Grade>,

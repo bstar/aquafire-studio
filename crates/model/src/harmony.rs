@@ -94,3 +94,24 @@ mod tests {
         assert_eq!(interval_name(-3), "a fourth below");
     }
 }
+
+/// Pitch correction on a sung track: its notes are moved to where another track (the part
+/// sung in tune: a vocal stem) has them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Tune {
+    /// The track followed: its id.
+    pub to: u32,
+    /// How much of the way each note is moved, 0 to 1.
+    pub amount: f32,
+    /// Where the followed track sings nothing near, notes go to the nearest note of this
+    /// key ("A minor") when they are close; with none they are left as sung.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+}
+
+impl Tune {
+    pub fn describe(&self, to: &str) -> String {
+        let key = self.key.as_ref().map(|k| format!(", else {k}")).unwrap_or_default();
+        format!("{:.0}% to {to}{key}", self.amount * 100.0)
+    }
+}

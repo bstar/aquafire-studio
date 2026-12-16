@@ -225,6 +225,56 @@ pub fn cards(ui: &mut Ui, v: &View, sound: bool) -> Vec<Action> {
         ui.add_space(crate::CARD_GAP);
     }
 
+    // ── Tune: pitch correction against the part sung in tune ──
+    let sung = matches!(tr.role, aquafire_studio_model::Role::LeadVocal | aquafire_studio_model::Role::BackingVocal);
+    if !sound && !tr.is_midi() && (sung || tr.tune.is_some()) {
+        let tune = tr.tune.as_ref();
+        card(ui, t, |ui| {
+            ui.horizontal(|ui| {
+                widgets::card_fold(ui, t, "Tune", tune.is_some());
+                let text = match tune {
+                    Some(n) => n.describe(v.song.track(n.to).map_or("a track that is gone", |o| o.name.as_str())),
+                    None => "off".into(),
+                };
+                ui.label(RichText::new(text).font(fonts::ui(12.0)).color(t.dim));
+            });
+            if widgets::folded(ui) {
+                return;
+            }
+            const TUNING: &str = "Tuning…";
+            let set = |on: Option<bool>, to: Option<&str>, amount: Option<f32>| Command::Tune { track: name.clone(), on, to: to.map(String::from), amount, key: None };
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if crate::tone::toggle_chip(ui, t, "On", tune.is_some()) {
+                    out.push(if tune.is_some() { Action::Run(set(Some(false), None, None)) } else { Action::Slow(set(None, None, None), TUNING) });
+                }
+                ui.add_space(6.0);
+                for percent in [25.0, 50.0, 75.0, 100.0f32] {
+                    let on = tune.is_some_and(|n| (n.amount * 100.0 - percent).abs() < 0.5);
+                    if crate::tone::toggle_chip(ui, t, &format!("{percent:.0}%"), on) && !on {
+                        out.push(Action::Slow(set(None, None, Some(percent)), TUNING));
+                    }
+                }
+            });
+            // What it can follow: the other sung audio tracks that are not made from one.
+            let others: Vec<&Track> = v.song.tracks.iter().filter(|o| o.id != tr.id && !o.is_midi() && o.harmony.is_none() && matches!(o.role, aquafire_studio_model::Role::LeadVocal | aquafire_studio_model::Role::BackingVocal)).collect();
+            if !others.is_empty() {
+                ui.label(crate::fl::caps(ui.painter(), "It follows", 10.0, t.dim));
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for o in others {
+                        let on = tune.is_some_and(|n| n.to == o.id);
+                        if crate::tone::toggle_chip(ui, t, &o.name, on) && !on {
+                            out.push(Action::Slow(set(None, Some(&o.name), None), TUNING));
+                        }
+                    }
+                });
+            }
+            dim(ui, t, "Each note is moved to where the followed track sings it (the vocal stem; it can stay muted), in any octave. Your own vibrato, slides and timing stay. New takes are tuned as they are recorded.");
+        });
+        ui.add_space(crate::CARD_GAP);
+    }
+
     // ── Echo ──
     let echo = tr.strip.echo;
     if !sound {

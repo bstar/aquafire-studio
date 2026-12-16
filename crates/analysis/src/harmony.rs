@@ -260,6 +260,115 @@ pub fn ratios_each(f0: &[f32], each: impl Fn(usize) -> Interval) -> Vec<f32> {
         .collect()
 }
 
+/// What [`tune_ratios`] did with the sung frames.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Tuned {
+    /// Shares of the singing (0 to 1): moved to the reference's note, moved to the key's
+    /// nearest note (the reference sang nothing near), and left as it was.
+    pub followed: f32,
+    pub keyed: f32,
+    pub left: f32,
+    /// How far off the notes were on average, cents.
+    pub off_cents: f32,
+}
+
+/// The middle of the note around each frame, MIDI pitch (NaN where nothing is sung): what
+/// the pitch rests on with its vibrato and scoops taken out.
+fn centres(f0: &[f32]) -> Vec<f32> {
+    let m: Vec<f32> = f0.iter().map(|hz| if *hz > 0.0 { midi(*hz) } else { f32::NAN }).collect();
+    (0..m.len())
+        .map(|i| {
+            if m[i].is_nan() {
+                return f32::NAN;
+            }
+            // The same note only: a frame of the next note does not pull it over.
+            let mut near: Vec<f32> = m[i.saturating_sub(8)..(i + 9).min(m.len())].iter().copied().filter(|v| (v - m[i]).abs() < 1.5).collect();
+            near.sort_by(f32::total_cmp);
+            near[near.len() / 2]
+        })
+        .collect()
+}
+
+/// Pitch correction: how much to move each frame of a sung line so its notes sit where the
+/// `reference` (the same part sung in tune, in time with it; any octave) has them. Each
+/// note is moved as a whole, so the singer's own vibrato and slides stay. Where the
+/// reference sings nothing near, the note goes to the nearest note of `key` when it is
+/// close, else it is left. `amount` 0 to 1: how much of the way.
+pub fn tune_ratios(f0: &[f32], reference: &[f32], key: Option<Key>, amount: f32) -> (Vec<f32>, Tuned) {
+    let (line, guide) = (centres(f0), centres(reference));
+    let n = line.len();
+    // Semitones to move each sung frame, and where it came from (1 reference, 2 key, 0 none).
+    let mut by = vec![0.0f32; n];
+    let mut how = vec![0u8; n];
+    for i in 0..n {
+        if line[i].is_nan() {
+            continue;
+        }
+        // The reference a little before or after counts too: nobody sings a line twice in
+        // quite the same time. Nearer in time and in pitch is better.
+        let mut best: Option<(f32, f32)> = None;
+        for j in i.saturating_sub(20)..(i + 21).min(guide.len()) {
+            if guide[j].is_nan() {
+                continue;
+            }
+            let d = guide[j] - line[i];
+            let d = d - 12.0 * (d / 12.0).round();
+            let cost = d.abs() + 0.02 * (j as f32 - i as f32).abs();
+            if best.is_none_or(|(c, _)| cost < c) {
+                best = Some((cost, d));
+            }
+        }
+        match (best, key) {
+            (Some((_, d)), _) if d.abs() <= 2.0 => (by[i], how[i]) = (d, 1),
+            (_, Some(k)) => {
+                let d = k.note(k.nearest(line[i])) - line[i];
+                if d.abs() <= 1.0 {
+                    (by[i], how[i]) = (d, 2);
+                }
+            }
+            _ => {}
+        }
+    }
+    let sung = how.len() - line.iter().filter(|v| v.is_nan()).count();
+    let share = |k: u8| how.iter().zip(&line).filter(|(h, l)| !l.is_nan() && **h == k).count() as f32 / sung.max(1) as f32;
+    let moved: Vec<f32> = by.iter().zip(&how).filter(|(_, h)| **h != 0).map(|(b, _)| b.abs()).collect();
+    let report = Tuned { followed: share(1), keyed: share(2), left: share(0), off_cents: 100.0 * moved.iter().sum::<f32>() / moved.len().max(1) as f32 };
+    // One frame that disagrees with its neighbours is a mistake; then the move eases from
+    // note to note instead of jumping, forwards and backwards so it is not late.
+    let raw = by.clone();
+    for i in 2..n.saturating_sub(2) {
+        if !line[i].is_nan() {
+            let mut near: Vec<f32> = (i - 2..=i + 2).filter(|j| !line[*j].is_nan()).map(|j| raw[j]).collect();
+            near.sort_by(f32::total_cmp);
+            by[i] = near[near.len() / 2];
+        }
+    }
+    let ease = 1.0 - (-HOP_S as f32 / 0.025).exp();
+    for pass in 0..2 {
+        let mut now: Option<f32> = None;
+        let order: Box<dyn Iterator<Item = usize>> = if pass == 0 { Box::new(0..n) } else { Box::new((0..n).rev()) };
+        for i in order {
+            if line[i].is_nan() {
+                now = None;
+                continue;
+            }
+            let v = now.map_or(by[i], |v| v + (by[i] - v) * ease);
+            by[i] = v;
+            now = Some(v);
+        }
+    }
+    let mut last = 1.0f32;
+    let ratios = (0..n)
+        .map(|i| {
+            if !line[i].is_nan() {
+                last = 2f32.powf(by[i] * amount.clamp(0.0, 1.0) / 12.0);
+            }
+            last
+        })
+        .collect();
+    (ratios, report)
+}
+
 /// The line sung `ratios` higher or lower. `f0` and `ratios` are per [`HOP_S`]. The output
 /// is as long as `x` and in time with it.
 pub fn shift(x: &[f32], sample_rate: u32, f0: &[f32], ratios: &[f32]) -> Vec<f32> {
@@ -388,6 +497,28 @@ mod tests {
         // A third below A is F#.
         let down = ratios(&f0, Interval::Steps(-2, key));
         assert!((down[20] - 2f32.powf(-3.0 / 12.0)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_flat_line_is_tuned_to_a_reference_in_another_octave() {
+        // 40 cents under A, with a reference singing A an octave up, a little late.
+        let flat = 220.0 * 2f32.powf(-0.4 / 12.0);
+        let x = voice(&[(flat, 1.0)], 48_000);
+        let mut guide = vec![0.0f32; 4800];
+        guide.extend(voice(&[(440.0, 0.9)], 48_000));
+        let (f0, r0) = (track_pitch(&x, 48_000), track_pitch(&guide, 48_000));
+        let (ratios, report) = tune_ratios(&f0, &r0, None, 1.0);
+        assert!(report.followed > 0.95 && (report.off_cents - 40.0).abs() < 5.0, "{report:?}");
+        let y = shift(&x, 48_000, &f0, &ratios);
+        let got = sung(&track_pitch(&y, 48_000));
+        assert!((got - 220.0).abs() < 1.0, "{got}");
+        // Half way; and with no reference, the key's nearest note, or nothing without a key.
+        let (half, _) = tune_ratios(&f0, &r0, None, 0.5);
+        assert!((half[50] - 2f32.powf(0.2 / 12.0)).abs() < 2e-3);
+        let (keyed, report) = tune_ratios(&f0, &[], Some(Key { tonic: 9, minor: false }), 1.0);
+        assert!(report.keyed > 0.95 && (keyed[50] - 2f32.powf(0.4 / 12.0)).abs() < 2e-3, "{report:?}");
+        let (left, report) = tune_ratios(&f0, &[], None, 1.0);
+        assert!(report.left > 0.95 && left.iter().all(|r| *r == 1.0));
     }
 
     #[test]
